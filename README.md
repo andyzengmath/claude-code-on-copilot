@@ -106,7 +106,11 @@ printf 'Authorization: Bearer %s\n' "$ANTHROPIC_AUTH_TOKEN" |
 
 Use a returned supported identifier with Claude Code's `/model`. The account/integrator catalog is authoritative; an absent model does not establish your plan's entitlements. Aliases only normalize spelling within the **same version**: the proxy never silently upgrades a tier or model version.
 
-The catalog lists Claude models by their Claude API IDs, such as `claude-opus-4-7`, rather than Copilot's dotted IDs, such as `claude-opus-4.7`. Both spellings route to the same model, but use the dashed one: older Claude Code versions, such as 2.1.286, recognize only that form, and for a dotted ID they assume a 200K context window instead of 1M and send requests in an older shape. Claude Code 2.1.328 handles both spellings alike.
+The catalog lists Claude models by their Claude API IDs, such as `claude-sonnet-5-5`, rather than Copilot's dotted IDs, such as `claude-sonnet-5.5`. Both spellings route to the same model, but use the dashed one: older Claude Code versions, such as 2.1.286, recognize only that form. For a dotted ID they send requests in an older shape and can assume a 200K context window instead of 1M, as they did for `claude-opus-4.7`. Claude Code 2.1.328 and later handle both spellings alike.
+
+The catalog lists only models that serve native Messages, which every Claude Code request needs. Models that Copilot offers only through Chat Completions, such as MAI Code 2, are left out, because the legacy Chat adapter rejects Claude Code's requests. Requests that name them still go to Chat Completions, and the catalog lists them when `COPILOT_TRANSPORT=chat`.
+
+Claude Code sizes the context window from the model ID: Claude Code 2.1.332 uses 1M tokens for Opus 5.5, Sonnet 5.5, Sonnet 5 and Haiku 5.5, and 200K for Haiku 4.5. These are the limits Copilot enforces. Copilot's catalog lists a lower `max_prompt_tokens` for some models, such as 936K for Sonnet 5.5, but Copilot accepts prompts up to the full window, so `CLAUDE_CODE_AUTO_COMPACT_WINDOW` isn't needed.
 
 To choose among the proxy's models inside Claude Code, start it with `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` (export it before running the launcher). Claude Code then reads the proxy's `/v1/models` at startup, caches the list in its configuration directory, and offers those models, with their dashed IDs, in `/model`.
 
