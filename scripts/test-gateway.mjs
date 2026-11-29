@@ -494,7 +494,7 @@ test("model discovery advertises Claude API spellings that route to the same cat
     { ...adaptiveOnly("claude-opus-5.5"), name: "Claude Opus 5.5" },
     { ...manualBudget("claude-opus-4.7"), name: "Claude Opus 4.7" },
     { id: "claude-haiku-4.5", supported_endpoints: ["/v1/messages"], policy: { state: "enabled" } },
-    { id: "gpt-5.5", name: "GPT-5.5", supported_endpoints: ["/chat/completions"], policy: { state: "enabled" } },
+    { id: "gpt-5.5", name: "GPT-5.5", supported_endpoints: ["/v1/messages"], policy: { state: "enabled" } },
   ] }) })
   const catalog = await (await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": key } })).json()
   assert.deepEqual(catalog.data.map(({ id, display_name }) => [id, display_name]), [
@@ -507,6 +507,25 @@ test("model discovery advertises Claude API spellings that route to the same cat
   assert.equal(catalog.last_id, "gpt-5.5")
   assert.equal((await f.request({ model: "claude-opus-4-7" })).status, 200)
   assert.equal(JSON.parse(seen.body).model, "claude-opus-4.7")
+})
+
+// Claude Code picks its model from /v1/models, and legacy Chat rejects every
+// Claude Code request (context management, thinking display, tool options).
+// So a model that Copilot serves only through Chat, such as MAI Code 2, is not
+// listed. It still routes when named, and selecting Chat explicitly lists it.
+test("model discovery lists Chat-only models only when Chat is selected explicitly", async (t) => {
+  const data = [
+    { ...adaptiveOnly("claude-sonnet-5.5"), name: "Claude Sonnet 5.5" },
+    { id: "mai-code-2", name: "MAI Code 2", supported_endpoints: ["/chat/completions", "/responses"], policy: { state: "enabled" } },
+  ]
+  const reply = () => Response.json({ id: "chat_fixture", choices: [{ message: { content: "ok" }, finish_reason: "stop" }] })
+  const listed = async (f) => (await (await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": key } })).json()).data.map(({ id }) => id)
+  const auto = await fixture(t, reply, { catalog: async () => Response.json({ data }) })
+  assert.deepEqual(await listed(auto), ["claude-sonnet-5-5"])
+  assert.equal((await auto.request({ model: "mai-code-2" })).status, 200)
+  assert.equal(auto.calls.at(-1).url.pathname, "/chat/completions")
+  const chat = await fixture(t, reply, { catalog: async () => Response.json({ data }), config: { transport: "chat" } })
+  assert.deepEqual(await listed(chat), ["claude-sonnet-5-5", "mai-code-2"])
 })
 
 test("native SSE framing survives fragmented UTF-8 and preserves completion metadata", async (t) => {

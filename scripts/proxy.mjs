@@ -232,10 +232,16 @@ export function createProxyServer({
     jsonResponse(res, 200, { status: "ok", provider: "github-copilot", api_key_required: true, ...proof })
   }
 
+  // Claude Code picks its models from this list, and its requests need native
+  // Messages: legacy Chat rejects their context management, thinking display
+  // and tool options. So list only models that serve native Messages, unless
+  // Chat is selected explicitly. Unlisted models still route when named.
+  const listedEndpoint = config.transport === "chat" ? "/chat/completions" : "/v1/messages"
+
   async function listModels({ res, signal }) {
     const models = await catalog.get(await getToken(), signal)
     const visible = models.filter((model) => isRoutable(model) && model.model_picker_enabled !== false &&
-      model.supported_endpoints?.some((path) => path === "/v1/messages" || path === "/chat/completions"))
+      model.supported_endpoints?.includes(listedEndpoint))
     const data = visible.map((model) => {
       const id = claudeApiId(model.id)
       return { id, object: "model", display_name: model.name ?? id }
