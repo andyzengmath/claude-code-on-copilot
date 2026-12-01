@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="410" viewBox="0 0 960 410" role="img" aria-labelledby="term-title term-desc">
+  <title id="term-title">First run in a terminal</title>
+  <desc id="term-desc">Running node scripts/auth.mjs opens GitHub's device sign-in: open https://github.com/login/device, enter the device code, and the script saves the token, confirms the GitHub account and reports that the Copilot model catalog is accessible. Then ./scripts/launch.sh starts the proxy with Node.js, reports its process ID, notes that it stays available for other sessions, and starts Claude Code via Copilot.</desc>
+  <style>
+    .mono { font-family: 'JetBrains Mono', 'Cascadia Code', 'SF Mono', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace; font-variant-ligatures: none; }
+    .sans { font-family: 'IBM Plex Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif; }
+    .p { fill: #4ADE80; } .cmd { fill: #F8FAFC; } .out { fill: #CBD5E1; } .dim { fill: #94A3B8; }
+    .ok { fill: #4ADE80; } .url { fill: #93C5FD; } .code { fill: #FDE68A; font-weight: 700; }
+  </style>
+
+  <rect width="960" height="410" rx="16" fill="#0B1120"/>
+  <path d="M16 0.5H944A15.5 15.5 0 0 1 959.5 16V40H0.5V16A15.5 15.5 0 0 1 16 0.5z" fill="#141E33"/>
+  <rect x="0.5" y="0.5" width="959" height="409" rx="15.5" fill="none" stroke="#1E293B"/>
+  <line x1="1" y1="40.5" x2="959" y2="40.5" stroke="#1E293B"/>
+  <circle cx="24" cy="20.5" r="6" fill="#F87171"/>
+  <circle cx="44" cy="20.5" r="6" fill="#FBBF24"/>
+  <circle cx="64" cy="20.5" r="6" fill="#34D399"/>
+  <text x="480" y="25" text-anchor="middle" class="sans" font-size="13" fill="#94A3B8">bash — claude-code-on-copilot</text>
+
+  <g class="mono" font-size="14">
+    <text x="28" y="76"><tspan class="p">$ </tspan><tspan class="cmd">node scripts/auth.mjs</tspan></text>
+    <text x="28" y="98" class="out">GitHub Copilot authentication for Claude Code</text>
+    <text x="28" y="142" class="out">Open this URL in your browser: <tspan class="url">https://github.com/login/device</tspan></text>
+    <text x="28" y="164" class="out">Enter the device code: <tspan class="code">4F2C-9B7D</tspan></text>
+    <text x="28" y="186" class="dim">Waiting for authorization...</text>
+    <text x="28" y="208" class="out">Token saved to: /home/you/.claude-copilot-auth.json</text>
+    <text x="28" y="230" class="out">GitHub authenticated as: octocat</text>
+    <text x="28" y="252" class="ok">Copilot ready: model catalog is accessible.</text>
+    <text x="28" y="296"><tspan class="p">$ </tspan><tspan class="cmd">./scripts/launch.sh</tspan></text>
+    <text x="28" y="318" class="out">Starting proxy with Node.js...</text>
+    <text x="28" y="340" class="out"><tspan class="ok">✓</tspan> Proxy started (PID: 48213)</text>
+    <text x="28" y="362" class="dim" xml:space="preserve">  It remains available for other sessions. Stop it from Bash with: kill 48213</text>
+    <text x="28" y="384" class="out">Starting Claude Code via Copilot...</text>
+  </g>
+</svg>

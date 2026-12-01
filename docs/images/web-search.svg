@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="380" viewBox="0 0 960 380" role="img" aria-labelledby="search-title search-desc">
+  <title id="search-title">How WebSearch works</title>
+  <desc id="search-desc">Copilot rejects Claude's built-in web search tool, so the proxy answers Claude Code's WebSearch requests (web_search_20250305) itself. Search-only requests use hosted search by default: one call to Copilot's /responses endpoint, where GPT-6 Luna searches the web and returns sources and a cited answer in about 3 to 10 seconds. Other requests, or a hosted search that fails, use provider search: GitHub's own search, then Exa or Parallel, then DuckDuckGo, after which Claude writes the answer. Brave and Serper join the provider chain when their API keys are set. Both paths return standard web_search_tool_result blocks to Claude Code.</desc>
+  <defs>
+    <linearGradient id="search-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#111B30"/>
+      <stop offset="1" stop-color="#0A1020"/>
+    </linearGradient>
+    <marker id="search-head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#94A3B8"/></marker>
+    <marker id="search-head-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#4ADE80"/></marker>
+  </defs>
+  <style>
+    .mono { font-family: 'JetBrains Mono', 'Cascadia Code', 'SF Mono', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace; font-variant-ligatures: none; }
+    .sans { font-family: 'IBM Plex Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif; }
+  </style>
+
+  <rect width="960" height="380" rx="20" fill="url(#search-bg)"/>
+  <rect x="0.5" y="0.5" width="959" height="379" rx="19.5" fill="none" stroke="#1E293B"/>
+
+  <text x="40" y="52" class="mono" font-size="20" font-weight="700" fill="#F8FAFC">How WebSearch works</text>
+  <text x="40" y="78" class="sans" font-size="15" fill="#94A3B8">Copilot rejects Claude's built-in search tool, so the proxy answers it.</text>
+
+  <!-- Request from Claude Code -->
+  <rect x="32" y="159" width="180" height="94" rx="12" fill="#1B2336" stroke="#FB923C" stroke-opacity="0.6" stroke-width="1.5"/>
+  <g transform="translate(48 175)" fill="none" stroke="#FB923C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="10" cy="10" r="7"/>
+    <path d="M15.5 15.5L21 21"/>
+  </g>
+  <text x="80" y="193" class="sans" font-size="16" font-weight="600" fill="#F8FAFC">WebSearch</text>
+  <text x="48" y="221" class="sans" font-size="13" fill="#94A3B8">from Claude Code</text>
+  <text x="48" y="240" class="mono" font-size="12" fill="#FDBA74">web_search_20250305</text>
+
+  <!-- Split -->
+  <path d="M212 206H240M240 146V266" fill="none" stroke="#94A3B8" stroke-width="2"/>
+  <line x1="240" y1="146" x2="270" y2="146" stroke="#4ADE80" stroke-width="2" marker-end="url(#search-head-green)"/>
+  <line x1="240" y1="266" x2="270" y2="266" stroke="#94A3B8" stroke-width="2" marker-end="url(#search-head)"/>
+
+  <!-- Hosted search lane -->
+  <rect x="276" y="100" width="652" height="92" rx="12" fill="#11251E" stroke="#22C55E" stroke-width="2"/>
+  <text x="296" y="128" class="sans" font-size="16" font-weight="600" fill="#F8FAFC">Hosted search</text>
+  <rect x="414" y="113" width="66" height="22" rx="11" fill="#14532D"/>
+  <text x="447" y="128" text-anchor="middle" class="mono" font-size="12" fill="#BBF7D0">default</text>
+  <text x="908" y="128" text-anchor="end" class="sans" font-size="13" fill="#94A3B8">search-only requests · about 3–10 s</text>
+  <g class="sans" font-size="13" fill="#E2E8F0">
+    <rect x="296" y="146" width="151" height="30" rx="8" fill="#0F172A" stroke="#22553A"/>
+    <text x="371.5" y="166" text-anchor="middle">one /responses call</text>
+    <rect x="467" y="146" width="205" height="30" rx="8" fill="#0F172A" stroke="#22553A"/>
+    <text x="569.5" y="166" text-anchor="middle">GPT-6 Luna searches the web</text>
+    <rect x="692" y="146" width="171" height="30" rx="8" fill="#0F172A" stroke="#22553A"/>
+    <text x="777.5" y="166" text-anchor="middle">sources + cited answer</text>
+  </g>
+  <g stroke="#4ADE80" stroke-width="1.5" marker-end="url(#search-head-green)">
+    <line x1="449" y1="161" x2="463" y2="161"/>
+    <line x1="674" y1="161" x2="688" y2="161"/>
+  </g>
+
+  <!-- Provider search lane -->
+  <rect x="276" y="220" width="652" height="92" rx="12" fill="#1B2336" stroke="#475569" stroke-width="1.5"/>
+  <text x="296" y="248" class="sans" font-size="16" font-weight="600" fill="#F8FAFC">Provider search</text>
+  <rect x="428" y="233" width="76" height="22" rx="11" fill="#334155"/>
+  <text x="466" y="248" text-anchor="middle" class="mono" font-size="12" fill="#E2E8F0">fallback</text>
+  <text x="908" y="248" text-anchor="end" class="sans" font-size="13" fill="#94A3B8">other requests, or if hosted search fails</text>
+  <g class="sans" font-size="13" fill="#E2E8F0">
+    <rect x="296" y="266" width="111" height="30" rx="8" fill="#0F172A" stroke="#334155"/>
+    <text x="351.5" y="286" text-anchor="middle">GitHub search</text>
+    <rect x="427" y="266" width="118" height="30" rx="8" fill="#0F172A" stroke="#334155"/>
+    <text x="486" y="286" text-anchor="middle">Exa / Parallel</text>
+    <rect x="565" y="266" width="96" height="30" rx="8" fill="#0F172A" stroke="#334155"/>
+    <text x="613" y="286" text-anchor="middle">DuckDuckGo</text>
+    <rect x="681" y="266" width="185" height="30" rx="8" fill="#0F172A" stroke="#334155"/>
+    <text x="773.5" y="286" text-anchor="middle">Claude writes the answer</text>
+  </g>
+  <g stroke="#94A3B8" stroke-width="1.5" marker-end="url(#search-head)">
+    <line x1="409" y1="281" x2="423" y2="281"/>
+    <line x1="547" y1="281" x2="561" y2="281"/>
+    <line x1="663" y1="281" x2="677" y2="281"/>
+  </g>
+
+  <g class="sans" font-size="13" fill="#94A3B8">
+    <text x="276" y="342">Both paths return standard <tspan class="mono" font-size="12" fill="#CBD5E1">web_search_tool_result</tspan> blocks to Claude Code.</text>
+    <text x="276" y="362">Brave and Serper join the provider chain when their API keys are set.</text>
+  </g>
+</svg>
