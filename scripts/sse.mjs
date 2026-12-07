@@ -179,8 +179,13 @@ export class NativeMessageState {
       if (!entry || entry.stopped) throw new ProxyError(502, "Native delta references a closed or missing block")
       if (data.type === "content_block_stop") {
         if (entry.json !== null) {
-          let input
-          try { input = JSON.parse(entry.json) } catch { throw new ProxyError(502, "Copilot returned malformed tool input JSON") }
+          // A tool called without arguments streams a single empty delta and
+          // keeps the input from content_block_start, as the Anthropic SDK
+          // reads it. Any other arguments must be complete JSON.
+          let input = entry.block.input
+          if (entry.json !== "") {
+            try { input = JSON.parse(entry.json) } catch { throw new ProxyError(502, "Copilot returned malformed tool input JSON") }
+          }
           validateNativeContentBlock({ ...entry.block, input })
           if (this.collect) entry.block.input = input
           entry.json = null
