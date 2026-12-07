@@ -269,8 +269,12 @@ function validateFinish(reason, toolCount) {
   return stop
 }
 
-function toolInput(args) {
+function toolInput(args, { complete = false } = {}) {
   if (typeof args !== "string") failUpstream("Chat tool arguments must be a JSON object string")
+  // Copilot streams an empty argument string for a tool called without
+  // arguments. That is a complete call only when the stream finished with
+  // tool_calls; after a length cut it is a truncated one.
+  if (args === "" && complete) return {}
   let input
   try { input = JSON.parse(args) } catch { failUpstream("Chat tool arguments contain malformed JSON") }
   if (!object(input)) failUpstream("Chat tool arguments must decode to an object")
@@ -417,7 +421,7 @@ export function createStreamTranslator(model, res) {
     const reason = validateFinish(finish, tools.size)
     // Validate EVERY call before closing ANY tool block. A truncated call must
     // never be presented as a completed executable tool (not even on length).
-    for (const tool of tools.values()) toolInput(tool.arguments)
+    for (const tool of tools.values()) toolInput(tool.arguments, { complete: finish === "tool_calls" })
     const finalUsage = buildAnthropicUsage(usage)
     start()
     closeText()

@@ -318,6 +318,8 @@ test("stream JSON, error payloads and unsupported deltas fail explicitly", () =>
 test("malformed and length-truncated streamed tools never get a completed tool block", () => {
   for (const args of ["{broken", "", "[]", "null"]) {
     for (const finish of ["tool_calls", "length"]) {
+      // Empty arguments that finish as tool_calls are a call without arguments (next test).
+      if (args === "" && finish === "tool_calls") continue
       const res = sink()
       const translator = createStreamTranslator("model", res)
       upstreamError(() => {
@@ -329,6 +331,22 @@ test("malformed and length-truncated streamed tools never get a completed tool b
       upstreamError(() => translator.processChunk(null))
     }
   }
+})
+
+// What Copilot's Chat endpoint streams when a model calls a tool without
+// arguments: a header without arguments, one empty fragment, then tool_calls.
+test("a streamed tool call without arguments completes with an empty input", () => {
+  const res = sink()
+  const translator = createStreamTranslator("model", res)
+  translator.processChunk(chunk({ content: null, tool_calls: [{ index: 0, id: "toolu_list", type: "function", function: { name: "list_open_tasks" } }] }))
+  translator.processChunk(chunk({ content: null, tool_calls: [{ index: 0, function: { arguments: "" } }] }))
+  translator.processChunk(chunk({ content: null }, "tool_calls"))
+  assert.equal(translator.processChunk("[DONE]"), true)
+  assert.deepEqual(eventsOf(res, "content_block_start").map((event) => event.content_block),
+    [{ type: "tool_use", id: "toolu_list", name: "list_open_tasks", input: {} }])
+  assert.equal(eventsOf(res, "content_block_stop").length, 1)
+  assert.equal(eventsOf(res, "message_delta")[0].delta.stop_reason, "tool_use")
+  assert.equal(eventsOf(res, "message_stop").length, 1)
 })
 
 test("fragmented tool headers and orphan argument deltas cannot name an executable call", () => {
