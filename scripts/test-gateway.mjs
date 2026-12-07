@@ -998,6 +998,27 @@ test("native streaming never closes or certifies a malformed tool input", async 
   assert.equal(events.some((frame) => frame.type === "message_stop"), false)
 })
 
+// What Copilot streams when a model calls a tool without arguments: one empty
+// input_json_delta, with the input ({}) already in content_block_start.
+test("native streaming relays a tool call without arguments", async (t) => {
+  const frames = event("message_start", {
+    type: "message_start", message: { ...message(), content: [], stop_reason: null },
+  }) + event("content_block_start", {
+    type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" },
+  }) + event("content_block_delta", {
+    type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig" },
+  }) + event("content_block_stop", { type: "content_block_stop", index: 0 }) +
+    event("content_block_start", {
+      type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_list", name: "list_open_tasks", input: {} },
+    }) + event("content_block_delta", {
+      type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "" },
+    }) + event("content_block_stop", { type: "content_block_stop", index: 1 }) +
+    event("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 8 } }) +
+    event("message_stop")
+  const f = await fixture(t, () => streamResponse(frames))
+  assert.equal(await (await f.request({ stream: true })).text(), frames)
+})
+
 test("valid native streaming tool inputs remain byte-for-byte passthrough", async (t) => {
   const frames = nativeFrames(message([{ type: "tool_use", id: "toolu_ok", name: "read", input: { path: "a.txt" } }], "tool_use"))
   const f = await fixture(t, () => streamResponse(frames, { fragments: 3 }))
