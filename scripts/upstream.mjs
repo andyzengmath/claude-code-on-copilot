@@ -3,6 +3,11 @@ import { performance } from "node:perf_hooks"
 import { createAdmissionGate, openResponse, parseRetryAfterMs, ProxyError, sleep } from "./runtime.mjs"
 
 const retryable = new Set([429, 500, 502, 503, 504])
+// A 429 or 503 Retry-After holds back every request for that time, but only
+// briefly: a longer wait, such as one until a monthly quota resets, can cover
+// only some requests, and must not stop all of them for days. The request that
+// received it still gets Copilot's full Retry-After.
+const maxSharedCooldownMs = 60_000
 const hopByHop = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
   "te", "trailer", "transfer-encoding", "upgrade",
@@ -118,7 +123,7 @@ export function createUpstreamClient({ fetchImpl, baseUrl, config, logger, gate:
         }
         const { response } = upstream
         const hint = parseRetryAfterMs(response.headers.get("retry-after"))
-        if (cooldown && (response.status === 429 || response.status === 503) && hint !== null) gate.cooldown(hint)
+        if (cooldown && (response.status === 429 || response.status === 503) && hint !== null) gate.cooldown(Math.min(hint, maxSharedCooldownMs))
         const delay = hint ?? Math.floor(Math.min(1000 * 2 ** attempt, 8000) * (0.5 + Math.random() * 0.5))
         // Like Claude Code, honor an upstream x-should-retry: false.
         if (!retryable.has(response.status) || response.headers.get("x-should-retry") === "false" ||
