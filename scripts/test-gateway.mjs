@@ -760,10 +760,12 @@ for (const status of [429, 503]) {
     assert.equal(response.status, status)
     assert.equal(response.headers.get("retry-after"), "90")
     assert.equal(attempts, 1)
-    // The hint also holds back the next request instead of sending it.
+    // The hint also holds back the next request instead of sending it, but for
+    // at most a minute: Copilot has answered one request "quota exceeded" with
+    // a Retry-After of weeks while serving other requests normally.
     const next = await f.request()
     assert.equal(next.status, 429)
-    assert.equal(next.headers.get("retry-after"), "90")
+    assert.equal(next.headers.get("retry-after"), "60")
     assert.equal(attempts, 1)
   })
 }

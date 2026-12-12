@@ -345,7 +345,7 @@ Inspect authenticated `/v1/models`, select an available identifier, and check th
 <details>
 <summary><b>429, queue overload, or timeout</b></summary>
 
-Inspect the returned error and `Retry-After`, reduce parallelism, or adjust documented bounds. Raising retries cannot safely repair ambiguous network failures.
+Inspect the returned error and `Retry-After`, reduce parallelism, or adjust documented bounds. Raising retries cannot safely repair ambiguous network failures. "Copilot is cooling down" means Copilot recently answered another request with a 429 or 503 and a `Retry-After`; the proxy holds requests back for that time, at most a minute.
 
 </details>
 
