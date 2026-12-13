@@ -22,7 +22,7 @@
 - **WebSearch that works.** Copilot rejects Claude's built-in search tool, so the proxy answers it, by default with one hosted search on GPT-6 Luna in about 3–10 seconds.
 - **Safe by default.** The proxy listens only on loopback and requires a random local API key, and the launcher never sends that key to a process that can't prove it holds it.
 - **Nothing to install.** Node.js built-ins only, so there's no `npm install`. Over 340 tests run on Linux and Windows with Node.js 22, 24 and 26.
-- **Runs where you work.** macOS, Linux and Windows, with Node.js or Docker. Desktop apps that start Claude Code, such as Orca, can use it too.
+- **Runs where you work.** macOS, Linux and Windows, with Node.js or Docker. Desktop apps that start Claude Code, such as Orca, and Claude Desktop through CC Switch can use it too.
 - **No slowdown.** Long Opus 5.5 replies stream at about 115 tokens per second, the same rate as in Copilot CLI.
 
 ## How it works
@@ -195,6 +195,38 @@ The command keeps your other settings, removes `ANTHROPIC_API_KEY` from them, do
 - **Shell startup files:** exporting the two variables in a file such as `~/.zshrc` also works for Orca, which reads them from your shell. It doesn't work for apps that don't read your shell, and it puts the key in every shell.
 - **On Windows,** apps started after the [Windows (PowerShell)](#windows-powershell) steps already see the variables.
 
+### Claude Desktop, with CC Switch
+
+Claude Desktop can use the proxy as a [third-party gateway](https://claude.com/docs/third-party/claude-desktop/gateway). Its Chat, Cowork and Code sessions then run on Copilot. [CC Switch](https://github.com/farion1231/cc-switch) writes that configuration for you and switches between the proxy and your claude.ai sign-in.
+
+1. Keep the proxy running, with `node scripts/proxy.mjs` or [Docker](#docker). Claude Desktop doesn't start it.
+2. Install CC Switch and open it once, so that it handles `ccswitch://` links.
+3. From the checkout, with the same credential-path environment as the proxy, send the provider to CC Switch. On macOS or Linux:
+
+   ```bash
+   node -e '
+   const { execFileSync } = require("child_process")
+   const key = execFileSync(process.execPath, ["scripts/proxy.mjs", "--print-api-key"], { encoding: "utf8" }).trim()
+   const link = "ccswitch://v1/import?" + new URLSearchParams({
+     resource: "provider", app: "claude-desktop", name: "Copilot Proxy (local)", apiFormat: "anthropic",
+     endpoint: "http://127.0.0.1:" + (process.env.COPILOT_PROXY_PORT || 18080), apiKey: key,
+   })
+   execFileSync(process.platform === "darwin" ? "open" : "xdg-open", [link])
+   '
+   ```
+
+   The command doesn't print the key. CC Switch shows an import dialog, which warns that the address points to this machine; that's expected. Leave the switch toggle on and confirm.
+
+   Or add it by hand: in CC Switch, select **Claude Desktop**, then **Add Provider** → **Custom configuration**. Enter the endpoint `http://127.0.0.1:18080`, without `/v1`, and the key from `node scripts/proxy.mjs --print-api-key`. Keep **Connection Mode** on **Direct**: the proxy speaks the Messages API and lists Claude model IDs at `/v1/models`, so no model mapping is needed.
+4. Fully quit Claude Desktop and reopen it. It shows "You're using Gateway", and its model menu lists the Claude models in your Copilot catalog.
+
+Without CC Switch, use Claude Desktop's own [configuration window](https://claude.com/docs/third-party/claude-desktop/in-app-configuration): **Help → Troubleshooting → Enable Developer Mode**, then **Developer → Configure Third-Party Inference…**. Set **Inference provider** to **Gateway**, **Credential kind** to **Static API key**, the base URL and key as above, and **Gateway auth scheme** to **Bearer**, then **Apply Changes**.
+
+- **Your claude.ai projects and chats don't appear.** In gateway mode, Claude Desktop keeps conversations, projects, memory and uploads [on the device](https://claude.com/docs/third-party/claude-desktop/admin-console#where-your-data-goes), apart from your claude.ai account. To reach them, switch to **Claude Desktop Official** in CC Switch and restart Claude Desktop; switch back the same way.
+- **Restart Claude Desktop after every switch.** It reads the configuration only at startup.
+- **The key is stored in plain text** in CC Switch's database and in Claude Desktop's configuration (`~/Library/Application Support/Claude-3p/` on macOS, `%LOCALAPPDATA%\Claude-3p\` on Windows). If you replace the key file, import the provider again.
+- **CC Switch's Claude entry is separate.** It manages Claude Code's `~/.claude/settings.json`; the steps in [Desktop apps, such as Orca](#desktop-apps-such-as-orca) cover that.
+
 ## Choosing a model
 
 Claude Code v2.1.280 and later start on **Claude Opus 5.5** by default. Its Claude API ID, `claude-opus-5-5`, normalizes to Copilot's `claude-opus-5.5` when your catalog offers it. Earlier Claude Code versions don't support Opus 5.5; run `claude update` to upgrade.
@@ -304,6 +336,13 @@ With `ANTHROPIC_API_KEY`, first-run setup checks the connection to Anthropic, as
 <summary><b>A desktop app, such as Orca, says "Claude isn't signed in"</b></summary>
 
 The Claude Code it started didn't get the proxy's variables, which the launcher and the manual steps set only for one process or terminal. It then reports no credentials, and Orca checks this before sending. Put the variables in Claude Code's settings, as under [Desktop apps, such as Orca](#desktop-apps-such-as-orca), keep the proxy running, and start a new chat.
+
+</details>
+
+<details>
+<summary><b>Claude Desktop shows no projects or past chats after switching to the proxy</b></summary>
+
+That's how gateway mode works: Claude Desktop keeps a separate, local workspace and doesn't sign in to claude.ai, so your claude.ai projects and chats aren't available. Switch to **Claude Desktop Official** in CC Switch and restart Claude Desktop to see them. See [Claude Desktop, with CC Switch](#claude-desktop-with-cc-switch).
 
 </details>
 
