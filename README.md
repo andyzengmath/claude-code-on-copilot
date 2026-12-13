@@ -215,9 +215,9 @@ Claude Desktop can use the proxy as a [third-party gateway](https://claude.com/d
    '
    ```
 
-   The command doesn't print the key. CC Switch shows an import dialog, which warns that the address points to this machine; that's expected. Leave the switch toggle on and confirm.
+   The command doesn't print the key. CC Switch shows an import dialog, which warns that the address points to this machine; that's expected. Leave the switch toggle on and confirm. The link does put the key on the command line of `open` or `xdg-open`, where other users of the computer can see it for a moment, so on a shared computer add the provider by hand instead.
 
-   Or add it by hand: in CC Switch, select **Claude Desktop**, then **Add Provider** → **Custom configuration**. Enter the endpoint `http://127.0.0.1:18080`, without `/v1`, and the key from `node scripts/proxy.mjs --print-api-key`. Keep **Connection Mode** on **Direct**: the proxy speaks the Messages API and lists Claude model IDs at `/v1/models`, so no model mapping is needed.
+   On Windows, or to add it by hand: in CC Switch, select **Claude Desktop**, then **Add Provider** → **Custom configuration**. Enter the endpoint `http://127.0.0.1:18080`, without `/v1`, and the key from `node scripts/proxy.mjs --print-api-key`. Keep **Connection Mode** on **Direct**: the proxy speaks the Messages API and lists Claude model IDs at `/v1/models`, so no model mapping is needed.
 4. Fully quit Claude Desktop and reopen it. It shows "You're using Gateway", and its model menu lists the Claude models in your Copilot catalog.
 
 Without CC Switch, use Claude Desktop's own [configuration window](https://claude.com/docs/third-party/claude-desktop/in-app-configuration): **Help → Troubleshooting → Enable Developer Mode**, then **Developer → Configure Third-Party Inference…**. Set **Inference provider** to **Gateway**, **Credential kind** to **Static API key**, the base URL and key as above, and **Gateway auth scheme** to **Bearer**, then **Apply Changes**.
