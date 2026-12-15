@@ -244,6 +244,48 @@ export async function writeResponse(res, data, { signal, timeoutMs = 120000 } = 
   })
 }
 
+// Node's fetch keeps its connections in an undici Agent on globalThis, under
+// this symbol from undici 8 (Node 26) and the legacy one before. Any other
+// dispatcher, such as a proxy agent, has settings a new Agent would not copy.
+function nodeAgentClass() {
+  const symbol = Number.parseInt(process.versions.undici, 10) >= 8 ? "undici.globalDispatcher.2" : "undici.globalDispatcher.1"
+  const dispatcher = globalThis[Symbol.for(symbol)]
+  return dispatcher?.constructor?.name === "Agent" ? dispatcher.constructor : null
+}
+
+// On Node 26, fetch sends every request to Copilot over one HTTP/2
+// connection. If that connection stops answering without closing, every
+// request times out, and no new connection is ever made. So once a request
+// through the current connections times out, later requests get new ones; the
+// old connections close when their requests finish. Node's own pool is shared
+// with every other fetch in the process, so it is left open.
+export function createUpstreamConnections(fetchImpl, {
+  logger = console, agentClass = fetchImpl === globalThis.fetch ? nodeAgentClass : () => null,
+} = {}) {
+  let current = null
+  let closed = false
+  function renew(stalled) {
+    if (closed || stalled !== current) return
+    const Agent = agentClass()
+    if (!Agent) return
+    current = new Agent()
+    stalled?.close().catch(() => {})
+    logger.warn("Copilot did not answer in time; new requests use a new connection")
+  }
+  return {
+    fetch(url, init = {}) {
+      const dispatcher = current
+      const { signal } = init
+      signal?.addEventListener("abort", () => { if (signal.reason?.upstreamStalled) renew(dispatcher) }, { once: true })
+      return fetchImpl(url, dispatcher ? { ...init, dispatcher } : init)
+    },
+    close() {
+      closed = true
+      current?.close().catch(() => {})
+    },
+  }
+}
+
 // `timeoutMs` bounds each body read; `headersTimeoutMs` the wait for headers.
 export async function openResponse(fetchImpl, url, init, {
   signal: parentSignal, timeoutMs = 120000, headersTimeoutMs = timeoutMs, maxBytes = 64 * 1024 * 1024, logger = console,
@@ -260,7 +302,11 @@ export async function openResponse(fetchImpl, url, init, {
     })
   }
   async function wait(promise, phase, ms) {
-    const timer = setTimeout(() => controller.abort(new ProxyError(504, `Copilot ${phase} timed out after ${ms}ms`)), ms)
+    const timer = setTimeout(() => {
+      const error = new ProxyError(504, `Copilot ${phase} timed out after ${ms}ms`)
+      error.upstreamStalled = true
+      controller.abort(error)
+    }, ms)
     try {
       return await abortable(promise, signal)
     } finally {

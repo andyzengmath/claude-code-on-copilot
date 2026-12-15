@@ -9,7 +9,7 @@ import { getProxyKey, readAuthToken } from "./credentials.mjs"
 import { readConfig } from "./config.mjs"
 import { adaptToModel, claudeApiId, createModelCatalog, isRoutable, withoutSafeguards } from "./models.mjs"
 import { buildChatRequest, createStreamTranslator, translateResponseToAnthropic } from "./chat.mjs"
-import { abortError, ProxyError } from "./runtime.mjs"
+import { abortError, createUpstreamConnections, ProxyError } from "./runtime.mjs"
 import { consumeSSE, createSSEWriter, NativeMessageState, parseSSEData, validateNativeContentBlock } from "./sse.mjs"
 import { createSearchProvider } from "./search-providers.mjs"
 import { createWebSearchService, extractWebSearchConfig, prepareSearchRequest, runWebSearch } from "./search.mjs"
@@ -151,7 +151,7 @@ async function nativeMessage(upstream, onEvent, config) {
 }
 
 export function createProxyServer({
-  token, tokenProvider, proxyKey, fetchImpl = globalThis.fetch, searchProvider,
+  token, tokenProvider, proxyKey, fetchImpl: upstreamFetch = globalThis.fetch, searchProvider,
   config: overrides = {}, logger = console, upstreamBaseUrl = "https://api.githubcopilot.com",
   signal: shutdownSignal,
 } = {}) {
@@ -162,6 +162,8 @@ export function createProxyServer({
   const readToken = tokenProvider ?? (token ? async () => token : readAuthToken)
   const shutdown = new AbortController()
   const lifecycle = shutdownSignal ? AbortSignal.any([shutdownSignal, shutdown.signal]) : shutdown.signal
+  const connections = createUpstreamConnections(upstreamFetch, { logger })
+  const fetchImpl = connections.fetch
   const catalog = createModelCatalog({ fetchImpl, baseUrl, config, logger })
   const copilot = createUpstreamClient({ fetchImpl, baseUrl, config, logger })
   // Hosted search makes one attempt with the search deadline, since provider
@@ -483,6 +485,7 @@ export function createProxyServer({
     copilot.close()
     hostedClient.close()
     search.close()
+    connections.close()
   })
   return server
 }
