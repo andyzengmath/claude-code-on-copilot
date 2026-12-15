@@ -386,6 +386,8 @@ Inspect authenticated `/v1/models`, select an available identifier, and check th
 
 Inspect the returned error and `Retry-After`, reduce parallelism, or adjust documented bounds. Raising retries cannot safely repair ambiguous network failures. "Copilot is cooling down" means Copilot recently answered another request with a 429 or 503 and a `Retry-After`; the proxy holds requests back for that time, at most a minute.
 
+A 504 "Copilot request timed out after 120000ms" means Copilot did not answer within `COPILOT_REQUEST_TIMEOUT_MS`. The proxy then sends later requests over a new connection, so Claude Code's retry normally succeeds. On Node 26, earlier versions kept using a connection that had stopped answering, and every request timed out until the proxy was restarted.
+
 </details>
 
 <details>

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { EventEmitter } from "node:events"
+import { EventEmitter, once } from "node:events"
+import { createServer } from "node:http"
 import { setImmediate as nextTurn } from "node:timers/promises"
 import test from "node:test"
 import * as runtime from "./runtime.mjs"
@@ -257,6 +258,70 @@ test("the header wait has its own deadline, while each body read keeps the idle 
     return new Response(new ReadableStream({ start() {} }))
   }, "https://fixture.invalid", {}, { timeoutMs: 20, headersTimeoutMs: 5000 })
   await assert.rejects(upstream.text(), (error) => error.status === 504 && /body read timed out after 20ms/.test(error.message))
+})
+
+test("a Copilot timeout moves later requests to new connections, once for each stalled pool", async () => {
+  const agents = []
+  class Agent {
+    constructor() { this.closed = false; agents.push(this) }
+    async close() { this.closed = true }
+  }
+  const dispatchers = []
+  const warnings = []
+  const connections = runtime.createUpstreamConnections((url, init) => {
+    dispatchers.push(init.dispatcher)
+    return new Promise(() => {})
+  }, { logger: { warn: (line) => warnings.push(line) }, agentClass: () => Agent })
+  const open = (options) => runtime.openResponse(connections.fetch, "https://fixture.invalid", {}, options)
+  const timedOut = (error) => error.status === 504
+  const client = new AbortController()
+  const abandoned = open({ timeoutMs: 1000, signal: client.signal })
+  await nextTurn()
+  client.abort()
+  await assert.rejects(abandoned, (error) => error.name === "AbortError")
+  assert.equal(agents.length, 0)
+  await Promise.all([
+    assert.rejects(open({ timeoutMs: 20 }), timedOut),
+    assert.rejects(open({ timeoutMs: 40 }), timedOut),
+  ])
+  assert.equal(agents.length, 1)
+  await assert.rejects(open({ timeoutMs: 20 }), timedOut)
+  assert.deepEqual(dispatchers, [undefined, undefined, undefined, agents[0]])
+  assert.deepEqual(agents.map((agent) => agent.closed), [true, false])
+  assert.equal(warnings.length, 2)
+})
+
+test("after a Copilot timeout, Node's fetch uses a new connection pool, and the replaced pool closes once its requests finish", { timeout: 15000 }, async (t) => {
+  const served = new Map()
+  const arrivals = new Map()
+  const server = createServer((req, res) => {
+    served.set(req.url, { socket: req.socket, res })
+    if (req.url === "/ok") res.end("ok")
+    arrivals.get(req.url)?.()
+  })
+  // Idle connections then stay open for a minute, unless their pool is closed.
+  server.keepAliveTimeout = 60000
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const warnings = []
+  const connections = runtime.createUpstreamConnections(globalThis.fetch, { logger: { warn: (line) => warnings.push(line) } })
+  t.after(() => { connections.close(); server.closeAllConnections(); server.close() })
+  const base = `http://127.0.0.1:${server.address().port}`
+  const open = (path, timeoutMs = 5000) => runtime.openResponse(connections.fetch, `${base}${path}`, {}, { timeoutMs })
+  const stall = (path) => assert.rejects(open(path, 100), (error) => error.status === 504)
+
+  await stall("/stall")
+  const arrival = new Promise((resolve) => arrivals.set("/slow", resolve))
+  const slow = open("/slow")
+  await arrival
+  await stall("/stall2")
+  assert.equal(warnings.length, 2)
+  const { socket, res } = served.get("/slow")
+  const closed = once(socket, "close")
+  res.end("slow")
+  assert.equal(await (await slow).text(), "slow")
+  await closed
+  assert.equal(await (await open("/ok")).text(), "ok")
 })
 
 test("relay headers discard decompression lengths and connection-nominated hop headers", () => {
