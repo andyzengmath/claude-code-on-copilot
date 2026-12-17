@@ -1472,6 +1472,30 @@ test("a hosted search timeout pauses hosted search for a minute", { timeout: 500
   }
 })
 
+// An abort marked upstreamStalled moves later Copilot requests to new connections.
+test("a hosted search deadline that expires after dispatch marks /responses as stalled before the fallback starts", { timeout: 5000 }, async (t) => {
+  for (const [name, respond, stalled] of [
+    ["no answer within the search deadline", () => new Promise(() => {}), true],
+    ["a hosted answer that arrived in time", () => Response.json(hostedReply()), false],
+  ]) {
+    let responses
+    let fallbackSawStall
+    const rounds = []
+    const f = await fixture(t, (call) => {
+      if (call.url.pathname === "/responses") {
+        responses = call
+        return respond()
+      }
+      fallbackSawStall ??= responses.signal.reason?.upstreamStalled === true
+      return emulationRound(JSON.parse(call.body), rounds)
+    }, { ...withLuna, config: { searchTimeoutMs: 50 }, searchProvider: async () => [providerResult] })
+    await (await f.request(nestedWebSearch({ stream: false }))).json()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(responses.signal.reason?.upstreamStalled === true, stalled, name)
+    if (stalled) assert.equal(fallbackSawStall, true, `${name}: marked before the fallback`)
+  }
+})
+
 // The admission gate is shared with Claude requests, so its errors say nothing about /responses.
 test("an error raised before /responses answers neither pauses hosted search nor is logged as its answer", { timeout: 5000 }, async (t) => {
   let now = Date.now()
