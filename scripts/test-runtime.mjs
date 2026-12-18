@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
 import { EventEmitter, once } from "node:events"
-import { createServer } from "node:http"
 import { setImmediate as nextTurn } from "node:timers/promises"
+import { fileURLToPath } from "node:url"
 import test from "node:test"
 import * as runtime from "./runtime.mjs"
 import { readConfig } from "./config.mjs"
@@ -291,37 +292,40 @@ test("a Copilot timeout moves later requests to new connections, once for each s
   assert.equal(warnings.length, 2)
 })
 
-test("after a Copilot timeout, Node's fetch uses a new connection pool, and the replaced pool closes once its requests finish", { timeout: 15000 }, async (t) => {
-  const served = new Map()
-  const arrivals = new Map()
-  const server = createServer((req, res) => {
-    served.set(req.url, { socket: req.socket, res })
-    if (req.url === "/ok") res.end("ok")
-    arrivals.get(req.url)?.()
+// Node's fetch uses one global dispatcher per process, which proxy variables
+// in the environment replace, so each case runs in a process of its own.
+const proxyVariables = /^(node_use_env_proxy|https?_proxy|no_proxy|all_proxy)$/i
+async function renewalScenario(scenario, extraEnv = {}) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !proxyVariables.test(name)))
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./test-helpers/upstream-connections.mjs", import.meta.url)), scenario], {
+    env: { ...env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"],
   })
-  // Idle connections then stay open for a minute, unless their pool is closed.
-  server.keepAliveTimeout = 60000
-  server.listen(0, "127.0.0.1")
-  await once(server, "listening")
-  const warnings = []
-  const connections = runtime.createUpstreamConnections(globalThis.fetch, { logger: { warn: (line) => warnings.push(line) } })
-  t.after(() => { connections.close(); server.closeAllConnections(); server.close() })
-  const base = `http://127.0.0.1:${server.address().port}`
-  const open = (path, timeoutMs = 5000) => runtime.openResponse(connections.fetch, `${base}${path}`, {}, { timeoutMs })
-  const stall = (path) => assert.rejects(open(path, 100), (error) => error.status === 504)
+  let stdout = ""
+  let stderr = ""
+  child.stdout.on("data", (chunk) => { stdout += chunk })
+  child.stderr.on("data", (chunk) => { stderr += chunk })
+  const [code] = await once(child, "exit")
+  assert.equal(code, 0, stderr)
+  return JSON.parse(stdout)
+}
 
-  await stall("/stall")
-  const arrival = new Promise((resolve) => arrivals.set("/slow", resolve))
-  const slow = open("/slow")
-  await arrival
-  await stall("/stall2")
-  assert.equal(warnings.length, 2)
-  const { socket, res } = served.get("/slow")
-  const closed = once(socket, "close")
-  res.end("slow")
-  assert.equal(await (await slow).text(), "slow")
-  await closed
-  assert.equal(await (await open("/ok")).text(), "ok")
+test("after a Copilot timeout, Node's fetch uses a new connection pool, and the replaced pool closes once its requests finish", { timeout: 15000 }, async () => {
+  const result = await renewalScenario("default")
+  assert.equal(result.warnings.length, 2)
+})
+
+test("a global Agent with its own settings is kept after a Copilot timeout", { timeout: 15000 }, async () => {
+  const result = await renewalScenario("configured")
+  assert.deepEqual(result, { warnings: [], dispatcher: "Agent", kept: true })
+})
+
+test("the dispatcher that proxy variables set up is kept after a Copilot timeout", { timeout: 15000 }, async (t) => {
+  const result = await renewalScenario("env", {
+    NODE_USE_ENV_PROXY: "1", HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1",
+  })
+  if (result.dispatcher === undefined || result.dispatcher === "Agent") return t.skip("this Node version ignores NODE_USE_ENV_PROXY")
+  assert.deepEqual(result.warnings, [])
+  assert.equal(result.kept, true)
 })
 
 test("relay headers discard decompression lengths and connection-nominated hop headers", () => {

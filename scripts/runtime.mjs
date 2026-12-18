@@ -245,12 +245,19 @@ export async function writeResponse(res, data, { signal, timeoutMs = 120000 } = 
 }
 
 // Node's fetch keeps its connections in an undici Agent on globalThis, under
-// this symbol from undici 8 (Node 26) and the legacy one before. Any other
-// dispatcher, such as a proxy agent, has settings a new Agent would not copy.
+// this symbol from undici 8 (Node 26) and the legacy one before. A new Agent
+// can stand in for it only while it has the default settings: one given
+// settings of its own, such as a CA, or any other dispatcher, such as a proxy
+// agent, is kept, since a new Agent would not copy them.
 function nodeAgentClass() {
   const symbol = Number.parseInt(process.versions.undici, 10) >= 8 ? "undici.globalDispatcher.2" : "undici.globalDispatcher.1"
   const dispatcher = globalThis[Symbol.for(symbol)]
-  return dispatcher?.constructor?.name === "Agent" ? dispatcher.constructor : null
+  if (dispatcher?.constructor?.name !== "Agent") return null
+  const internal = (name) => dispatcher[Object.getOwnPropertySymbols(dispatcher).find((key) => key.description === name)]
+  const options = internal("options")
+  const defaults = options && internal("factory")?.name === "defaultFactory" &&
+    Object.entries(options).every(([name, value]) => value === undefined || (name === "maxOrigins" && value === Infinity))
+  return defaults ? dispatcher.constructor : null
 }
 
 // On Node 26, fetch sends every request to Copilot over one HTTP/2
