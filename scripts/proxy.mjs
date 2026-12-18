@@ -5,7 +5,7 @@ import { createServer } from "node:http"
 import { createServer as createTcpServer } from "node:net"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { getProxyKey, readAuthToken } from "./credentials.mjs"
+import { authFilePath, getProxyKey, readAuthToken } from "./credentials.mjs"
 import { readConfig } from "./config.mjs"
 import { adaptToModel, claudeApiId, createModelCatalog, isRoutable, withoutSafeguards } from "./models.mjs"
 import { buildChatRequest, createStreamTranslator, translateResponseToAnthropic } from "./chat.mjs"
@@ -40,8 +40,8 @@ function jsonResponse(res, status, body, headers = {}) {
 // Claude Code takes a 401 to mean its API key, and only the local key should
 // get one. Copilot rejecting the saved GitHub sign-in needs a new sign-in, so
 // it is a 502 that says so, and retrying helps neither.
-function signInRejected(error) {
-  return new ProxyError(502, "Copilot rejected the saved GitHub sign-in (HTTP 401). Run node scripts/auth.mjs to sign in again.",
+function signInRejected(error, signInCommand) {
+  return new ProxyError(502, `Copilot rejected the saved GitHub sign-in (HTTP 401). Run ${signInCommand} to sign in again.`,
     "api_error", { ...error.headers, "x-should-retry": "false" })
 }
 
@@ -153,7 +153,7 @@ async function nativeMessage(upstream, onEvent, config) {
 export function createProxyServer({
   token, tokenProvider, proxyKey, fetchImpl: upstreamFetch = globalThis.fetch, searchProvider,
   config: overrides = {}, logger = console, upstreamBaseUrl = "https://api.githubcopilot.com",
-  signal: shutdownSignal,
+  signal: shutdownSignal, signInCommand = "node scripts/auth.mjs",
 } = {}) {
   if (typeof proxyKey !== "string" || !proxyKey) throw new TypeError("A local proxy API key is required")
   const key = Buffer.from(proxyKey)
@@ -192,8 +192,8 @@ export function createProxyServer({
     try {
       return await readToken()
     } catch (error) {
-      logger.error(`Cannot read the saved GitHub sign-in (${typeof error?.code === "string" ? error.code : error?.name ?? "error"}); run node scripts/auth.mjs`)
-      const failure = new ProxyError(503, "The proxy cannot read the saved GitHub sign-in. Run node scripts/auth.mjs to sign in again.",
+      logger.error(`Cannot read the saved GitHub sign-in (${typeof error?.code === "string" ? error.code : error?.name ?? "error"}); run ${signInCommand}`)
+      const failure = new ProxyError(503, `The proxy cannot read the saved GitHub sign-in. Run ${signInCommand} to sign in again.`,
         "api_error", { "x-should-retry": "false" })
       failure.logged = true
       throw failure
@@ -428,11 +428,11 @@ export function createProxyServer({
       }
       // Once the local key is accepted, a 401 can only come from Copilot.
       const signIn = ctx.authorized && caught.status === 401
-      const error = signIn ? signInRejected(caught) : caught
+      const error = signIn ? signInRejected(caught, signInCommand) : caught
       // Log what the operator must fix, including failures before inference
       // such as a catalog outage, but not the client's own mistakes (4xx) or
       // an unreadable sign-in, which getToken already logged.
-      if (signIn) logger.error("Copilot rejected the saved GitHub sign-in (HTTP 401); run node scripts/auth.mjs")
+      if (signIn) logger.error(`Copilot rejected the saved GitHub sign-in (HTTP 401); run ${signInCommand}`)
       else if (ctx.inference || (ctx.authorized && !error.logged && !(error.status < 500))) {
         logger.error(`Proxy request failed: ${error.status ?? 500} ${error.name}`)
       }
@@ -510,20 +510,28 @@ async function holdIPv6Loopback(server, port) {
   return loopback
 }
 
-export async function startServer() {
-  const args = process.argv.slice(2)
+// `command` and `signInCommand` are how the user runs this proxy and its
+// sign-in, for the messages that name them.
+export async function startServer({
+  args = process.argv.slice(2), command = "node scripts/proxy.mjs", signInCommand = "node scripts/auth.mjs",
+} = {}) {
   if (args.length) {
     if (args.length === 1 && args[0] === "--print-api-key") {
       console.log(await getProxyKey())
       return
     }
-    throw new Error("Usage: node scripts/proxy.mjs [--print-api-key]; configure the server with environment variables")
+    throw new Error(`Usage: ${command} [--print-api-key]; configure the server with environment variables`)
   }
   const config = readConfig()
-  await readAuthToken()
+  try {
+    await readAuthToken()
+  } catch (error) {
+    if (error.code === "ENOENT") throw new Error(`No saved GitHub sign-in at ${resolve(authFilePath())}; run ${signInCommand} first`)
+    throw error
+  }
   const proxyKey = await getProxyKey()
   const shutdown = new AbortController()
-  const server = createProxyServer({ proxyKey, config, signal: shutdown.signal })
+  const server = createProxyServer({ proxyKey, config, signal: shutdown.signal, signInCommand })
   server.listen(config.port, config.host)
   try {
     await once(server, "listening")

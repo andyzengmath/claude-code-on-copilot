@@ -14,6 +14,7 @@ import { savePrivateJson } from "./credentials.mjs"
 import { fixture } from "./test-helpers/gateway.mjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
+const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
 const bash = process.env.COPILOT_TEST_BASH || (process.platform === "win32"
   ? [
     join(process.env.ProgramFiles || "C:\\Program Files", "Git", "bin", "bash.exe"),
@@ -109,8 +110,10 @@ control.unref();
   return { env, directory }
 }
 
-async function launch(t, env, args = [], trace = false) {
-  const child = spawn(bash, [...(trace ? ["-x"] : []), "scripts/launch.sh", ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] })
+// `cli`: run the launcher through the package command, as npx does.
+async function launch(t, env, args = [], { trace = false, cli = false } = {}) {
+  const [file, ...prefix] = cli ? [process.execPath, cliFile, "launch"] : [bash, ...(trace ? ["-x"] : []), "scripts/launch.sh"]
+  const child = spawn(file, [...prefix, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] })
   let stdout = ""
   let stderr = ""
   child.stdout.on("data", (chunk) => { stdout += chunk })
@@ -155,6 +158,16 @@ test("launcher hands the configured key to Claude as its auth token and unsets a
   assert.deepEqual(client.args, ["-p", "fixture with spaces"])
 })
 
+test("the package command's launch passes Claude Code's arguments through the launcher", options, async (t) => {
+  const f = await fixture(t, () => assert.fail("no upstream calls expected"))
+  const { env } = await setup(t, f.server.address().port, f.key)
+  const result = await launch(t, env, ["-p", "fixture with spaces"], { cli: true })
+  assert.equal(result.code, 0, result.stderr)
+  const client = JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8"))
+  assert.equal(client.keyAccepted, true)
+  assert.deepEqual(client.args, ["-p", "fixture with spaces"])
+})
+
 test("launcher Node fallback stays available for other sessions after the initial Claude exits", options, async (t) => {
   const port = await availablePort()
   const { env } = await setup(t, port)
@@ -167,7 +180,7 @@ test("launcher Node fallback stays available for other sessions after the initia
 test("launcher shell tracing cannot print the local API key", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
   const { env } = await setup(t, f.server.address().port, f.key)
-  const result = await launch(t, env, [], true)
+  const result = await launch(t, env, [], { trace: true })
   assert.equal(result.code, 0)
   assert.equal(result.stdout.includes(f.key), false)
   assert.equal(result.stderr.includes(f.key), false)

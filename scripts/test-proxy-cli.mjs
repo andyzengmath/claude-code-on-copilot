@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { execFile, spawn } from "node:child_process"
 import { createHmac, randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -13,6 +13,8 @@ import { getProxyKey, savePrivateJson } from "./credentials.mjs"
 
 const exec = promisify(execFile)
 const proxyFile = fileURLToPath(new URL("./proxy.mjs", import.meta.url))
+const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
+const root = fileURLToPath(new URL("../", import.meta.url))
 
 async function environment(t) {
   const directory = await mkdtemp(join(tmpdir(), "copilot-proxy-cli-"))
@@ -27,10 +29,10 @@ async function environment(t) {
 }
 
 // Starts the CLI proxy with a fixture sign-in; resolves once it is listening.
-async function startProxy(t, env) {
+async function startProxy(t, env, file = proxyFile) {
   await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "cli-fixture-upstream-token" })
   const key = await getProxyKey({ filePath: env.COPILOT_PROXY_KEY_FILE })
-  const child = spawn(process.execPath, [proxyFile], { env, stdio: ["ignore", "pipe", "pipe"] })
+  const child = spawn(process.execPath, [file], { env, stdio: ["ignore", "pipe", "pipe"] })
   const closed = new Promise((resolve) => child.once("close", resolve))
   t.after(async () => {
     if (child.exitCode === null && !child.killed) child.kill()
@@ -122,4 +124,50 @@ test("when another process holds [::1] on its port, the proxy warns clients to u
   }
   assert.match(output.stderr, new RegExp(`another process is listening on \\[::1\\]:${port}\\. Clients using http://localhost:${port} may reach another process; use http://127\\.0\\.0\\.1:${port} instead`))
   assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200)
+})
+
+test("the package command runs the proxy, and prints the same local key as the proxy script", { timeout: 20000 }, async (t) => {
+  const env = await environment(t)
+  const printed = await exec(process.execPath, [cliFile, "--print-api-key"], { env, timeout: 15000 })
+  assert.equal(printed.stdout, (await exec(process.execPath, [proxyFile, "--print-api-key"], { env, timeout: 15000 })).stdout)
+  const { port } = await startProxy(t, env, cliFile)
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200)
+})
+
+test("without a saved sign-in, startup names the sign-in command for the way the proxy was started", async (t) => {
+  const env = await environment(t)
+  for (const [file, invokedBy, command] of [
+    [proxyFile, "", "node scripts/auth.mjs"],
+    [cliFile, "", "claude-code-on-copilot auth"],
+    [cliFile, "npx", "npx claude-code-on-copilot auth"],
+  ]) {
+    const failure = await exec(process.execPath, [file], { env: { ...env, npm_lifecycle_event: invokedBy }, timeout: 15000 })
+      .then(() => assert.fail("startup succeeded"), (error) => error)
+    assert.equal(failure.code, 1)
+    assert.ok(failure.stderr.includes(`; run ${command} first`), failure.stderr)
+  }
+})
+
+test("the package command shows its usage for --help, and fails on an unknown command instead of starting", async (t) => {
+  const env = await environment(t)
+  assert.match((await exec(process.execPath, [cliFile, "--help"], { env, timeout: 15000 })).stdout, /^Usage: /)
+  const typo = await exec(process.execPath, [cliFile, "atuh"], { env, timeout: 15000 })
+    .then(() => assert.fail("an unknown command succeeded"), (error) => error)
+  assert.equal(typo.code, 1)
+  assert.match(typo.stderr, /^Usage: /)
+})
+
+test("the npm package contains the command and every runtime script, and no tests", { timeout: 180000 }, async (t) => {
+  // npm test sets npm_execpath to npm's own script.
+  const npm = process.env.npm_execpath
+  if (!npm?.endsWith(".js")) { t.skip("run through npm test to check the package contents"); return }
+  // npm can take a minute to start where antivirus scans each file it loads.
+  const { stdout } = await exec(process.execPath, [npm, "pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root, timeout: 170000 })
+  const packed = JSON.parse(stdout)[0].files.map((file) => file.path)
+  const { bin } = JSON.parse(await readFile(join(root, "package.json"), "utf8"))
+  const scripts = (await readdir(join(root, "scripts"))).filter((name) => /\.(?:mjs|sh)$/.test(name) && !name.startsWith("test-"))
+  for (const path of [bin["claude-code-on-copilot"], ...scripts.map((name) => `scripts/${name}`)]) {
+    assert.ok(packed.includes(path), `${path} is missing from the package`)
+  }
+  assert.deepEqual(packed.filter((path) => /(?:^|\/)test-/.test(path)), [])
 })
