@@ -1,0 +1,519 @@
+import contextlib
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import uuid
+
+
+SCRIPT = Path(__file__).with_name("desktop-history-sync.py")
+spec = importlib.util.spec_from_file_location("desktop_history_sync", SCRIPT)
+sync = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sync)
+
+
+class HistorySyncTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="desktop history ")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.left_profile = self.root / "Claude"
+        self.right_profile = self.root / "Claude-3p"
+        self.left = self.namespace(self.left_profile)
+        self.right = self.namespace(self.right_profile)
+        self.transcripts = self.root / "projects"
+        self.transcripts.mkdir()
+        self.config = {
+            "left": str(self.left),
+            "right": str(self.right),
+            "transcripts": str(self.transcripts),
+            "state_dir": str(self.root / "sync state"),
+        }
+        self.session = str(uuid.uuid4())
+        self.record = {
+            "recordKind": "ccd",
+            "sessionId": "local_" + self.session,
+            "cliSessionId": self.session,
+            "cwd": "/example/repo",
+            "title": "Original conversation",
+            "model": "claude-opus-5-5",
+            "createdAt": 1000,
+            "lastActivityAt": 2000,
+            "completedTurns": 2,
+            "permissionMode": "auto",
+            "remoteMcpServersConfig": [{"headers": {"Authorization": "private-key"}}],
+            "pendingFirstStart": {"task": "Do not run this"},
+        }
+        self.transcript(self.session)
+
+    def namespace(self, profile):
+        directory = profile / "claude-code-sessions" / str(uuid.uuid4()) / str(uuid.uuid4())
+        directory.mkdir(parents=True)
+        (profile / "running-app.lock").touch()
+        return directory
+
+    def transcript(self, session):
+        directory = self.transcripts / "-example-repo"
+        directory.mkdir(exist_ok=True)
+        (directory / (session + ".jsonl")).write_text('{"type":"assistant"}\n')
+
+    def file(self, directory):
+        return directory / ("local_" + self.session + ".json")
+
+    def write(self, directory, **changes):
+        record = {**self.record, **changes}
+        self.file(directory).write_text(json.dumps(record))
+        return record
+
+    @contextlib.contextmanager
+    def active(self, profile):
+        with (profile / "running-app.lock").open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+    def test_copies_in_both_directions_without_credentials_or_pending_work(self):
+        for source, target in [(self.left, self.right), (self.right, self.left)]:
+            with self.subTest(source=source):
+                self.write(source)
+                result = sync.sync_history(self.config)
+                copied = json.loads(self.file(target).read_text())
+                self.assertEqual(copied["cliSessionId"], self.session)
+                self.assertEqual(copied["title"], "Original conversation")
+                self.assertEqual(copied["permissionMode"], "default")
+                self.assertNotIn("remoteMcpServersConfig", copied)
+                self.assertNotIn("pendingFirstStart", copied)
+                self.assertEqual(result["copied"], 1)
+                self.assertEqual(self.file(target).stat().st_mode & 0o777, 0o600)
+                self.file(source).unlink()
+                self.file(target).unlink()
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+
+    def test_updates_round_trip_preserving_destination_settings_and_backups(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        self.write(self.left, title="Updated on subscription", lastActivityAt=3000)
+        target = json.loads(self.file(self.right).read_text())
+        target["permissionMode"] = "plan"
+        target["remoteMcpServersConfig"] = [{"name": "gateway-only"}]
+        self.file(self.right).write_text(json.dumps(target))
+        result = sync.sync_history(self.config)
+        updated = json.loads(self.file(self.right).read_text())
+        self.assertEqual(updated["title"], "Updated on subscription")
+        self.assertEqual(updated["permissionMode"], "plan")
+        self.assertEqual(updated["remoteMcpServersConfig"], [{"name": "gateway-only"}])
+        self.assertEqual(result["updated"], 1)
+        self.assertTrue(list((self.root / "sync state/backups").rglob("*.json")))
+        updated.update(title="Updated on Gateway", lastActivityAt=4000)
+        self.file(self.right).write_text(json.dumps(updated))
+        sync.sync_history(self.config)
+        self.assertEqual(json.loads(self.file(self.left).read_text())["title"], "Updated on Gateway")
+        self.assertEqual(json.loads(self.file(self.left).read_text())["permissionMode"], "auto")
+
+    def test_preserves_nested_sessions_forks_and_delivered_communications(self):
+        child, grandchild, fork, earlier = [str(uuid.uuid4()) for _ in range(4)]
+        message = str(uuid.uuid4())
+        note = {
+            "at": 2000, "batch": 1, "messageUuid": message,
+            "report": "finished", "sessionId": "local_" + child, "title": "Child",
+            "userFork": False,
+        }
+        receipt = {
+            "messageId": str(uuid.uuid4()), "toolUseId": "toolu_example",
+            "targetSessionId": "local_" + child, "sentAt": 1000,
+            "delivery": "delivered", "deliveredAt": 1500, "readAt": 1600,
+        }
+        records = {
+            self.session: {
+                **self.record, "sideSessionNotes": [note], "peerReceipts": [receipt],
+                "priorCliSessionIds": [earlier], "peerMessaged": True,
+                "queuedSideSessionNotes": [{"body": "Do not replay this"}],
+            },
+        }
+        for session, parent, depth in [(child, self.session, 1), (grandchild, child, 2)]:
+            records[session] = {
+                **self.record, "sessionId": "local_" + session, "cliSessionId": session,
+                "spawnedFrom": {
+                    "sessionId": "local_" + parent, "sideSession": True,
+                    "taskId": "task_example", "name": "child", "title": "Child",
+                },
+                "startChain": {"firstSessionId": "local_" + self.session, "depth": depth},
+                "lastTurnReport": "Completed child work",
+            }
+        records[fork] = {
+            **self.record, "sessionId": "local_" + fork, "cliSessionId": fork,
+            "forkedFromSessionId": "local_" + child, "forkedAtMessageUuid": message,
+            "lineageDetached": False,
+            "spawnedFrom": {
+                "sessionId": "local_" + child, "title": "Fork", "name": "fork",
+                "taskId": "task_fork", "sideSession": False, "sharedCheckout": True,
+                "userFork": True, "wakeParent": False, "handOff": False,
+            },
+        }
+        for session, record in records.items():
+            self.transcript(session)
+            (self.left / (record["sessionId"] + ".json")).write_text(json.dumps(record))
+        self.transcript(earlier)
+        before = {p: p.read_bytes() for p in self.transcripts.rglob("*.jsonl")}
+        sync.sync_history(self.config)
+        for record in records.values():
+            copied = json.loads((self.right / (record["sessionId"] + ".json")).read_text())
+            for key in ("spawnedFrom", "startChain", "lastTurnReport", "sideSessionNotes",
+                        "peerReceipts", "priorCliSessionIds", "peerMessaged",
+                        "forkedFromSessionId", "forkedAtMessageUuid", "lineageDetached"):
+                if key in record:
+                    self.assertEqual(copied.get(key), record[key], key)
+            self.assertNotIn("queuedSideSessionNotes", copied)
+        root = json.loads(self.file(self.right).read_text())
+        root["sideSessionNotes"].append({**note, "messageUuid": str(uuid.uuid4()), "at": 3000})
+        self.file(self.right).write_text(json.dumps(root))
+        sync.sync_history(self.config)
+        self.assertEqual(json.loads(self.file(self.left).read_text())["sideSessionNotes"],
+                         root["sideSessionNotes"])
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+    def test_restores_history_links_to_existing_mirrors_without_copying_nested_settings(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        parent, previous = "local_" + str(uuid.uuid4()), str(uuid.uuid4())
+        links = {
+            "spawnedFrom": {"sessionId": parent, "sideSession": True},
+            "startChain": {"firstSessionId": parent, "depth": 1},
+            "spawnSeed": {"worktreeHookBased": False},
+            "folderPlace": {
+                "cwd": "/example/repo", "realPath": "/example/repo",
+                "origin": {"cwd": "/example", "realPath": "/example"},
+            },
+            "rewindEdges": [{
+                "at": 2000, "child": self.session, "cwd": "/example/repo",
+                "forkPoint": str(uuid.uuid4()), "id": str(uuid.uuid4()), "parent": previous,
+            }],
+            "clearHistory": {
+                "current": {"byRewind": True, "clearedAt": 2000, "id": self.session, "parent": previous},
+                "left": [{"boxAfterAnswer": False, "cliSessionId": previous,
+                          "folder": "/example/repo", "id": previous}],
+            },
+        }
+        self.write(self.left, **{
+            **links,
+            "spawnedFrom": {**links["spawnedFrom"], "credentials": {"token": "private"}},
+            "spawnSeed": {**links["spawnSeed"], "task": "Do not run"},
+            "clearHistory": {**links["clearHistory"], "pendingFirstStart": {"task": "Do not run"}},
+        })
+        target = json.loads(self.file(self.right).read_text())
+        target["permissionMode"] = "plan"
+        self.file(self.right).write_text(json.dumps(target))
+        sync.sync_history(self.config)
+        copied = json.loads(self.file(self.right).read_text())
+        for key, value in links.items():
+            self.assertEqual(copied.get(key), value, key)
+        self.assertEqual(copied["permissionMode"], "plan")
+
+    def test_preserves_git_pr_status_without_transferring_automatic_fix_permissions(self):
+        pr = {
+            "provider": "github", "host": "github.com", "repo": "example/repo",
+            "prNumber": 42, "branch": "feature", "baseRef": "main",
+            "url": "https://github.com/example/repo/pull/42", "state": "open", "own": True,
+        }
+        branches = {"workedBranches": ["feature"], "writtenBranches": ["/example/repo\0feature"]}
+        self.write(self.left, prs=[{
+            **pr, "autoFix": True, "autoFixBase": "source-only",
+            "credentials": {"token": "private"},
+        }], gitAnchors=[{"gitRoot": "/example/repo", "trustedAt": 1000}], **branches)
+        sync.sync_history(self.config)
+        copied = json.loads(self.file(self.right).read_text())
+        self.assertEqual(copied.get("prs"), [pr])
+        for key, value in branches.items():
+            self.assertEqual(copied.get(key), value)
+        self.assertNotIn("gitAnchors", copied)
+        copied["prs"][0].update(autoFix=True, autoFixBase="gateway-only")
+        self.file(self.right).write_text(json.dumps(copied))
+        self.write(self.left, title="Source update", prs=[{**pr, "autoFix": False}], **branches)
+        sync.sync_history(self.config)
+        copied = json.loads(self.file(self.right).read_text())
+        self.assertTrue(copied["prs"][0]["autoFix"])
+        self.assertEqual(copied["prs"][0]["autoFixBase"], "gateway-only")
+        copied["prs"][0].update(state="merged", mergedSeenAt=3000)
+        self.file(self.right).write_text(json.dumps(copied))
+        sync.sync_history(self.config)
+        restored = json.loads(self.file(self.left).read_text())
+        self.assertEqual(restored["prs"][0]["state"], "merged")
+        self.assertEqual(restored["prs"][0]["mergedSeenAt"], 3000)
+        self.assertFalse(restored["prs"][0]["autoFix"])
+        self.assertNotIn("autoFixBase", restored["prs"][0])
+
+    def test_skips_malformed_structural_history_instead_of_publishing_it(self):
+        for field, value in [
+            ("spawnedFrom", "not an object"), ("sideSessionNotes", [False]),
+            ("peerReceipts", [{"messageId": {"credentials": "private"}}]),
+        ]:
+            with self.subTest(field=field):
+                self.write(self.left, **{field: value})
+                sync.sync_history(self.config)
+                self.assertFalse(self.file(self.right).exists())
+
+    def test_unchanged_run_does_not_rewrite_metadata_or_transcripts(self):
+        self.write(self.left)
+        before = (self.transcripts / "-example-repo" / (self.session + ".jsonl")).read_bytes()
+        sync.sync_history(self.config)
+        modified = self.file(self.right).stat().st_mtime_ns
+        result = sync.sync_history(self.config)
+        self.assertEqual(result["copied"] + result["updated"] + result["conflicts"], 0)
+        self.assertEqual(self.file(self.right).stat().st_mtime_ns, modified)
+        self.assertEqual((self.transcripts / "-example-repo" / (self.session + ".jsonl")).read_bytes(), before)
+
+    def test_both_side_edits_are_backed_up_and_neither_is_overwritten(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        self.write(self.left, title="Subscription edit")
+        self.write(self.right, title="Gateway edit")
+        before = [self.file(d).read_bytes() for d in [self.left, self.right]]
+        result = sync.sync_history(self.config)
+        self.assertEqual(result["conflicts"], 1)
+        self.assertEqual([self.file(d).read_bytes() for d in [self.left, self.right]], before)
+        backups = list((self.root / "sync state/backups").rglob("*.json"))
+        self.assertGreaterEqual(len(backups), 2)
+        count = len(backups)
+        sync.sync_history(self.config)
+        self.assertEqual(len(list((self.root / "sync state/backups").rglob("*.json"))), count)
+
+    def test_initial_collision_is_not_resolved_by_timestamp(self):
+        self.write(self.left, title="Left", lastActivityAt=9999)
+        self.write(self.right, title="Right", lastActivityAt=1)
+        result = sync.sync_history(self.config)
+        self.assertEqual(result["conflicts"], 1)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Right")
+
+    def test_missing_previously_mirrored_record_is_not_resurrected(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        self.file(self.right).unlink()
+        sync.sync_history(self.config)
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+        self.assertTrue(self.file(self.left).exists())
+
+    def test_deletion_markers_prevent_importing_old_sessions(self):
+        self.write(self.left)
+        (self.right / ("deleted_" + self.session)).touch()
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+
+    def test_does_not_write_to_active_destination_but_can_read_active_source(self):
+        self.write(self.left)
+        with self.active(self.right_profile):
+            result = sync.sync_history(self.config)
+            self.assertFalse(self.file(self.right).exists())
+            self.assertGreater(result["deferred"], 0)
+        with self.active(self.left_profile):
+            result = sync.sync_history(self.config)
+            self.assertEqual(result["copied"], 1)
+
+    def test_source_edit_is_not_acknowledged_until_destination_is_writable(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        self.write(self.left, title="New title")
+        with self.active(self.right_profile):
+            sync.sync_history(self.config)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Original conversation")
+        sync.sync_history(self.config)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "New title")
+
+    def test_dry_run_has_no_writes(self):
+        self.write(self.left)
+        result = sync.sync_history(self.config, dry_run=True)
+        self.assertEqual(result["copied"], 1)
+        self.assertFalse(self.file(self.right).exists())
+        self.assertFalse((self.root / "sync state").exists())
+
+    def test_skips_malformed_remote_missing_transcript_and_symlink_records(self):
+        for changes in [
+            {"cliSessionId": str(uuid.uuid4())},
+            {"sshHost": "example.invalid"},
+            {"cwd": "../../outside"},
+            {"sessionId": "local_" + str(uuid.uuid4())},
+        ]:
+            with self.subTest(changes=changes):
+                self.write(self.left, **changes)
+                sync.sync_history(self.config)
+                self.assertFalse(self.file(self.right).exists())
+        self.file(self.left).write_text("{broken")
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+        self.file(self.left).unlink()
+        secret = self.root / "outside.json"
+        secret.write_text(json.dumps(self.record))
+        self.file(self.left).symlink_to(secret)
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+
+    def test_does_not_overwrite_malformed_destination(self):
+        self.write(self.left)
+        self.file(self.right).write_text("{broken")
+        sync.sync_history(self.config)
+        self.assertEqual(self.file(self.right).read_text(), "{broken")
+
+    def test_corrupted_state_fails_closed(self):
+        self.write(self.left)
+        directory = self.root / "sync state"
+        directory.mkdir()
+        (directory / "state.json").write_text("{broken")
+        with self.assertRaises((ValueError, RuntimeError)):
+            sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+
+    def test_state_cannot_be_reused_for_another_account(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        other = self.namespace(self.right_profile)
+        with self.assertRaises((ValueError, RuntimeError)):
+            sync.sync_history({**self.config, "right": str(other)})
+        self.assertFalse(self.file(other).exists())
+
+    def test_rejects_symlinked_namespace(self):
+        self.write(self.left)
+        alias = self.left.parent / str(uuid.uuid4())
+        alias.symlink_to(self.left, target_is_directory=True)
+        with self.assertRaises((ValueError, RuntimeError, OSError)):
+            sync.sync_history({**self.config, "left": str(alias)})
+
+    def test_conflicts_can_be_resolved_explicitly_without_changing_other_sessions(self):
+        self.write(self.left, title="Left version")
+        self.write(self.right, title="Right version")
+        sync.sync_history(self.config)
+        sync.sync_history(self.config, resolve={self.file(self.left).name: "left"})
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Left version")
+        self.assertTrue(list((self.root / "sync state/backups").rglob("*conflict*.json")))
+
+    def test_discovery_uses_current_official_account_and_rejects_ambiguous_gateway(self):
+        appdata = self.root / "Library/Application Support"
+        appdata.mkdir(parents=True)
+        self.left_profile.rename(appdata / "Claude")
+        self.right_profile.rename(appdata / "Claude-3p")
+        official = appdata / "Claude"
+        namespace = next((official / "claude-code-sessions").glob("*/*"))
+        (official / "config.json").write_text(json.dumps({
+            "lastKnownAccountUuid": namespace.parent.name,
+            "lastActiveOrgUuid": namespace.name,
+        }))
+        found = sync.discover_config(self.root)
+        self.assertEqual(found["left"], str(namespace))
+        self.namespace(official)
+        self.assertEqual(sync.discover_config(self.root)["left"], str(namespace))
+        self.namespace(appdata / "Claude-3p")
+        with self.assertRaises(ValueError):
+            sync.discover_config(self.root)
+
+    def test_cli_dry_run_and_once_use_explicit_namespaces(self):
+        self.write(self.left)
+        config = self.root / "config.json"
+        config.write_text(json.dumps(self.config))
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--config", str(config), "--dry-run"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["copied"], 1)
+        self.assertFalse(self.file(self.right).exists())
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--config", str(config), "--once"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.file(self.right).exists())
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--config", str(config), "--status"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("last_result", json.loads(result.stdout))
+
+    def test_service_installs_standalone_private_files_and_uninstall_keeps_backups(self):
+        home = self.root / "home with spaces"
+        home.mkdir()
+        config = {**self.config, "state_dir": str(
+            home / ".local/share/claude-code-copilot/desktop-history-sync"
+        )}
+
+        def runner(args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        sync.install_service(config, home, runner=runner)
+        service_dir = Path(config["state_dir"])
+        agent = next((home / "Library/LaunchAgents").glob("*history-sync.plist"))
+        data = plistlib.loads(agent.read_bytes())
+        self.assertEqual(data["StartInterval"], 5)
+        self.assertTrue(Path(data["ProgramArguments"][2]).is_file())
+        self.assertEqual(Path(data["ProgramArguments"][-1]).parent, service_dir)
+        self.assertEqual(agent.stat().st_mode & 0o777, 0o600)
+        installed_config = json.loads((service_dir / "config.json").read_text())
+        self.assertEqual(installed_config["left"], str(self.left))
+        self.write(self.left)
+        result = subprocess.run(
+            data["ProgramArguments"], capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.file(self.right).exists())
+        backup = service_dir / "backups" / "keep.json"
+        backup.parent.mkdir(exist_ok=True)
+        backup.write_text("{}")
+        sync.uninstall_service(home, runner=runner)
+        self.assertFalse(agent.exists())
+        self.assertTrue(backup.exists())
+
+    def test_overwrite_backup_retention_does_not_remove_conflicts(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        for i in range(25):
+            self.write(self.left, title="Title " + str(i))
+            sync.sync_history(self.config)
+        backups = list((self.root / "sync state/backups").rglob("*.json"))
+        self.assertLessEqual(len(backups), 20)
+        self.write(self.left, title="Left conflict")
+        self.write(self.right, title="Right conflict")
+        sync.sync_history(self.config)
+        conflict_backups = list((self.root / "sync state/backups").rglob("*conflict*.json"))
+        self.assertEqual(len(conflict_backups), 2)
+
+    def test_deleting_an_initial_conflict_does_not_resurrect_it(self):
+        self.write(self.left, title="Left version")
+        self.write(self.right, title="Right version")
+        sync.sync_history(self.config)
+        self.file(self.right).unlink()
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+
+    def test_failed_final_state_save_does_not_lose_mirror_presence(self):
+        self.write(self.left)
+        atomic_write = sync.atomic_write
+
+        def fail_final_state(file, raw):
+            if file.name == "state.json" and self.file(self.right).exists():
+                raise OSError("Simulated interruption after metadata publication")
+            atomic_write(file, raw)
+
+        with mock.patch.object(sync, "atomic_write", side_effect=fail_final_state):
+            with self.assertRaises(OSError):
+                sync.sync_history(self.config)
+        self.assertTrue(self.file(self.right).exists())
+        self.file(self.right).unlink()
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+
+    def test_rejects_relative_storage_and_transcript_paths_before_installation(self):
+        for field in ("state_dir", "transcripts"):
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError):
+                    sync.sync_history({**self.config, field: "."}, dry_run=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
