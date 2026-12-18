@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Mirror local Claude Desktop Code metadata, never conversation transcripts."""
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+FIELDS = {
+    "recordKind", "sessionId", "cliSessionId", "cwd", "originCwd",
+    "worktreePath", "worktreeName", "createdAt", "lastActivityAt",
+    "title", "titleSource", "titleSetAtMs", "model", "effort", "isArchived",
+    "completedTurns", "sourceBranch", "branch", "lastAssistantUuid",
+    "lastAssistantCliSessionId", "lastTurnEdgeAt", "lastTurnReport",
+    "forkedFromSessionId", "forkedAtMessageUuid", "lineageDetached", "peerMessaged",
+}
+HISTORY_FIELDS = {
+    "prs": [{
+        "provider": str, "host": str, "repo": str, "prNumber": int,
+        "branch": str, "baseRef": str, "url": str, "state": str,
+        "own": bool, "mergedSeenAt": int,
+    }],
+    "workedBranches": [str],
+    "writtenBranches": [str],
+    "folderPlace": {
+        "cwd": str, "realPath": str, "origin": {"cwd": str, "realPath": str},
+    },
+    "spawnSeed": {"worktreeHookBased": bool, "hostHookTree": str},
+    "spawnedFrom": {
+        "sessionId": str, "name": str, "title": str, "taskId": str,
+        "sideSession": bool, "sharedCheckout": bool, "deletedParent": bool,
+        "sharedFolder": bool, "userFork": bool, "handOff": bool,
+        "wakeParent": bool, "btw": bool,
+    },
+    "startChain": {"firstSessionId": str, "depth": int},
+    "sideSessionNotes": [{
+        "at": int, "batch": int, "messageUuid": str, "report": str,
+        "sessionId": str, "title": str, "userFork": bool,
+    }],
+    "peerReceipts": [{
+        "messageId": str, "toolUseId": str, "targetSessionId": str,
+        "sentAt": int, "delivery": str, "deliveredAt": int, "readAt": int,
+        "repliedAt": int, "reason": str, "reasonCode": str,
+    }],
+    "priorCliSessionIds": [str],
+    "rewindEdges": [{
+        "at": int, "child": str, "cwd": str, "forkPoint": str,
+        "id": str, "parent": str,
+    }],
+    "clearHistory": {
+        "current": {"byRewind": bool, "clearedAt": int, "id": str, "parent": str},
+        "left": [{
+            "boxAfterAnswer": bool, "cliSessionId": str, "folder": str, "id": str,
+        }],
+    },
+}
+FIELDS.update(HISTORY_FIELDS)
+UUID_PATTERN = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+RECORD_NAME = re.compile(r"local_(" + UUID_PATTERN + r")\.json$")
+DELETED_NAME = re.compile(r"deleted_(" + UUID_PATTERN + r")(?:\.json)?$")
+MAX_RECORD_BYTES = 10 * 1024 * 1024
+LABEL = "com.claude-code-copilot.history-sync"
+
+
+def valid_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def read_bytes(file):
+    fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_RECORD_BYTES:
+            raise ValueError("Not a regular, bounded metadata file: " + str(file))
+        raw = stream.read(MAX_RECORD_BYTES + 1)
+        after = os.fstat(stream.fileno())
+    current = file.lstat()
+    if (before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_ino, after.st_size, after.st_mtime_ns
+    ) or (after.st_ino, after.st_mtime_ns) != (current.st_ino, current.st_mtime_ns):
+        raise ValueError("Metadata changed while reading: " + str(file))
+    return raw
+
+
+def private_directory(directory):
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("Unsafe storage directory: " + str(directory))
+    os.chmod(directory, 0o700)
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write(file, raw):
+    fd, temporary = tempfile.mkstemp(prefix=".history-sync-", dir=file.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, file)
+        sync_directory(file.parent)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
+def encode(value):
+    return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+
+
+@contextlib.contextmanager
+def locked(file, create=False):
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    fd = os.open(file, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Unsafe lock file: " + str(file))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EACCES):
+                raise
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def validate_namespace(value):
+    directory = Path(value)
+    if not directory.is_absolute() or ".." in directory.parts:
+        raise ValueError("Namespace must be an absolute path")
+    if (directory.parent.parent.name != "claude-code-sessions"
+            or not valid_uuid(directory.name) or not valid_uuid(directory.parent.name)):
+        raise ValueError("Expected claude-code-sessions/<account UUID>/<org UUID>")
+    for candidate in [directory, *list(directory.parents)[:3]]:
+        if candidate.is_symlink() or not candidate.is_dir():
+            raise ValueError("Unsafe or missing namespace: " + str(candidate))
+    return directory
+
+
+def transcript_exists(record, root):
+    for field in ("cwd", "originCwd", "worktreePath"):
+        folder = record.get(field)
+        if not isinstance(folder, str) or not os.path.isabs(folder):
+            continue
+        encoded = re.sub(r"[^a-zA-Z0-9]", "-", folder)
+        directory = root / encoded
+        transcript = directory / (record["cliSessionId"] + ".jsonl")
+        if not directory.is_symlink() and not transcript.is_symlink() and transcript.is_file():
+            return True
+    return False
+
+
+def project_history(value, schema):
+    if isinstance(schema, type):
+        if type(value) is not schema:
+            raise ValueError("Invalid history field type")
+        return value
+    if isinstance(schema, list):
+        if not isinstance(value, list):
+            raise ValueError("Invalid history list")
+        return [project_history(item, schema[0]) for item in value]
+    if not isinstance(value, dict):
+        raise ValueError("Invalid history object")
+    return {key: project_history(item, schema[key])
+            for key, item in value.items() if key in schema}
+
+
+def projection(record, name, transcripts):
+    if not isinstance(record, dict) or record.get("recordKind") != "ccd":
+        raise ValueError("Not a local Code record")
+    if (record.get("sessionId") != name[:-5]
+            or not valid_uuid(record.get("cliSessionId"))
+            or not isinstance(record.get("cwd"), str)
+            or not os.path.isabs(record["cwd"])):
+        raise ValueError("Invalid local session identity")
+    if (any(key.lower().startswith("ssh") and value for key, value in record.items())
+            or record.get("backend", {}).get("kind", "local") != "local"
+            or record.get("isRemote") or record.get("environmentId")):
+        raise ValueError("Remote sessions are not synchronized")
+    if not transcript_exists(record, transcripts):
+        raise ValueError("Local transcript is missing")
+    projected = {key: value for key, value in record.items() if key in FIELDS}
+    for key, schema in HISTORY_FIELDS.items():
+        if key in record:
+            projected[key] = project_history(record[key], schema)
+    encode(projected)
+    return projected
+
+
+def snapshot(directory, transcripts):
+    records, present, deleted = {}, set(), set()
+    for entry in directory.iterdir():
+        tombstone = DELETED_NAME.fullmatch(entry.name)
+        if tombstone:
+            deleted.add("local_" + tombstone[1] + ".json")
+        if not RECORD_NAME.fullmatch(entry.name):
+            continue
+        present.add(entry.name)
+        try:
+            raw = read_bytes(entry)
+            record = json.loads(raw)
+            projected = projection(record, entry.name, transcripts)
+            fingerprint = hashlib.sha256(encode(projected)).hexdigest()
+            records[entry.name] = (record, projected, fingerprint, raw)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return records, present, deleted
+
+
+def load_state(directory, pair):
+    try:
+        state = json.loads(read_bytes(directory / "state.json"))
+    except FileNotFoundError:
+        return {"version": 1, "pair": pair, "sessions": {}}
+    if (not isinstance(state, dict) or state.get("version") != 1
+            or state.get("pair") != pair or not isinstance(state.get("sessions"), dict)):
+        raise ValueError("Invalid sync state or changed account pair; preserve the state and investigate")
+    for name, row in state["sessions"].items():
+        if (not RECORD_NAME.fullmatch(name) or not isinstance(row, dict)
+                or any(row.get(side) is not None and not re.fullmatch(r"[0-9a-f]{64}", row[side])
+                       for side in ("left", "right"))):
+            raise ValueError("Invalid session baseline in sync state")
+        pending = row.get("pending")
+        if pending is not None and (
+            not isinstance(pending, dict)
+            or pending.get("side") not in ("left", "right")
+            or not isinstance(pending.get("staging"), str)
+            or not re.fullmatch(r"\.history-sync-[0-9a-f]{32}\.pending", pending["staging"])
+            or not isinstance(pending.get("fingerprint"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", pending["fingerprint"])
+        ):
+            raise ValueError("Invalid pending metadata publication")
+    return state
+
+
+def backup(directory, name, side, raw):
+    folder = directory / "backups" / name[:-5]
+    private_directory(folder.parent)
+    private_directory(folder)
+    file = folder / (str(time.time_ns()) + "-" + side + "-" + uuid.uuid4().hex + ".json")
+    atomic_write(file, raw)
+    if "conflict" not in side:
+        ordinary = sorted(
+            candidate for candidate in folder.iterdir()
+            if re.fullmatch(r"\d+-(?:left|right)-[0-9a-f]{32}\.json", candidate.name)
+        )
+        for candidate in ordinary[:-20]:
+            candidate.unlink()
+
+
+def sync_history(config, dry_run=False, resolve=None):
+    left = validate_namespace(config["left"])
+    right = validate_namespace(config["right"])
+    if left.parents[2] == right.parents[2]:
+        raise ValueError("The two namespaces must belong to separate Desktop profiles")
+    transcripts = Path(config["transcripts"])
+    if not transcripts.is_absolute() or transcripts.is_symlink() or not transcripts.is_dir():
+        raise ValueError("Missing or unsafe shared transcript directory")
+    directory = Path(config["state_dir"])
+    if not directory.is_absolute():
+        raise ValueError("The state directory must be an absolute path")
+    pair = [str(left), str(right), str(transcripts)]
+    result = dict(copied=0, updated=0, conflicts=0, deferred=0, skipped=0)
+    resolutions = resolve or {}
+    if any(not RECORD_NAME.fullmatch(name) or side not in ("left", "right")
+           for name, side in resolutions.items()):
+        raise ValueError("A resolution must name a local session and left or right")
+    if not dry_run:
+        private_directory(directory)
+    with contextlib.ExitStack() as stack:
+        if not dry_run or (directory / "sync.lock").exists():
+            if not stack.enter_context(locked(directory / "sync.lock", create=not dry_run)):
+                return {**result, "deferred": 1}
+        state = load_state(directory, pair)
+        writable = {
+            side: stack.enter_context(locked(root.parents[2] / "running-app.lock"))
+            for side, root in (("left", left), ("right", right))
+        }
+        lrecords, lpresent, ldeleted = snapshot(left, transcripts)
+        rrecords, rpresent, rdeleted = snapshot(right, transcripts)
+        result["skipped"] = len(lpresent - lrecords.keys()) + len(rpresent - rrecords.keys())
+        for name in sorted(lpresent | rpresent | state["sessions"].keys()):
+            old = state["sessions"].get(name, {})
+            pending = old.get("pending")
+            if pending:
+                root = left if pending["side"] == "left" else right
+                staging = root / pending["staging"]
+                old = {key: value for key, value in old.items() if key != "pending"}
+                try:
+                    staged_stat = staging.lstat()
+                except FileNotFoundError:
+                    # Renaming consumes the staged file, proving publication occurred.
+                    old.update(left=pending["fingerprint"], right=pending["fingerprint"],
+                               seen_left=True, seen_right=True)
+                else:
+                    if not stat.S_ISREG(staged_stat.st_mode):
+                        raise ValueError("Unsafe staged metadata file")
+                    if not writable[pending["side"]]:
+                        result["deferred"] += 1
+                        continue
+                    if not dry_run:
+                        state["sessions"][name] = old
+                        atomic_write(directory / "state.json", encode(state))
+                        staging.unlink()
+                        sync_directory(root)
+            observed = {
+                **old,
+                "seen_left": bool(old.get("seen_left") or name in lpresent),
+                "seen_right": bool(old.get("seen_right") or name in rpresent),
+            }
+            state["sessions"][name] = observed
+            lrecord, rrecord = lrecords.get(name), rrecords.get(name)
+            if (old.get("excluded") or name in ldeleted | rdeleted
+                    or ((old.get("seen_left") or old.get("left")) and name not in lpresent)
+                    or ((old.get("seen_right") or old.get("right")) and name not in rpresent)):
+                state["sessions"][name] = {**observed, "excluded": True}
+                continue
+            if name in lpresent - lrecords.keys() or name in rpresent - rrecords.keys():
+                continue
+            lh, rh = (lrecord[2] if lrecord else None), (rrecord[2] if rrecord else None)
+            if lh == rh:
+                state["sessions"][name] = {
+                    "left": lh, "right": rh,
+                    "seen_left": name in lpresent, "seen_right": name in rpresent,
+                }
+                continue
+            lchanged, rchanged = lh != old.get("left"), rh != old.get("right")
+            chosen = resolutions.get(name)
+            if lrecord and rrecord and not chosen and (not old or (lchanged and rchanged)):
+                result["conflicts"] += 1
+                if not dry_run and old.get("conflict") != [lh, rh]:
+                    backup(directory, name, "left-conflict", lrecord[3])
+                    backup(directory, name, "right-conflict", rrecord[3])
+                    state["sessions"][name] = {**observed, "conflict": [lh, rh]}
+                continue
+            source_side = chosen or ("left" if lchanged and lrecord else "right")
+            target_side = "right" if source_side == "left" else "left"
+            source, target = (lrecord, rrecord) if source_side == "left" else (rrecord, lrecord)
+            source_dir, target_dir = (left, right) if source_side == "left" else (right, left)
+            if not source:
+                continue
+            if not writable[target_side]:
+                result["deferred"] += 1
+                continue
+            try:
+                if read_bytes(source_dir / name) != source[3]:
+                    result["deferred"] += 1
+                    continue
+            except (OSError, ValueError):
+                result["deferred"] += 1
+                continue
+            operation = "updated" if target else "copied"
+            if not dry_run:
+                if target:
+                    backup(directory, name, target_side, target[3])
+                merged = {key: value for key, value in target[0].items() if key not in FIELDS} if target else {
+                    "permissionMode": "default",
+                }
+                merged.update(source[1])
+                if target and "prs" in source[1]:
+                    prs = []
+                    for pr in source[1]["prs"]:
+                        previous = next((
+                            item for item in target[0].get("prs", [])
+                            if all(item.get(key) == pr.get(key)
+                                   for key in ("provider", "host", "repo", "prNumber"))
+                        ), {})
+                        local = {key: value for key, value in previous.items()
+                                 if key not in HISTORY_FIELDS["prs"][0]}
+                        prs.append({**local, **pr})
+                    merged["prs"] = prs
+                pending = {
+                    "side": target_side,
+                    "staging": ".history-sync-" + uuid.uuid4().hex + ".pending",
+                    "fingerprint": source[2],
+                }
+                staging = target_dir / pending["staging"]
+                observed["pending"] = pending
+                try:
+                    atomic_write(staging, encode(merged))
+                    atomic_write(directory / "state.json", encode(state))
+                except BaseException:
+                    with contextlib.suppress(OSError, ValueError, TypeError):
+                        saved = load_state(directory, pair)["sessions"].get(name, {})
+                        if saved.get("pending") != pending:
+                            staging.unlink()
+                            sync_directory(target_dir)
+                    raise
+                os.replace(staging, target_dir / name)
+                sync_directory(target_dir)
+            result[operation] += 1
+            state["sessions"][name] = {
+                "left": source[2], "right": source[2],
+                "seen_left": True, "seen_right": True,
+            }
+        if not dry_run:
+            state["last_run_at"] = time.time()
+            state["last_result"] = result
+            atomic_write(directory / "state.json", encode(state))
+    return result
+
+
+def default_state_dir(home):
+    return home / ".local/share/claude-code-copilot/desktop-history-sync"
+
+
+def discover_namespace(profile):
+    root = profile / "claude-code-sessions"
+    try:
+        preferences = json.loads(read_bytes(profile / "config.json"))
+    except FileNotFoundError:
+        preferences = {}
+    account, org = preferences.get("lastKnownAccountUuid"), preferences.get("lastActiveOrgUuid")
+    if account is not None and org is not None:
+        return validate_namespace(root / account / org)
+    candidates = [
+        directory for directory in root.glob("*/*")
+        if valid_uuid(directory.name) and valid_uuid(directory.parent.name)
+    ]
+    if len(candidates) != 1:
+        raise ValueError("Ambiguous Desktop identity; supply explicit --left and --right namespaces")
+    return validate_namespace(candidates[0])
+
+
+def discover_config(home):
+    home = Path(home)
+    application_data = home / "Library/Application Support"
+    return {
+        "left": str(discover_namespace(application_data / "Claude")),
+        "right": str(discover_namespace(application_data / "Claude-3p")),
+        "transcripts": str(home / ".claude/projects"),
+        "state_dir": str(default_state_dir(home)),
+    }
+
+
+def agent_path(home):
+    return home / "Library/LaunchAgents" / (LABEL + ".plist")
+
+
+def install_service(config, home, runner=subprocess.run):
+    sync_history(config, dry_run=True)
+    directory = Path(config["state_dir"])
+    private_directory(directory)
+    installed = directory / "desktop-history-sync.py"
+    atomic_write(installed, read_bytes(Path(__file__)))
+    config_file = directory / "config.json"
+    atomic_write(config_file, encode(config))
+    python = str(Path(sys.executable).resolve())
+    agent = agent_path(home)
+    agent.parent.mkdir(parents=True, exist_ok=True)
+    for log in ("sync.log", "sync.err.log"):
+        fd = os.open(directory / log, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        os.close(fd)
+    data = {
+        "Label": LABEL,
+        "ProgramArguments": [python, "-B", str(installed), "--once", "--config", str(config_file)],
+        "RunAtLoad": True,
+        "StartInterval": 5,
+        "ThrottleInterval": 5,
+        "ProcessType": "Background",
+        "Umask": 0o077,
+        "StandardOutPath": str(directory / "sync.log"),
+        "StandardErrorPath": str(directory / "sync.err.log"),
+    }
+    atomic_write(agent, plistlib.dumps(data))
+    domain = "gui/" + str(os.getuid())
+    runner(["launchctl", "bootout", domain + "/" + LABEL], capture_output=True, check=False)
+    runner(["launchctl", "enable", domain + "/" + LABEL], capture_output=True, check=True)
+    runner(["launchctl", "bootstrap", domain, str(agent)], capture_output=True, check=True)
+    return {"installed": True, "config": str(config_file), "interval_seconds": 5}
+
+
+def uninstall_service(home, runner=subprocess.run):
+    agent = agent_path(home)
+    if agent.exists():
+        if plistlib.loads(read_bytes(agent)).get("Label") != LABEL:
+            raise ValueError("Refusing to remove an unrelated launch agent")
+        runner(
+            ["launchctl", "bootout", "gui/" + str(os.getuid()) + "/" + LABEL],
+            capture_output=True, check=False,
+        )
+        agent.unlink()
+    return {"installed": False, "history_and_backups_preserved": True}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="Synchronize once (the default)")
+    mode.add_argument("--install", action="store_true", help="Install automatic synchronization on macOS")
+    mode.add_argument("--uninstall", action="store_true", help="Stop automation, preserving history and backups")
+    mode.add_argument("--status", action="store_true", help="Show the last synchronization result")
+    parser.add_argument("--dry-run", action="store_true", help="Preview without writing files")
+    parser.add_argument("--config", type=Path, help="Read a pinned configuration")
+    parser.add_argument("--left", type=Path, help="Subscription claude-code-sessions/<account>/<org>")
+    parser.add_argument("--right", type=Path, help="Gateway claude-code-sessions/<account>/<org>")
+    parser.add_argument("--state-dir", type=Path, help="Private baseline and backup directory")
+    parser.add_argument("--transcripts", type=Path, help="Shared Claude Code projects directory")
+    parser.add_argument(
+        "--resolve", action="append", default=[], metavar="local_UUID=left|right",
+        help="Explicitly choose one side of a conflicted session",
+    )
+    args = parser.parse_args(argv)
+    if bool(args.left) != bool(args.right):
+        parser.error("--left and --right must be supplied together")
+    if args.dry_run and (args.install or args.uninstall):
+        parser.error("--dry-run cannot be combined with --install or --uninstall")
+    home = Path.home()
+    try:
+        if args.install or args.uninstall:
+            if sys.platform != "darwin":
+                raise ValueError("Automatic Desktop history synchronization currently supports macOS only")
+        if args.uninstall:
+            result = uninstall_service(home)
+        else:
+            config_file = args.config or default_state_dir(home) / "config.json"
+            if args.left:
+                config = {
+                    "left": str(args.left), "right": str(args.right),
+                    "state_dir": str(args.state_dir or default_state_dir(home)),
+                    "transcripts": str(args.transcripts or home / ".claude/projects"),
+                }
+            elif config_file.exists():
+                config = json.loads(read_bytes(config_file))
+            elif args.config:
+                raise ValueError("Configuration file does not exist")
+            else:
+                config = discover_config(home)
+            if args.state_dir:
+                config["state_dir"] = str(args.state_dir)
+            if args.transcripts:
+                config["transcripts"] = str(args.transcripts)
+            if args.status:
+                pair = [config["left"], config["right"], config["transcripts"]]
+                result = load_state(Path(config["state_dir"]), pair)
+                result.pop("sessions")
+                result["installed"] = agent_path(home).is_file()
+            elif args.install:
+                result = install_service(config, home)
+            else:
+                resolutions = {}
+                for choice in args.resolve:
+                    name, side = choice.rsplit("=", 1)
+                    resolutions[name + ".json"] = side
+                result = sync_history(config, dry_run=args.dry_run, resolve=resolutions)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        print("Desktop history sync failed (" + type(error).__name__ + "). "
+              "Check profile paths, permissions, and state; no baseline was reset.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

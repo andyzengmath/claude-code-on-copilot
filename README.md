@@ -234,6 +234,75 @@ Without CC Switch, use Claude Desktop's own [configuration window](https://claud
 - **The key is stored in plain text** in CC Switch's database and in Claude Desktop's configuration (`~/Library/Application Support/Claude-3p/` on macOS, `%LOCALAPPDATA%\Claude-3p\` on Windows). If you replace the key file, import the provider again.
 - **CC Switch's Claude entry is separate.** It manages Claude Code's `~/.claude/settings.json`; the steps in [Desktop apps, such as Orca](#desktop-apps-such-as-orca) cover that.
 
+#### Share local Code history between modes (macOS)
+
+The optional history synchronizer makes local **Code** sessions available in both subscription and Gateway mode. It preserves nested parent/subsession relationships, forks, earlier conversation segments, historical cross-session messages and delivery receipts, and Git/PR badges and branch associations. It mirrors session metadata only: both modes already use the transcripts in `~/.claude/projects/`. It does not import cloud chats, Cowork data, remote sessions, credentials, connectors, or scheduled tasks, and it does not replay queued messages or restart pending work. Repository trust and PR auto-fix permissions stay local to each profile.
+
+##### One-time setup
+
+Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing. From this checkout:
+
+```bash
+python3 scripts/desktop-history-sync.py --dry-run  # preview
+python3 scripts/desktop-history-sync.py --install  # synchronize every five seconds
+python3 scripts/desktop-history-sync.py --status
+```
+
+The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent. It does not depend on keeping the checkout in place.
+
+Setup pins one subscription account/org namespace and one Gateway namespace. It refuses to guess when identities are ambiguous. To select the pair explicitly, replace the UUID placeholders with the actual metadata directory names:
+
+```bash
+python3 scripts/desktop-history-sync.py --install \
+  --left "$HOME/Library/Application Support/Claude/claude-code-sessions/<account-UUID>/<org-UUID>" \
+  --right "$HOME/Library/Application Support/Claude-3p/claude-code-sessions/<gateway-account-UUID>/<gateway-org-UUID>"
+```
+
+It does not automatically merge other accounts. After updating this checkout, rerun `--install` to update the standalone copy without resetting its baseline or backups.
+
+##### Switching with CC Switch
+
+1. Fully quit Claude Desktop with `Cmd+Q`; closing its window is not enough. Finish or stop any running Code work first.
+2. Leave Desktop closed for at least five seconds so the service can mirror the latest metadata.
+3. Select **Claude Desktop Official** or your proxy provider in CC Switch, then reopen Desktop. The same local sessions, nested subsessions, historical messages, and Git/PR badges should appear.
+
+To synchronize immediately instead of waiting, run this while Desktop is closed; it works from any directory:
+
+```bash
+python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-history-sync.py" --once
+```
+
+**Use one Desktop mode at a time.** The synchronizer never writes into a running profile; while both modes are open, changes wait. Do not run the same conversation in both modes simultaneously: its transcript is shared. New mirrors use normal default approval handling; existing destination-specific permissions and settings are preserved.
+
+Session identities, parent/task links, fork relationships, and recorded inter-session messages and receipts are preserved. This does not migrate running agent processes or replay queued messages. New live cross-session delivery through Gateway has not been tested end-to-end.
+
+##### Status, backups, and conflicts
+
+```bash
+python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-history-sync.py" --status
+```
+
+`last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory.
+
+Overwritten metadata is backed up privately under the installation's `backups/` directory, retaining the latest 20 ordinary backups per session. Conflicting edits are backed up without automatic deletion and neither side is overwritten. Snapshots labeled `left-conflict` and `right-conflict` sit under a `local_<session-UUID>` folder identifying the affected Desktop record. With Desktop closed, choose that record's metadata explicitly:
+
+```bash
+python3 scripts/desktop-history-sync.py --resolve 'local_<session-UUID>=left'
+# left = subscription metadata; right = Gateway metadata
+```
+
+Use the Desktop record ID, not its separate CLI transcript UUID.
+
+This never deletes either conversation transcript. Deletions are not propagated, and a previously mirrored record deleted from one profile is not recreated there. The integration uses Desktop's internal local-session format, so keep its backups when updating Desktop.
+
+##### Stopping automatic synchronization
+
+To stop automatic synchronization without deleting history or backups:
+
+```bash
+python3 scripts/desktop-history-sync.py --uninstall
+```
+
 ## Choosing a model
 
 Claude Code v2.1.280 and later start on **Claude Opus 5.5** by default. Its Claude API ID, `claude-opus-5-5`, normalizes to Copilot's `claude-opus-5.5` when your catalog offers it. Earlier Claude Code versions don't support Opus 5.5; run `claude update` to upgrade.
@@ -349,7 +418,7 @@ The Claude Code it started didn't get the proxy's variables, which the launcher 
 <details>
 <summary><b>Claude Desktop shows no projects or past chats after switching to the proxy</b></summary>
 
-That's how gateway mode works: Claude Desktop keeps a separate, local workspace and doesn't sign in to claude.ai, so your claude.ai projects and chats aren't available. Switch to **Claude Desktop Official** in CC Switch and restart Claude Desktop to see them. See [Claude Desktop, with CC Switch](#claude-desktop-with-cc-switch).
+That's how gateway mode works: Claude Desktop keeps a separate, local workspace and doesn't sign in to claude.ai, so your claude.ai projects and chats aren't available. Switch to **Claude Desktop Official** in CC Switch and restart Claude Desktop to see them. Local **Code** history can be [synchronized separately on macOS](#share-local-code-history-between-modes-macos). See [Claude Desktop, with CC Switch](#claude-desktop-with-cc-switch).
 
 </details>
 
