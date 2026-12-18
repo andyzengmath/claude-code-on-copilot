@@ -1,7 +1,6 @@
 {
   "name": "claude-code-on-copilot",
   "version": "1.0.0",
-  "private": true,
   "type": "module",
   "description": "Local authenticated Claude Code proxy for GitHub Copilot with native Messages transport",
   "homepage": "https://github.com/andyzengmath/claude-code-on-copilot#readme",
@@ -10,10 +9,25 @@
     "url": "git+https://github.com/andyzengmath/claude-code-on-copilot.git"
   },
   "bugs": "https://github.com/andyzengmath/claude-code-on-copilot/issues",
+  "bin": {
+    "claude-code-on-copilot": "scripts/cli.mjs"
+  },
+  "files": [
+    "scripts/*.mjs",
+    "!scripts/test-*.mjs",
+    "scripts/launch.sh",
+    "Dockerfile",
+    "docker-compose.yml",
+    "NOTICE.md"
+  ],
   "engines": {
     "node": ">=22"
   },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
+  },
   "scripts": {
+    "prepublishOnly": "npm test",
     "auth": "node scripts/auth.mjs",
     "proxy": "node scripts/proxy.mjs",
     "start": "bash scripts/launch.sh",

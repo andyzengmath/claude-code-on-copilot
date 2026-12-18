@@ -235,7 +235,7 @@ export async function authenticate({
     copilot: await checkCopilotAccess(token, options) }
 }
 
-async function main() {
+export async function main({ proxyCommand = "node scripts/proxy.mjs" } = {}) {
   console.log("GitHub Copilot authentication for Claude Code\n")
   const result = await authenticate({
     onDeviceCode: ({ user_code, verification_uri }) => {
@@ -258,8 +258,8 @@ async function main() {
     console.warn("GitHub credentials are saved. Retry later or check your Copilot subscription/access.")
     process.exitCode = 1
   }
-  console.log("\nStart the proxy: node scripts/proxy.mjs")
-  console.log("To retrieve its private local API key explicitly: node scripts/proxy.mjs --print-api-key")
+  console.log(`\nStart the proxy: ${proxyCommand}`)
+  console.log(`To retrieve its private local API key explicitly: ${proxyCommand} --print-api-key`)
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
