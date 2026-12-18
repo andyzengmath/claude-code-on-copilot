@@ -105,6 +105,14 @@ def private_directory(directory):
     os.chmod(directory, 0o700)
 
 
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def atomic_write(file, raw):
     fd, temporary = tempfile.mkstemp(prefix=".history-sync-", dir=file.parent)
     try:
@@ -114,11 +122,7 @@ def atomic_write(file, raw):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, file)
-        directory_fd = os.open(file.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        sync_directory(file.parent)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
@@ -243,6 +247,16 @@ def load_state(directory, pair):
                 or any(row.get(side) is not None and not re.fullmatch(r"[0-9a-f]{64}", row[side])
                        for side in ("left", "right"))):
             raise ValueError("Invalid session baseline in sync state")
+        pending = row.get("pending")
+        if pending is not None and (
+            not isinstance(pending, dict)
+            or pending.get("side") not in ("left", "right")
+            or not isinstance(pending.get("staging"), str)
+            or not re.fullmatch(r"\.history-sync-[0-9a-f]{32}\.pending", pending["staging"])
+            or not isinstance(pending.get("fingerprint"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", pending["fingerprint"])
+        ):
+            raise ValueError("Invalid pending metadata publication")
     return state
 
 
@@ -294,6 +308,28 @@ def sync_history(config, dry_run=False, resolve=None):
         result["skipped"] = len(lpresent - lrecords.keys()) + len(rpresent - rrecords.keys())
         for name in sorted(lpresent | rpresent | state["sessions"].keys()):
             old = state["sessions"].get(name, {})
+            pending = old.get("pending")
+            if pending:
+                root = left if pending["side"] == "left" else right
+                staging = root / pending["staging"]
+                old = {key: value for key, value in old.items() if key != "pending"}
+                try:
+                    staged_stat = staging.lstat()
+                except FileNotFoundError:
+                    # Renaming consumes the staged file, proving publication occurred.
+                    old.update(left=pending["fingerprint"], right=pending["fingerprint"],
+                               seen_left=True, seen_right=True)
+                else:
+                    if not stat.S_ISREG(staged_stat.st_mode):
+                        raise ValueError("Unsafe staged metadata file")
+                    if not writable[pending["side"]]:
+                        result["deferred"] += 1
+                        continue
+                    if not dry_run:
+                        state["sessions"][name] = old
+                        atomic_write(directory / "state.json", encode(state))
+                        staging.unlink()
+                        sync_directory(root)
             observed = {
                 **old,
                 "seen_left": bool(old.get("seen_left") or name in lpresent),
@@ -360,9 +396,25 @@ def sync_history(config, dry_run=False, resolve=None):
                                  if key not in HISTORY_FIELDS["prs"][0]}
                         prs.append({**local, **pr})
                     merged["prs"] = prs
-                observed["seen_" + target_side] = True
-                atomic_write(directory / "state.json", encode(state))
-                atomic_write(target_dir / name, encode(merged))
+                pending = {
+                    "side": target_side,
+                    "staging": ".history-sync-" + uuid.uuid4().hex + ".pending",
+                    "fingerprint": source[2],
+                }
+                staging = target_dir / pending["staging"]
+                observed["pending"] = pending
+                try:
+                    atomic_write(staging, encode(merged))
+                    atomic_write(directory / "state.json", encode(state))
+                except BaseException:
+                    with contextlib.suppress(OSError, ValueError, TypeError):
+                        saved = load_state(directory, pair)["sessions"].get(name, {})
+                        if saved.get("pending") != pending:
+                            staging.unlink()
+                            sync_directory(target_dir)
+                    raise
+                os.replace(staging, target_dir / name)
+                sync_directory(target_dir)
             result[operation] += 1
             state["sessions"][name] = {
                 "left": source[2], "right": source[2],

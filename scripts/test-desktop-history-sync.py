@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import fcntl
 import importlib.util
 import json
@@ -507,6 +508,87 @@ class HistorySyncTests(unittest.TestCase):
         self.file(self.right).unlink()
         sync.sync_history(self.config)
         self.assertFalse(self.file(self.right).exists())
+
+    def test_failed_or_interrupted_first_publication_retries_with_latest_source(self):
+        replace = sync.os.replace
+        for failure in (OSError(errno.ENOSPC, "Disk full"), SystemExit("Interrupted")):
+            with self.subTest(failure=type(failure).__name__):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                self.write(self.left)
+
+                def fail_publication(source, destination):
+                    if Path(destination) == self.file(self.right):
+                        raise failure
+                    replace(source, destination)
+
+                with mock.patch.object(sync.os, "replace", side_effect=fail_publication):
+                    with self.assertRaises(type(failure)):
+                        sync.sync_history(self.config)
+                self.assertFalse(self.file(self.right).exists())
+                before = {p: p.read_bytes() for p in self.right.iterdir()}
+                state_file = self.root / "sync state/state.json"
+                state_before = state_file.read_bytes()
+                sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(state_file.read_bytes(), state_before)
+                with self.active(self.right_profile):
+                    sync.sync_history(self.config)
+                self.assertEqual({p: p.read_bytes() for p in self.right.iterdir()}, before)
+                self.write(self.left, title="Changed after interruption")
+                sync.sync_history(self.config)
+                self.assertTrue(self.file(self.right).exists())
+                self.assertEqual(json.loads(self.file(self.right).read_text())["title"],
+                                 "Changed after interruption")
+                self.assertFalse(list(self.right.glob(".history-sync-*.pending")))
+
+    def test_failed_update_does_not_resurrect_a_subsequently_deleted_mirror(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        self.write(self.left, title="New source")
+        replace = sync.os.replace
+
+        def fail_publication(source, destination):
+            if Path(destination) == self.file(self.right):
+                raise OSError(errno.ENOSPC, "Disk full")
+            replace(source, destination)
+
+        with mock.patch.object(sync.os, "replace", side_effect=fail_publication):
+            with self.assertRaises(OSError):
+                sync.sync_history(self.config)
+        self.file(self.right).unlink()
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+        self.assertFalse(list(self.right.glob(".history-sync-*.pending")))
+
+    def test_published_pending_record_can_follow_a_later_source_edit(self):
+        self.write(self.left)
+        atomic_write = sync.atomic_write
+
+        def fail_final_state(file, raw):
+            if file.name == "state.json" and self.file(self.right).exists():
+                raise OSError("Interrupted after publication")
+            atomic_write(file, raw)
+
+        with mock.patch.object(sync, "atomic_write", side_effect=fail_final_state):
+            with self.assertRaises(OSError):
+                sync.sync_history(self.config)
+        self.write(self.left, title="Later source edit")
+        result = sync.sync_history(self.config)
+        self.assertEqual(result["conflicts"], 0)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Later source edit")
+
+    def test_rejects_pending_publication_paths_outside_the_namespace(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        path = self.root / "sync state/state.json"
+        state = json.loads(path.read_text())
+        state["sessions"][self.file(self.left).name]["pending"] = {
+            "side": "right", "staging": "../outside.json", "fingerprint": "0" * 64,
+        }
+        path.write_text(json.dumps(state))
+        with self.assertRaises(ValueError):
+            sync.sync_history(self.config)
 
     def test_rejects_relative_storage_and_transcript_paths_before_installation(self):
         for field in ("state_dir", "transcripts"):
