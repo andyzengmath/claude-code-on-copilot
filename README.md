@@ -44,11 +44,11 @@ You need:
 - optionally, [Docker](https://www.docker.com/) with the `docker compose` plugin.
 
 ```bash
-npx claude-code-on-copilot auth      # once: sign in to GitHub with a device code
-npx claude-code-on-copilot launch    # starts the proxy if needed, then Claude Code
+npx github:andyzengmath/claude-code-on-copilot auth      # once: sign in to GitHub with a device code
+npx github:andyzengmath/claude-code-on-copilot launch    # starts the proxy if needed, then Claude Code
 ```
 
-Arguments after `launch` go to Claude Code, and `npx claude-code-on-copilot --help` lists the other commands. `npx github:andyzengmath/claude-code-on-copilot` works the same way, installing the latest main branch from GitHub instead of npm. From a clone, the same two steps are:
+Arguments after `launch` go to Claude Code, and `--help` lists the other commands. The package isn't on npm yet, so these commands install the latest main branch from GitHub; once it is published, `npx claude-code-on-copilot` will install the release instead. Until then, use `npx github:andyzengmath/claude-code-on-copilot` wherever this README or a message from the proxy says `npx claude-code-on-copilot`. From a clone, the same two steps are:
 
 ```bash
 git clone https://github.com/andyzengmath/claude-code-on-copilot.git
@@ -525,7 +525,7 @@ npm test
 
 No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows without installing Claude Code, plus an isolated Ubuntu Docker smoke test with fixture credentials.
 
-To release a version, raise `version` in `package.json` and run `npm publish`. It runs `npm test` first, and `publishConfig` sends the package to registry.npmjs.org even when your npm uses another registry.
+To release a version, raise `version` in `package.json` and run `npm publish`, logged in to npm with `npm login --registry https://registry.npmjs.org/`. It runs `npm test` first, and `publishConfig` sends the package to registry.npmjs.org even when your npm uses another registry.
 
 <details>
 <summary>Optional tests against an installed Claude Code</summary>
