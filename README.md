@@ -48,7 +48,7 @@ npx github:andyzengmath/claude-code-on-copilot auth      # once: sign in to GitH
 npx github:andyzengmath/claude-code-on-copilot launch    # starts the proxy if needed, then Claude Code
 ```
 
-Arguments after `launch` go to Claude Code, and `--help` lists the other commands. The package isn't on npm yet, so these commands install the latest main branch from GitHub; once it is published, `npx claude-code-on-copilot` will install the release instead. Until then, use `npx github:andyzengmath/claude-code-on-copilot` wherever this README or a message from the proxy says `npx claude-code-on-copilot`. From a clone, the same two steps are:
+Arguments after `launch` go to Claude Code, and `--help` lists the other commands. The package isn't on npm yet, so these commands install the latest main branch from GitHub; once it is published, `npx claude-code-on-copilot` will install the release instead. Until then, use `npx github:andyzengmath/claude-code-on-copilot` wherever a message from the proxy says `npx claude-code-on-copilot`. From a clone, the same two steps are:
 
 ```bash
 git clone https://github.com/andyzengmath/claude-code-on-copilot.git
@@ -61,7 +61,7 @@ node scripts/auth.mjs    # once: sign in to GitHub with a device code
   <img src="docs/images/terminal.svg" width="100%" alt="Terminal output. node scripts/auth.mjs asks you to open https://github.com/login/device and enter a device code, then saves the token, confirms the GitHub account and reports that the Copilot model catalog is accessible. ./scripts/launch.sh starts the proxy with Node.js, notes that it stays available for other sessions, and starts Claude Code via Copilot.">
 </p>
 
-`scripts/auth.mjs`, or `npx claude-code-on-copilot auth`, guides you through GitHub's device-code flow and stores the OAuth token privately at `~/.claude-copilot-auth.json`, or at `COPILOT_AUTH_FILE` if set.
+`scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, guides you through GitHub's device-code flow and stores the OAuth token privately at `~/.claude-copilot-auth.json`, or at `COPILOT_AUTH_FILE` if set.
 
 The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy or Docker container. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; stop it with the `kill` command the launcher prints. Export configuration variables before launching: the launcher doesn't read `.env`.
 
@@ -82,14 +82,14 @@ unset ANTHROPIC_API_KEY
 claude
 ```
 
-`--print-api-key` explicitly writes only the key to stdout; capture it rather than displaying it. It works without a GitHub auth file and never contacts GitHub. Normal startup does not print the key. Keep both credentials files private and out of version control. Without a clone, use `npx claude-code-on-copilot` in place of `node scripts/proxy.mjs` in both commands.
+`--print-api-key` explicitly writes only the key to stdout; capture it rather than displaying it. It works without a GitHub auth file and never contacts GitHub. Normal startup does not print the key. Keep both credentials files private and out of version control. Without a clone, use `npx github:andyzengmath/claude-code-on-copilot` in place of `node scripts/proxy.mjs` in both commands.
 
 > [!TIP]
 > Give Claude Code the key as `ANTHROPIC_AUTH_TOKEN`, as the launcher does, and leave `ANTHROPIC_API_KEY` unset. Interactive Claude Code uses `ANTHROPIC_API_KEY` only after asking "Do you want to use this API key?", where the default answer is No, and it remembers the answer. `ANTHROPIC_AUTH_TOKEN` needs no confirmation, takes precedence over a claude.ai login, and is sent as `Authorization: Bearer`, which the proxy accepts. With both variables set, Claude Code can still ask about the API key. Set the token only together with `ANTHROPIC_BASE_URL`: without the base URL, Claude Code sends it to Anthropic.
 
 ### Windows (PowerShell)
 
-Use Node.js 22+ and the actual `scripts\proxy.mjs` entry point. Without a clone, use `npx claude-code-on-copilot auth` and `npx claude-code-on-copilot` in place of `node scripts\auth.mjs` and `node scripts\proxy.mjs`, here and below. With Git for Windows installed, `npx claude-code-on-copilot launch` also works from PowerShell, in place of these steps.
+Use Node.js 22+ and the actual `scripts\proxy.mjs` entry point. Without a clone, use `npx github:andyzengmath/claude-code-on-copilot auth` and `npx github:andyzengmath/claude-code-on-copilot` in place of `node scripts\auth.mjs` and `node scripts\proxy.mjs`, here and below. With Git for Windows installed, `npx github:andyzengmath/claude-code-on-copilot launch` also works from PowerShell, in place of these steps.
 
 ```powershell
 # First terminal: authenticate and start the proxy.
@@ -432,14 +432,14 @@ The request did not carry the proxy's local key; the error says "A valid local p
 <details>
 <summary><b>502 "Copilot rejected the saved GitHub sign-in"</b></summary>
 
-The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`, then restart your proxy; for Docker, recreate it with `docker compose up -d --force-recreate --no-deps proxy`. Do not delete unrelated credentials.
+The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`, then restart your proxy; for Docker, recreate it with `docker compose up -d --force-recreate --no-deps proxy`. Do not delete unrelated credentials.
 
 </details>
 
 <details>
 <summary><b>503 "The proxy cannot read the saved GitHub sign-in"</b></summary>
 
-The auth file is missing or unreadable. Run `node scripts/auth.mjs`, or `npx claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`. Like the 502, it is sent with `x-should-retry: false`, because retrying cannot fix it.
+The auth file is missing or unreadable. Run `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`. Like the 502, it is sent with `x-should-retry: false`, because retrying cannot fix it.
 
 </details>
 
@@ -525,7 +525,7 @@ npm test
 
 No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows without installing Claude Code, plus an isolated Ubuntu Docker smoke test with fixture credentials.
 
-To release a version, raise `version` in `package.json` and run `npm publish`, logged in to npm with `npm login --registry https://registry.npmjs.org/`. It runs `npm test` first, and `publishConfig` sends the package to registry.npmjs.org even when your npm uses another registry.
+To release, run `npm publish` from a clone, logged in to npm with `npm login --registry https://registry.npmjs.org/`; for each release after the first, raise `version` in `package.json` first. `npm publish` runs `npm test` before uploading, and `publishConfig` sends the package to registry.npmjs.org even when your npm uses another registry.
 
 <details>
 <summary>Optional tests against an installed Claude Code</summary>
