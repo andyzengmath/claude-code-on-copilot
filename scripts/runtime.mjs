@@ -1,3 +1,5 @@
+import { types } from "node:util"
+
 export class ProxyError extends Error {
   constructor(status, message, type = "api_error", headers = {}) {
     super(message)
@@ -245,12 +247,30 @@ export async function writeResponse(res, data, { signal, timeoutMs = 120000 } = 
 }
 
 // Node's fetch keeps its connections in an undici Agent on globalThis, under
-// this symbol from undici 8 (Node 26) and the legacy one before. Any other
-// dispatcher, such as a proxy agent, has settings a new Agent would not copy.
+// this symbol from undici 8 (Node 26) and the legacy one before. A new Agent
+// can stand in for it only while it behaves exactly like a new Agent: one
+// given settings of its own, such as a CA, a factory or interceptors from
+// compose(), or any other dispatcher, such as a proxy agent, is kept, since a
+// new Agent would not copy them.
 function nodeAgentClass() {
   const symbol = Number.parseInt(process.versions.undici, 10) >= 8 ? "undici.globalDispatcher.2" : "undici.globalDispatcher.1"
   const dispatcher = globalThis[Symbol.for(symbol)]
-  return dispatcher?.constructor?.name === "Agent" ? dispatcher.constructor : null
+  const Agent = dispatcher?.constructor
+  if (Agent?.name !== "Agent" || types.isProxy(dispatcher) || Object.getPrototypeOf(dispatcher) !== Agent.prototype ||
+    dispatcher.dispatch !== Agent.prototype.dispatch || typeof Agent.prototype.close !== "function") return null
+  const internal = (agent, name) => agent[Object.getOwnPropertySymbols(agent).find((key) => key.description === name)]
+  // A class of another library that is only called Agent can fail here; it is kept.
+  try {
+    const plain = new Agent()
+    Promise.resolve(plain.close()).catch(() => {})
+    const options = internal(dispatcher, "options")
+    const plainOptions = internal(plain, "options")
+    const same = options && plainOptions && internal(dispatcher, "factory") === internal(plain, "factory") &&
+      [...new Set([...Object.keys(options), ...Object.keys(plainOptions)])].every((name) => options[name] === plainOptions[name])
+    return same ? Agent : null
+  } catch {
+    return null
+  }
 }
 
 // On Node 26, fetch sends every request to Copilot over one HTTP/2
@@ -267,10 +287,12 @@ export function createUpstreamConnections(fetchImpl, {
   function renew(stalled) {
     if (closed || stalled !== current) return
     const Agent = agentClass()
-    if (!Agent) return
-    current = new Agent()
+    // If the global dispatcher can no longer be replaced, for example after an
+    // application installed one with settings of its own, later requests use it
+    // instead of a stalled pool of this proxy's own.
+    current = Agent ? new Agent() : null
     stalled?.close().catch(() => {})
-    logger.warn("Copilot did not answer in time; new requests use a new connection")
+    if (Agent) logger.warn("Copilot did not answer in time; new requests use a new connection")
   }
   return {
     fetch(url, init = {}) {

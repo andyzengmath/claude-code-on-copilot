@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { readConfig } from "./config.mjs"
-import { buildHostedSearchRequest, emitHostedMessage, hostedSearchIneligibility, hostedSearchMessage, rejectedHostedUsage } from "./hosted-search.mjs"
+import { buildHostedSearchRequest, createHostedSearch, emitHostedMessage, hostedSearchIneligibility, hostedSearchMessage, rejectedHostedUsage } from "./hosted-search.mjs"
 import { extractWebSearchConfig } from "./search.mjs"
 import { NativeMessageState } from "./sse.mjs"
 
@@ -352,4 +352,32 @@ test("hosted messages stream as standard Anthropic events without splitting char
   assert.deepEqual(events.at(-1), { type: "message_stop", data: { type: "message_stop" } })
   // Reassembled as a client would, the stream is exactly the JSON message.
   assert.deepEqual(reassembled(events.map((event) => event.data)), message)
+})
+
+// The deadline also covers waiting for admission. Only a search Copilot had at
+// least half the deadline to answer is marked as stalled, which moves later
+// Copilot requests to new connections.
+test("a hosted search deadline marks /responses as stalled only after Copilot had half the deadline to answer", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  for (const [sentAfterMs, stalled] of [[0, true], [99, true], [101, false], [190, false]]) {
+    let reason
+    const client = {
+      request: (path, payload, { signal, onDispatch }) => new Promise((resolve, reject) => {
+        setTimeout(onDispatch, sentAfterMs)
+        signal.addEventListener("abort", () => { reason = signal.reason; reject(signal.reason) }, { once: true })
+      }),
+    }
+    const hostedSearch = createHostedSearch({
+      catalog: { get: async () => [{ ...luna, policy: { state: "enabled" } }] },
+      client, config: { ...config, webSearchModel: luna.id, searchTimeoutMs: 200 }, logger: { log() {}, warn() {} }, warnOnce() {},
+    })
+    const body = nestedSearch()
+    const search = hostedSearch({ body, settings: settingsFor(body), model: body.model, token: "token", signal: new AbortController().signal })
+    for (let turn = 0; turn < 5; turn++) await Promise.resolve()
+    // The mock clock runs every timer due within one tick at the tick's end time.
+    t.mock.timers.tick(sentAfterMs)
+    t.mock.timers.tick(200 - sentAfterMs)
+    assert.equal((await search).message, null)
+    assert.equal(reason?.upstreamStalled, stalled, `sent after ${sentAfterMs}ms`)
+  }
 })

@@ -1472,6 +1472,44 @@ test("a hosted search timeout pauses hosted search for a minute", { timeout: 500
   }
 })
 
+// An abort marked upstreamStalled moves later Copilot requests to new connections.
+test("a hosted search deadline that expires after dispatch marks /responses as stalled before the fallback starts", { timeout: 5000 }, async (t) => {
+  let responses
+  let fallbackSawStall
+  const rounds = []
+  const f = await fixture(t, (call) => {
+    if (call.url.pathname === "/responses") {
+      responses = call
+      return new Promise(() => {})
+    }
+    fallbackSawStall ??= responses.signal.reason?.upstreamStalled === true
+    return emulationRound(JSON.parse(call.body), rounds)
+  }, { ...withLuna, config: { searchTimeoutMs: 50 }, searchProvider: async () => [providerResult] })
+  await (await f.request(nestedWebSearch({ stream: false }))).json()
+  assert.equal(fallbackSawStall, true)
+})
+
+// The request is still running when the deadline would fire, so only a cleared deadline keeps the mark away.
+test("a hosted search deadline does not mark /responses as stalled after it answered", { timeout: 5000 }, async (t) => {
+  let responses
+  let fallbackSawStall
+  const rounds = []
+  const f = await fixture(t, async (call) => {
+    if (call.url.pathname === "/responses") {
+      responses = call
+      // Answered in time, but without a completed search, so provider search follows.
+      return Response.json({ ...hostedReply(), output: hostedReply().output.slice(1) })
+    }
+    if (fallbackSawStall === undefined) {
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      fallbackSawStall = responses.signal.reason?.upstreamStalled === true
+    }
+    return emulationRound(JSON.parse(call.body), rounds)
+  }, { ...withLuna, config: { searchTimeoutMs: 50 }, searchProvider: async () => [providerResult] })
+  assert.equal((await (await f.request(nestedWebSearch({ stream: false }))).json()).content.at(-1).text, "Emulated answer")
+  assert.equal(fallbackSawStall, false)
+})
+
 // The admission gate is shared with Claude requests, so its errors say nothing about /responses.
 test("an error raised before /responses answers neither pauses hosted search nor is logged as its answer", { timeout: 5000 }, async (t) => {
   let now = Date.now()
