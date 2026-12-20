@@ -165,16 +165,20 @@ def validate_namespace(value):
 
 
 def transcript_exists(record, root):
-    for field in ("cwd", "originCwd", "worktreePath"):
-        folder = record.get(field)
-        if not isinstance(folder, str) or not os.path.isabs(folder):
-            continue
-        encoded = re.sub(r"[^a-zA-Z0-9]", "-", folder)
-        directory = root / encoded
+    def saved(directory):
         transcript = directory / (record["cliSessionId"] + ".jsonl")
-        if not directory.is_symlink() and not transcript.is_symlink() and transcript.is_file():
+        return not directory.is_symlink() and not transcript.is_symlink() and transcript.is_file()
+
+    folders = [record.get(field) for field in ("cwd", "originCwd", "worktreePath")]
+    folders = [folder for folder in folders if isinstance(folder, str) and os.path.isabs(folder)]
+    # Claude Code saves a transcript under the folder's resolved path, while
+    # Desktop records the path it opened, which can lead through a symlink.
+    for folder in folders + [os.path.realpath(folder) for folder in folders]:
+        if saved(root / re.sub(r"[^a-zA-Z0-9]", "-", folder)):
             return True
-    return False
+    # Its file name is the session's UUID, so a transcript saved under a folder
+    # that has since moved or been deleted is still this session's.
+    return any(saved(directory) for directory in root.iterdir() if directory.is_dir())
 
 
 def project_history(value, schema):

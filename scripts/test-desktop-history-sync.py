@@ -335,6 +335,26 @@ class HistorySyncTests(unittest.TestCase):
         self.assertFalse(self.file(self.right).exists())
         self.assertFalse((self.root / "sync state").exists())
 
+    def test_finds_transcripts_saved_under_a_resolved_or_former_folder(self):
+        # Claude Code saves a transcript under the folder's resolved path, while
+        # Desktop records the path the folder was opened by.
+        real = self.root / "dev" / "repo"
+        real.mkdir(parents=True)
+        linked = self.root / "Documents" / "repo"
+        linked.parent.mkdir()
+        linked.symlink_to(real)
+        gone = self.root / "Documents" / "deleted-repo"
+        for cwd, saved_under in [(linked, real), (gone, self.root / "dev" / "deleted-repo")]:
+            with self.subTest(cwd=cwd):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session, cwd=str(cwd))
+                directory = self.transcripts / sync.re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(saved_under))
+                directory.mkdir(exist_ok=True)
+                (directory / (self.session + ".jsonl")).write_text('{"type":"assistant"}\n')
+                self.write(self.left)
+                self.assertEqual(sync.sync_history(self.config)["copied"], 1)
+                self.assertEqual(json.loads(self.file(self.right).read_text())["cwd"], str(cwd))
+
     def test_skips_malformed_remote_missing_transcript_and_symlink_records(self):
         for changes in [
             {"cliSessionId": str(uuid.uuid4())},
@@ -353,6 +373,15 @@ class HistorySyncTests(unittest.TestCase):
         secret = self.root / "outside.json"
         secret.write_text(json.dumps(self.record))
         self.file(self.left).symlink_to(secret)
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+        # A transcript found by its session ID elsewhere must not be a symlink either.
+        self.file(self.left).unlink()
+        other = str(uuid.uuid4())
+        elsewhere = self.transcripts / "-elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / (other + ".jsonl")).symlink_to(self.transcripts / "-example-repo" / (self.session + ".jsonl"))
+        self.write(self.left, cliSessionId=other)
         sync.sync_history(self.config)
         self.assertFalse(self.file(self.right).exists())
 
