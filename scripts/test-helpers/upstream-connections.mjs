@@ -1,6 +1,7 @@
 // Runs one connection-renewal scenario against Node's real fetch, in its own
 // process so that the global dispatcher is the one its environment sets up.
-// `configured` first installs a global Agent with its own TLS settings.
+// `configured`, `composed` and `factory` first install a global Agent with
+// settings of its own: a CA, an interceptor, or a factory named like undici's.
 // Prints { warnings, dispatcher, kept } as JSON.
 import assert from "node:assert/strict"
 import { once } from "node:events"
@@ -22,10 +23,16 @@ server.listen(0, "127.0.0.1")
 await once(server, "listening")
 const base = `http://127.0.0.1:${server.address().port}`
 
-if (scenario === "configured") {
+if (["configured", "composed", "factory"].includes(scenario)) {
   await (await fetch(`${base}/ok-setup`)).text()
   const NodeAgent = globalThis[symbol].constructor
-  globalThis[symbol] = new NodeAgent({ connect: { ca: [] } })
+  const factoryOf = (agent) => agent[Object.getOwnPropertySymbols(agent).find((key) => key.description === "factory")]
+  const undiciFactory = factoryOf(globalThis[symbol])
+  globalThis[symbol] = {
+    configured: () => new NodeAgent({ connect: { ca: [] } }),
+    composed: () => new NodeAgent().compose((dispatch) => (options, handler) => dispatch(options, handler)),
+    factory: () => new NodeAgent({ factory: function defaultFactory(origin, options) { return undiciFactory(origin, options) } }),
+  }[scenario]()
 }
 const installed = globalThis[symbol]
 const warnings = []
@@ -50,4 +57,4 @@ connections.close()
 server.closeAllConnections()
 server.close()
 const dispatcher = globalThis[symbol]
-console.log(JSON.stringify({ warnings, dispatcher: dispatcher?.constructor?.name, kept: installed !== undefined && dispatcher === installed }))
+console.log(JSON.stringify({ warnings, dispatcher: dispatcher?.constructor?.name, kept: installed === undefined ? null : dispatcher === installed }))

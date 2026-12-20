@@ -1474,26 +1474,61 @@ test("a hosted search timeout pauses hosted search for a minute", { timeout: 500
 
 // An abort marked upstreamStalled moves later Copilot requests to new connections.
 test("a hosted search deadline that expires after dispatch marks /responses as stalled before the fallback starts", { timeout: 5000 }, async (t) => {
-  for (const [name, respond, stalled] of [
-    ["no answer within the search deadline", () => new Promise(() => {}), true],
-    ["a hosted answer that arrived in time", () => Response.json(hostedReply()), false],
-  ]) {
-    let responses
-    let fallbackSawStall
-    const rounds = []
-    const f = await fixture(t, (call) => {
-      if (call.url.pathname === "/responses") {
-        responses = call
-        return respond()
-      }
-      fallbackSawStall ??= responses.signal.reason?.upstreamStalled === true
-      return emulationRound(JSON.parse(call.body), rounds)
-    }, { ...withLuna, config: { searchTimeoutMs: 50 }, searchProvider: async () => [providerResult] })
-    await (await f.request(nestedWebSearch({ stream: false }))).json()
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    assert.equal(responses.signal.reason?.upstreamStalled === true, stalled, name)
-    if (stalled) assert.equal(fallbackSawStall, true, `${name}: marked before the fallback`)
-  }
+  let responses
+  let fallbackSawStall
+  const rounds = []
+  const f = await fixture(t, (call) => {
+    if (call.url.pathname === "/responses") {
+      responses = call
+      return new Promise(() => {})
+    }
+    fallbackSawStall ??= responses.signal.reason?.upstreamStalled === true
+    return emulationRound(JSON.parse(call.body), rounds)
+  }, { ...withLuna, config: { searchTimeoutMs: 50 }, searchProvider: async () => [providerResult] })
+  await (await f.request(nestedWebSearch({ stream: false }))).json()
+  assert.equal(fallbackSawStall, true)
+})
+
+// The request is still running when the deadline would fire, so only a cleared deadline keeps the mark away.
+test("a hosted search deadline does not mark /responses as stalled after it answered", { timeout: 5000 }, async (t) => {
+  let responses
+  let fallbackSawStall
+  const rounds = []
+  const f = await fixture(t, async (call) => {
+    if (call.url.pathname === "/responses") {
+      responses = call
+      // Answered in time, but without a completed search, so provider search follows.
+      return Response.json({ ...hostedReply(), output: hostedReply().output.slice(1) })
+    }
+    if (fallbackSawStall === undefined) {
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      fallbackSawStall = responses.signal.reason?.upstreamStalled === true
+    }
+    return emulationRound(JSON.parse(call.body), rounds)
+  }, { ...withLuna, config: { searchTimeoutMs: 50 }, searchProvider: async () => [providerResult] })
+  assert.equal((await (await f.request(nestedWebSearch({ stream: false }))).json()).content.at(-1).text, "Emulated answer")
+  assert.equal(fallbackSawStall, false)
+})
+
+// The deadline also covers waiting for admission, so a search sent just before it expires had no time to be answered.
+test("a hosted search sent just before its deadline does not mark /responses as stalled", { timeout: 5000 }, async (t) => {
+  let responses
+  let fallbackSawStall
+  const rounds = []
+  const f = await fixture(t, (call) => {
+    if (call.url.pathname === "/responses") {
+      responses = call
+      return new Promise(() => {})
+    }
+    const body = JSON.parse(call.body)
+    if (!body.tools) return streamResponse(nativeFrames())
+    fallbackSawStall ??= responses.signal.reason?.upstreamStalled === true
+    return emulationRound(body, rounds)
+  }, { ...withLuna, config: { searchTimeoutMs: 200, minRequestIntervalMs: 170 }, searchProvider: async () => [providerResult] })
+  await (await f.request({ stream: true })).text()
+  await (await f.request(nestedWebSearch({ stream: false }))).json()
+  assert.equal(responses.signal.aborted, true)
+  assert.equal(fallbackSawStall, false)
 })
 
 // The admission gate is shared with Claude requests, so its errors say nothing about /responses.

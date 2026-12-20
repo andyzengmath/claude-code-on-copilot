@@ -304,7 +304,7 @@ async function renewalScenario(scenario, extraEnv = {}) {
   let stderr = ""
   child.stdout.on("data", (chunk) => { stdout += chunk })
   child.stderr.on("data", (chunk) => { stderr += chunk })
-  const [code] = await once(child, "exit")
+  const [code] = await once(child, "close")
   assert.equal(code, 0, stderr)
   return JSON.parse(stdout)
 }
@@ -314,10 +314,14 @@ test("after a Copilot timeout, Node's fetch uses a new connection pool, and the 
   assert.equal(result.warnings.length, 2)
 })
 
-test("a global Agent with its own settings is kept after a Copilot timeout", { timeout: 15000 }, async () => {
-  const result = await renewalScenario("configured")
-  assert.deepEqual(result, { warnings: [], dispatcher: "Agent", kept: true })
-})
+for (const [scenario, settings] of [
+  ["configured", "its own CA"], ["composed", "an interceptor"], ["factory", "a factory named like undici's"],
+]) {
+  test(`a global Agent with ${settings} is kept after a Copilot timeout`, { timeout: 15000 }, async () => {
+    const { warnings, kept } = await renewalScenario(scenario)
+    assert.deepEqual({ warnings, kept }, { warnings: [], kept: true })
+  })
+}
 
 test("the dispatcher that proxy variables set up is kept after a Copilot timeout", { timeout: 15000 }, async (t) => {
   const result = await renewalScenario("env", {
