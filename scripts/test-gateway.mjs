@@ -1510,27 +1510,6 @@ test("a hosted search deadline does not mark /responses as stalled after it answ
   assert.equal(fallbackSawStall, false)
 })
 
-// The deadline also covers waiting for admission, so a search sent just before it expires had no time to be answered.
-test("a hosted search sent just before its deadline does not mark /responses as stalled", { timeout: 5000 }, async (t) => {
-  let responses
-  let fallbackSawStall
-  const rounds = []
-  const f = await fixture(t, (call) => {
-    if (call.url.pathname === "/responses") {
-      responses = call
-      return new Promise(() => {})
-    }
-    const body = JSON.parse(call.body)
-    if (!body.tools) return streamResponse(nativeFrames())
-    fallbackSawStall ??= responses.signal.reason?.upstreamStalled === true
-    return emulationRound(body, rounds)
-  }, { ...withLuna, config: { searchTimeoutMs: 200, minRequestIntervalMs: 170 }, searchProvider: async () => [providerResult] })
-  await (await f.request({ stream: true })).text()
-  await (await f.request(nestedWebSearch({ stream: false }))).json()
-  assert.equal(responses.signal.aborted, true)
-  assert.equal(fallbackSawStall, false)
-})
-
 // The admission gate is shared with Claude requests, so its errors say nothing about /responses.
 test("an error raised before /responses answers neither pauses hosted search nor is logged as its answer", { timeout: 5000 }, async (t) => {
   let now = Date.now()

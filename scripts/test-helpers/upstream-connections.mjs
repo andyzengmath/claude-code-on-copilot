@@ -1,7 +1,8 @@
 // Runs one connection-renewal scenario against Node's real fetch, in its own
 // process so that the global dispatcher is the one its environment sets up.
-// `configured`, `composed` and `factory` first install a global Agent with
-// settings of its own: a CA, an interceptor, or a factory named like undici's.
+// `configured`, `composed`, `factory` and `closeless` first install a global
+// dispatcher with settings of its own: a CA, an interceptor, a factory named
+// like undici's, or a class of its own called Agent without close().
 // Prints { warnings, dispatcher, kept } as JSON.
 import assert from "node:assert/strict"
 import { once } from "node:events"
@@ -23,15 +24,21 @@ server.listen(0, "127.0.0.1")
 await once(server, "listening")
 const base = `http://127.0.0.1:${server.address().port}`
 
-if (["configured", "composed", "factory"].includes(scenario)) {
+if (["configured", "composed", "factory", "closeless"].includes(scenario)) {
   await (await fetch(`${base}/ok-setup`)).text()
   const NodeAgent = globalThis[symbol].constructor
   const factoryOf = (agent) => agent[Object.getOwnPropertySymbols(agent).find((key) => key.description === "factory")]
   const undiciFactory = factoryOf(globalThis[symbol])
+  const inner = globalThis[symbol]
+  // A dispatcher of its own that happens to be called Agent and has no close().
+  class Agent {
+    dispatch(options, handler) { return inner.dispatch(options, handler) }
+  }
   globalThis[symbol] = {
     configured: () => new NodeAgent({ connect: { ca: [] } }),
     composed: () => new NodeAgent().compose((dispatch) => (options, handler) => dispatch(options, handler)),
     factory: () => new NodeAgent({ factory: function defaultFactory(origin, options) { return undiciFactory(origin, options) } }),
+    closeless: () => new Agent(),
   }[scenario]()
 }
 const installed = globalThis[symbol]

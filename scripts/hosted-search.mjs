@@ -359,13 +359,13 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
       deadline = new AbortController()
       timer = setTimeout(() => {
         const expired = new ProxyError(504, `Hosted web search timed out after ${config.searchTimeoutMs}ms`)
-        expired.upstreamStalled = dispatched && performance.now() - dispatchedAt >= config.searchTimeoutMs / 2
+        expired.upstreamStalled = dispatched && Date.now() - dispatchedAt >= config.searchTimeoutMs / 2
         deadline.abort(expired)
       }, config.searchTimeoutMs)
       // No incoming headers: anthropic-* headers do not apply to /responses.
       upstream = await client.request("/responses", buildHostedSearchRequest(body, settings, config, info), {
         token, headers: {}, signal: AbortSignal.any([signal, deadline.signal]),
-        onDispatch: () => { dispatched = true; dispatchedAt = performance.now() },
+        onDispatch: () => { dispatched = true; dispatchedAt = Date.now() },
       })
       if (!upstream.response.ok) throw await upstreamError(upstream)
       // Parse errors only: a failed or timed-out read keeps its own error.

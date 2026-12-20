@@ -257,15 +257,20 @@ function nodeAgentClass() {
   const dispatcher = globalThis[Symbol.for(symbol)]
   const Agent = dispatcher?.constructor
   if (Agent?.name !== "Agent" || types.isProxy(dispatcher) || Object.getPrototypeOf(dispatcher) !== Agent.prototype ||
-    dispatcher.dispatch !== Agent.prototype.dispatch) return null
+    dispatcher.dispatch !== Agent.prototype.dispatch || typeof Agent.prototype.close !== "function") return null
   const internal = (agent, name) => agent[Object.getOwnPropertySymbols(agent).find((key) => key.description === name)]
-  const plain = new Agent()
-  plain.close().catch(() => {})
-  const options = internal(dispatcher, "options")
-  const plainOptions = internal(plain, "options")
-  const same = options && plainOptions && internal(dispatcher, "factory") === internal(plain, "factory") &&
-    [...new Set([...Object.keys(options), ...Object.keys(plainOptions)])].every((name) => options[name] === plainOptions[name])
-  return same ? Agent : null
+  // A class of another library that is only called Agent can fail here; it is kept.
+  try {
+    const plain = new Agent()
+    Promise.resolve(plain.close()).catch(() => {})
+    const options = internal(dispatcher, "options")
+    const plainOptions = internal(plain, "options")
+    const same = options && plainOptions && internal(dispatcher, "factory") === internal(plain, "factory") &&
+      [...new Set([...Object.keys(options), ...Object.keys(plainOptions)])].every((name) => options[name] === plainOptions[name])
+    return same ? Agent : null
+  } catch {
+    return null
+  }
 }
 
 // On Node 26, fetch sends every request to Copilot over one HTTP/2
@@ -282,10 +287,12 @@ export function createUpstreamConnections(fetchImpl, {
   function renew(stalled) {
     if (closed || stalled !== current) return
     const Agent = agentClass()
-    if (!Agent) return
-    current = new Agent()
+    // If the global dispatcher can no longer be replaced, for example after an
+    // application installed one with settings of its own, later requests use it
+    // instead of a stalled pool of this proxy's own.
+    current = Agent ? new Agent() : null
     stalled?.close().catch(() => {})
-    logger.warn("Copilot did not answer in time; new requests use a new connection")
+    if (Agent) logger.warn("Copilot did not answer in time; new requests use a new connection")
   }
   return {
     fetch(url, init = {}) {
