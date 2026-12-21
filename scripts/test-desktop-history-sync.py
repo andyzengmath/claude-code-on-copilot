@@ -387,6 +387,24 @@ class HistorySyncTests(unittest.TestCase):
         self.write(self.left)
         self.assertEqual(sync.sync_history(self.config)["copied"], 1)
 
+    def test_refuses_symlinked_project_folders_and_transcripts(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.transcripts / "-linked-repo").symlink_to(outside, target_is_directory=True)
+        # A symlinked folder by its recorded name and through the search, and a
+        # symlinked transcript in the recorded folder: either can lead anywhere.
+        for cwd in ("/linked/repo", "/moved/repo", "/example/repo"):
+            with self.subTest(cwd=cwd):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session, cwd=cwd)
+                transcript = outside / (self.session + ".jsonl")
+                transcript.write_text('{"type":"assistant"}\n')
+                if cwd == "/example/repo":
+                    (self.transcripts / "-example-repo" / transcript.name).symlink_to(transcript)
+                self.write(self.left)
+                sync.sync_history(self.config)
+                self.assertFalse(self.file(self.right).exists())
+
     def test_skips_malformed_remote_missing_transcript_and_symlink_records(self):
         for changes in [
             {"cliSessionId": str(uuid.uuid4())},
