@@ -335,6 +335,24 @@ test("once the global dispatcher can no longer be renewed, a stalled pool of the
   assert.deepEqual(agents.map((agent) => agent.closed), [true])
 })
 
+const keptWarning = (name) => `Copilot did not answer in time; the configured dispatcher (${name}) is kept, so restart the proxy if requests keep timing out`
+
+test("a global dispatcher that cannot be renewed is reported once after a Copilot timeout", async () => {
+  class EnvHttpProxyAgent {}
+  class ProxyAgent {}
+  let dispatcher = new EnvHttpProxyAgent()
+  const warnings = []
+  const connections = runtime.createUpstreamConnections(() => new Promise(() => {}), {
+    logger: { warn: (line) => warnings.push(line) }, agentClass: () => null, globalDispatcher: () => dispatcher,
+  })
+  const stall = () => assert.rejects(runtime.openResponse(connections.fetch, "https://fixture.invalid", {}, { timeoutMs: 20 }), (error) => error.status === 504)
+  await stall()
+  await stall()
+  dispatcher = new ProxyAgent()
+  await stall()
+  assert.deepEqual(warnings, [keptWarning("EnvHttpProxyAgent"), keptWarning("ProxyAgent")])
+})
+
 // Node's fetch uses one global dispatcher per process, which proxy variables
 // in the environment replace, so each case runs in a process of its own.
 // The `proxy` scenario runs the proxy server; the others, its connections alone.
@@ -374,18 +392,18 @@ for (const [scenario, settings] of [
   ["configured", "its own CA"], ["composed", "an interceptor"], ["factory", "a factory named like undici's"],
   ["closeless", "a class of its own called Agent, without close(),"],
 ]) {
-  test(`a global Agent with ${settings} is kept after a Copilot timeout`, { timeout: 15000 }, async (t) => {
-    const { warnings, kept } = await renewalScenario(t, scenario)
-    assert.deepEqual({ warnings, kept }, { warnings: [], kept: true })
+  test(`a global Agent with ${settings} is kept after a Copilot timeout, and the log says so`, { timeout: 15000 }, async (t) => {
+    const { warnings, dispatcher, kept } = await renewalScenario(t, scenario)
+    assert.deepEqual({ warnings, kept }, { warnings: [keptWarning(dispatcher)], kept: true })
   })
 }
 
-test("the dispatcher that proxy variables set up is kept after a Copilot timeout", { timeout: 15000 }, async (t) => {
+test("the dispatcher that proxy variables set up is kept after a Copilot timeout, and the log says so", { timeout: 15000 }, async (t) => {
   const result = await renewalScenario(t, "env", {
     NODE_USE_ENV_PROXY: "1", HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1",
   })
   if (result.dispatcher === undefined || result.dispatcher === "Agent") return t.skip("this Node version ignores NODE_USE_ENV_PROXY")
-  assert.deepEqual(result.warnings, [])
+  assert.deepEqual(result.warnings, [keptWarning(result.dispatcher)])
   assert.equal(result.kept, true)
 })
 
