@@ -50,9 +50,9 @@ function checkOwner(target, info, label) {
 // other users may be able to read or change a file at a custom path. Restrict
 // such a file to the current user once per process, or say how to.
 const accessChecked = new Map()
-function restrictAccess(target, mode) {
+function restrictAccess(target, info, data) {
   if (!accessChecked.has(target)) {
-    accessChecked.set(target, process.platform === "win32" ? restrictWindowsAccess(target) : restrictMode(target, mode))
+    accessChecked.set(target, process.platform === "win32" ? restrictWindowsAccess(target, info, data) : restrictMode(target, info.mode))
   }
   return accessChecked.get(target)
 }
@@ -68,10 +68,10 @@ async function restrictMode(target, mode) {
   }
 }
 
-// On Windows the file should allow no one but the current user, as
-// protectWindowsPath leaves it. cacls /S prints the DACL as SDDL, which names
-// SIDs rather than localized account names.
-async function restrictWindowsAccess(target) {
+// On Windows the file should allow no one but the current user, as new
+// credential files do. cacls /S prints the DACL as SDDL, which names SIDs
+// rather than localized account names.
+async function restrictWindowsAccess(target, info, data) {
   let dacl
   let sid
   try {
@@ -87,34 +87,46 @@ async function restrictWindowsAccess(target) {
   }
   if (dacl && onlyAllows(dacl, sid)) return
   try {
-    await protectWindowsPath(target, "(F)")
-    console.warn(`Restricted ${target} to your account only; other users could read or change it.`)
+    // Changing the ACL in place would briefly give the file its folder's
+    // inherited access, so the contents move to a file private from creation.
+    if (await replacePrivately(target, data, info)) {
+      console.warn(`Rewrote ${target} so that only you can access it; until now, other users could read or change it.`)
+    }
   } catch (error) {
     console.warn(`Warning: other users can access ${target}, and it could not be restricted (${error.code || "error"}). Remove their access in the file's Security properties.`)
   }
 }
 
+// cacls /S names some accounts by SDDL alias instead of SID: LocalSystem,
+// LocalService and NetworkService, and this computer's Administrator and
+// Guest accounts (RIDs 500 and 501).
+function sddlAlias(sid) {
+  const rid = /^S-1-5-21-\d+-\d+-\d+-(\d+)$/.exec(sid)?.[1]
+  return { "S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS" }[sid] ?? { 500: "LA", 501: "LG" }[rid]
+}
+
 // Whether an SDDL DACL allows access to no one but `sid`. A null DACL
 // (NO_ACCESS_CONTROL) allows everyone, and deny entries never widen access.
-function onlyAllows(dacl, sid) {
+export function onlyAllows(dacl, sid) {
   const [, flags, entries] = /^D:([A-Z_]*)(.*)$/.exec(dacl) ?? []
   if (flags === undefined || flags.includes("NO_ACCESS_CONTROL")) return false
+  const names = [sid, sddlAlias(sid)].filter(Boolean)
   return [...entries.matchAll(/\(([^)]*)\)/g)].every(([, entry]) => {
     const fields = entry.split(";")
-    return /^[OX]?D$/.test(fields[0]) || fields[5] === sid
+    return /^[OX]?D$/.test(fields[0]) || names.includes(fields[5])
   })
 }
 
 async function readPrivateString(filePath, field, label) {
   const target = checkedPath(filePath)
-  let text
+  let data
   let info
   try {
     // Check the file that was read, even if something replaces it meanwhile.
     const handle = await open(target, "r")
     try {
       info = await handle.stat()
-      text = await handle.readFile("utf8")
+      data = await handle.readFile()
     } finally {
       await handle.close()
     }
@@ -127,10 +139,10 @@ async function readPrivateString(filePath, field, label) {
     )
   }
   checkOwner(target, info, label)
-  await restrictAccess(target, info.mode)
+  await restrictAccess(target, info, data)
   let value
   try {
-    value = JSON.parse(text)
+    value = JSON.parse(data.toString("utf8"))
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error
     // SyntaxError messages can contain excerpts of the credential: never forward them.
@@ -169,9 +181,8 @@ async function protectWindowsPath(path, permissions) {
   const system32 = windowsSystem32()
   try {
     const sid = await currentWindowsSid()
-    // Reset explicit grants, such as a new file's default-token ones, before
-    // removing inherited access and granting only the current user. A new file
-    // holds no secret yet, and an existing one was already open to others.
+    // Nothing secret has been written yet. Reset explicit default-token grants
+    // before removing inherited access and granting only the current user.
     // execFile arguments (not shell interpolation) safely handle spaces/metacharacters.
     await execFileAsync(join(system32, "icacls.exe"), [path, "/reset"], {
       windowsHide: true, timeout: 5000,
@@ -271,11 +282,20 @@ async function isDirectory(target) {
   }
 }
 
-/** Atomic complete-JSON replacement; never changes parent directory permissions. */
-export async function savePrivateJson(filePath, value) {
-  const target = checkedPath(filePath)
-  const temporary = await privateTemp(target, jsonText(value))
+/**
+ * Atomically replaces `target` with a new private file holding `data`; never
+ * changes parent directory permissions. Given the stats of `target` as it was
+ * read, it leaves a file that has changed since alone, so that it never undoes
+ * a save made meanwhile, and returns false.
+ */
+async function replacePrivately(target, data, readInfo) {
+  const temporary = await privateTemp(target, data)
   try {
+    if (readInfo) {
+      const current = await stat(target).catch(() => null)
+      if (!current || current.ino !== readInfo.ino || current.size !== readInfo.size ||
+          current.mtimeMs !== readInfo.mtimeMs) return false
+    }
     // Windows can temporarily deny replacement while readers/antivirus hold a
     // handle. Retry only sharing/access errors, bounded in time; never unlink
     // the destination or fall back to an in-place (partial) write. Measured on
@@ -285,7 +305,7 @@ export async function savePrivateJson(filePath, value) {
     for (;;) {
       try {
         await rename(temporary.path, target)
-        break
+        return true
       } catch (error) {
         if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error.code) ||
             Date.now() >= retryDeadline || await isDirectory(target)) throw error
@@ -295,6 +315,11 @@ export async function savePrivateJson(filePath, value) {
   } finally {
     await temporary.cleanup()
   }
+}
+
+/** Atomic complete-JSON replacement; never changes parent directory permissions. */
+export async function savePrivateJson(filePath, value) {
+  await replacePrivately(checkedPath(filePath), jsonText(value))
 }
 
 export async function getProxyKey({ filePath = proxyKeyFilePath(), create = true } = {}) {

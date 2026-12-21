@@ -270,24 +270,105 @@ test("Windows credential temp files never inherit access from a folder other use
   assert.deepEqual((await readdir(dir)).sort(), ["auth fixture & private.json", "key.json"])
 })
 
-test("a Windows credential file other users can access is restricted to the current user with a warning", {
+test("a Windows credential file other users can access is rewritten into a file private from creation, with a warning", {
   skip: process.platform !== "win32",
 }, async (t) => {
   const { getProxyKey, readAuthToken, savePrivateJson } = await credentials()
   const { dir, filePath } = await fixture(t)
-  await writeFile(filePath, JSON.stringify({ api_key: "fixture-key" }))
+  const original = JSON.stringify({ api_key: "fixture-key", note: "kept byte for byte" })
+  await writeFile(filePath, original)
   // Like a key file another user placed, granting Everyone full control.
   const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")
   await execFileAsync(icacls, [filePath, "/grant", "*S-1-1-0:(F)"], { windowsHide: true })
+  const originalOpen = fsPromises.open
+  const atCreation = []
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const handle = await originalOpen(file, ...options)
+    if (typeof file === "string" && file.startsWith(dir) && file.endsWith(".tmp")) {
+      try {
+        atCreation.push((await windowsAcl(file)).OtherPrincipals)
+      } catch (error) {
+        await handle.close()
+        throw error
+      }
+    }
+    return handle
+  })
+  syncBuiltinESMExports()
   const warn = t.mock.method(console, "warn", () => {})
-  assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
+  try {
+    assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
+  } finally {
+    interceptedOpen.mock.restore()
+    syncBuiltinESMExports()
+  }
+  // The key moved into a new file that only the current user could ever open;
+  // changing the old file's ACL in place would briefly have widened it.
+  assert.deepEqual(atCreation, [0])
+  assert.equal(await readFile(filePath, "utf8"), original)
   await assertPrivate(filePath)
   assert.equal(warn.mock.callCount(), 1)
-  assert.match(warn.mock.calls[0].arguments[0], /other users could read or change it/)
+  assert.match(warn.mock.calls[0].arguments[0], /until now, other users could read or change it/)
   const privatePath = join(dir, "private.json")
   await savePrivateJson(privatePath, { access_token: TOKEN })
   assert.equal(await readAuthToken(privatePath), TOKEN)
   assert.equal(warn.mock.callCount(), 1, "a file that only the current user can access must be read without a warning")
+  assert.deepEqual((await readdir(dir)).sort(), ["auth fixture & private.json", "private.json"])
+})
+
+test("rewriting a Windows credential file never undoes a save made after it was read", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const { getProxyKey } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ api_key: "fixture-key" }))
+  const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")
+  await execFileAsync(icacls, [filePath, "/grant", "*S-1-1-0:(F)"], { windowsHide: true })
+  const newer = JSON.stringify({ api_key: "newer-fixture-key" })
+  const originalOpen = fsPromises.open
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const handle = await originalOpen(file, ...options)
+    // Another process saves while this one prepares its private copy.
+    if (typeof file === "string" && file.startsWith(dir) && file.endsWith(".tmp")) await writeFile(filePath, newer)
+    return handle
+  })
+  syncBuiltinESMExports()
+  t.mock.method(console, "warn", () => {})
+  try {
+    assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
+  } finally {
+    interceptedOpen.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal(await readFile(filePath, "utf8"), newer)
+  assert.deepEqual(await readdir(dir), ["auth fixture & private.json"])
+})
+
+test("the Windows ACL check knows the current account by SID or SDDL alias, and counts everyone else", async () => {
+  const { onlyAllows } = await credentials()
+  const user = "S-1-5-21-1-2-3-1001"
+  for (const [dacl, sid, expected] of [
+    ["D:PAI(A;;FA;;;S-1-5-21-1-2-3-1001)", user, true],
+    ["D:AI(A;ID;FA;;;S-1-5-21-1-2-3-1001)", user, true],
+    ["D:AI(D;ID;FA;;;WD)(OD;;FA;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)", user, true],
+    ["D:P", user, true],
+    ["D:PAI(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FR;;;WD)", user, false],
+    ["D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;S-1-5-21-1-2-3-1001)", user, false],
+    ["D:NO_ACCESS_CONTROL", user, false],
+    ["D:P(A;;FA)", user, false],
+    ["not a DACL", user, false],
+    ["D:PAI(A;;FA;;;SY)", "S-1-5-18", true],
+    ["D:PAI(A;;FR;;;LS)", "S-1-5-19", true],
+    ["D:PAI(A;;FA;;;NS)", "S-1-5-20", true],
+    ["D:PAI(A;;FA;;;LA)", "S-1-5-21-1-2-3-500", true],
+    ["D:AI(A;ID;FR;;;LG)", "S-1-5-21-1-2-3-501", true],
+    ["D:PAI(A;;FA;;;LA)(A;ID;FA;;;SY)", "S-1-5-21-1-2-3-500", false],
+    ["D:PAI(A;;FA;;;LA)", user, false],
+    ["D:PAI(A;;FA;;;SY)", user, false],
+    ["D:PAI(A;;FA;;;LA)", "S-1-12-1-1-2-3-500", false],
+  ]) {
+    assert.equal(onlyAllows(dacl, sid), expected, `${dacl} for ${sid}`)
+  }
 })
 
 test("readers never observe partial JSON during replacements", async (t) => {
