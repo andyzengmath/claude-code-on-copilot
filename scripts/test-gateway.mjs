@@ -878,6 +878,46 @@ test("a temporary catalog outage permits bounded stale data but never indefinite
   assert.equal((await fetch(`${f.base}/health`)).status, 200)
 })
 
+// Model listing, inference and token counting all need the catalog first.
+test("a catalog failure with nothing cached keeps Copilot's error type and retry headers on every route", async (t) => {
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  // The failure is reused until its Retry-After has passed, for at most a minute, or for a second without one.
+  for (const [status, type, headers, reusedMs] of [
+    [429, "rate_limit_error", { "retry-after": "20", "x-should-retry": "false" }, 20000],
+    [503, "overloaded_error", { "retry-after": "3600" }, 60000],
+    [529, "overloaded_error", {}, 1000],
+  ]) {
+    let discoveries = 0
+    const f = await fixture(t, () => assert.fail("no inference without a catalog"), {
+      catalog: () => {
+        discoveries++
+        return Response.json({ message: "busy" }, { status, headers: { ...headers, "request-id": "req_catalog" } })
+      },
+    })
+    for (const [route, send] of [
+      ["model listing", () => fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })],
+      ["inference", () => f.request()],
+      ["token counting", () => f.request({}, "/v1/messages/count_tokens")],
+    ]) {
+      const name = `${status} for ${route}`
+      const response = await send()
+      assert.equal(response.status, status, name)
+      assert.equal(response.headers.get("retry-after"), headers["retry-after"] ?? null, name)
+      assert.equal(response.headers.get("x-should-retry"), headers["x-should-retry"] ?? null, name)
+      assert.equal(response.headers.get("request-id"), "req_catalog", name)
+      assert.deepEqual(await response.json(), { type: "error", error: { type, message: `Copilot model discovery returned HTTP ${status}` } }, name)
+    }
+    assert.equal(discoveries, 1, `${status}: one catalog request`)
+    now += reusedMs - 1
+    assert.equal((await f.request()).status, status)
+    assert.equal(discoveries, 1, `${status}: reused until its Retry-After has passed`)
+    now += 1
+    assert.equal((await f.request()).status, status)
+    assert.equal(discoveries, 2, `${status}: asked again after its Retry-After`)
+  }
+})
+
 test("explicit HTTP retries use separate attempt signals and release cancelled bodies", async (t) => {
   const signals = []
   let cancelled = false

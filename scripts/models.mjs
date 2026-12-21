@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
-import { createSharedTasks, openResponse, ProxyError } from "./runtime.mjs"
+import { createSharedTasks, openResponse, parseRetryAfterMs, ProxyError } from "./runtime.mjs"
+import { errorType, maxSharedCooldownMs, responseHeaders } from "./upstream.mjs"
 
 export function mapModel(model) {
   const match = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:[.-](\d{1,2}))?(?:-(?:\d{8}|latest))?$/.exec(model)
@@ -123,8 +124,8 @@ export function createModelCatalog({ fetchImpl, baseUrl, config, logger }) {
         })
         if (!upstream.response.ok) {
           const status = upstream.response.status
-          throw new ProxyError(status, `Copilot model discovery returned HTTP ${status}`,
-            status === 401 ? "authentication_error" : status === 403 ? "permission_error" : "api_error")
+          throw new ProxyError(status, `Copilot model discovery returned HTTP ${status}`, errorType(status),
+            responseHeaders(upstream.response.headers))
         }
         const text = await upstream.text()
         let data
@@ -143,7 +144,11 @@ export function createModelCatalog({ fetchImpl, baseUrl, config, logger }) {
           cache.delete(key)
           throw error
         }
-        const entry = { ...cached, at: cached?.at ?? 0, error, retryAt: Date.now() + 1000 }
+        // Ask again once Copilot's Retry-After has passed, but within a minute,
+        // as for the shared cooldown; without one, after a second.
+        const hint = parseRetryAfterMs(error.headers?.["retry-after"])
+        const wait = hint === null ? 1000 : Math.min(hint, maxSharedCooldownMs)
+        const entry = { ...cached, at: cached?.at ?? 0, error, retryAt: Date.now() + wait }
         cache.set(key, entry)
         while (cache.size > 4) cache.delete(cache.keys().next().value)
         if (cached?.models && Date.now() - cached.at < config.modelCacheTtlMs + config.modelCacheMaxStaleMs) {

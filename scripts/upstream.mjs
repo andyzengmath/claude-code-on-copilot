@@ -7,7 +7,7 @@ const retryable = new Set([429, 500, 502, 503, 504])
 // briefly: a longer wait, such as one until a monthly quota resets, can cover
 // only some requests, and must not stop all of them for days. The request that
 // received it still gets Copilot's full Retry-After.
-const maxSharedCooldownMs = 60_000
+export const maxSharedCooldownMs = 60_000
 const hopByHop = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
   "te", "trailer", "transfer-encoding", "upgrade",
