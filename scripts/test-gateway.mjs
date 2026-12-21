@@ -898,7 +898,7 @@ test("a temporary catalog outage permits bounded stale data but never indefinite
 })
 
 // Model listing, inference and token counting all need the catalog first.
-test("a catalog failure with nothing cached keeps Copilot's error type and retry headers on every route", async (t) => {
+test("a catalog failure with nothing cached reaches every route with Copilot's retry headers and the error type for its status", async (t) => {
   let now = Date.now()
   t.mock.method(Date, "now", () => now)
   // The failure is reused until its Retry-After has passed, for at most a minute, or for a second without one.
