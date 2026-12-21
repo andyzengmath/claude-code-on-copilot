@@ -76,7 +76,7 @@ Enterprise Managed User (EMU) accounts, whose usernames end with an underscore a
 
 If your organization requires a registered device, Microsoft Entra ID may show a device registration or enrollment page instead of signing you in. Sign in from a normal browser window on a registered device; private or incognito windows usually can't pass the device check. If that browser is already signed in to GitHub with another account, sign out of GitHub or use another browser profile first.
 
-The sign-in keeps a saved account that still works instead of asking again; to replace it with another account, add `--switch` to the sign-in command. To add a managed account next to a personal one, give it its own file: set `COPILOT_AUTH_FILE` to a new path, such as `~/.claude-copilot-auth-work.json`, for both the sign-in and the proxy. A running proxy, including one the launcher reuses, keeps reading the file it started with. To switch, restart the proxy with the other file, or run a second proxy on another `COPILOT_PROXY_PORT`. Switching between saved files doesn't require signing in again.
+The sign-in keeps a saved account that still works instead of asking again; to replace it with another account, add `--switch` to the sign-in command. A Node proxy uses the new sign-in from its next request, but a proxy in Docker keeps the one it started with until it is recreated: from the checkout, with `COPILOT_AUTH_FILE` and `COPILOT_PROXY_KEY_FILE` exported as under [Docker](#docker), run `docker compose up -d --build --force-recreate --no-deps proxy`. To add a managed account next to a personal one, give it its own file: set `COPILOT_AUTH_FILE` to a new path, such as `~/.claude-copilot-auth-work.json`, for both the sign-in and the proxy. A running proxy, including one the launcher reuses, keeps reading the `COPILOT_AUTH_FILE` path it started with. To switch, restart the proxy with the other file, or run a second proxy on another `COPILOT_PROXY_PORT`. Switching between saved files doesn't require signing in again.
 
 This covers managed users on GitHub.com. GitHub Enterprise Cloud with data residency, whose accounts sign in at `SUBDOMAIN.ghe.com`, isn't supported: the sign-in and the proxy use only GitHub.com's endpoints, github.com, api.github.com and api.githubcopilot.com.
 
@@ -453,7 +453,7 @@ The request did not carry the proxy's local key; the error says "A valid local p
 <details>
 <summary><b>502 "Copilot rejected the saved GitHub sign-in"</b></summary>
 
-The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`, then restart your proxy; for Docker, recreate it with `docker compose up -d --build --force-recreate --no-deps proxy`. Do not delete unrelated credentials.
+The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`. A Node proxy uses the new sign-in from its next request; a proxy in Docker keeps the old one until it is recreated: from the checkout, with `COPILOT_AUTH_FILE` and `COPILOT_PROXY_KEY_FILE` exported as under [Docker](#docker), run `docker compose up -d --build --force-recreate --no-deps proxy`. Do not delete unrelated credentials.
 
 </details>
 

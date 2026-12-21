@@ -463,6 +463,7 @@ test("existing GitHub 401 permits reauthentication and replaces the fixture only
   const run = scenario({ userReply: () => response({ login: "fixture-user" }, ++userCalls === 1 ? 401 : 200) })
   const result = await authenticate({ filePath, ...run.options })
   assert.equal(result.source, "device")
+  assert.equal(result.replaced, true)
   assert.equal(result.github.status, "authenticated")
   assert.equal(JSON.parse(await readFile(filePath, "utf8")).access_token, TOKEN)
 })
@@ -622,6 +623,24 @@ test("auth --switch signs in again through the sign-in script and the package co
   assert.equal(failure.code, 1)
   assert.match(failure.stderr, /^Usage: node scripts\/auth\.mjs \[--switch\]/)
   assert.equal(existsSync(filePath), false)
+})
+
+test("after replacing a saved sign-in, auth says that a proxy in Docker keeps the previous one", async (t) => {
+  const routes = {
+    "/login/device/code": { body: device({ interval: 0.01 }) },
+    "/login/oauth/access_token": { body: { access_token: TOKEN } },
+    "/user": { body: { login: "fixture-user" } },
+    "/models": { body: { data: [{ id: "fixture-model" }] } },
+  }
+  const note = "A proxy already running in Docker keeps the previous sign-in until you recreate it.\n"
+  // A switch replaces the saved file; a first sign-in leaves no previous one.
+  for (const [saved, args] of [[true, ["--switch"]], [false, []]]) {
+    const { filePath } = await fixture(t)
+    if (saved) await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN }))
+    const { stdout } = await signIn([fileURLToPath(authUrl), ...args], filePath, routes)
+    assert.match(stdout, /^Copilot ready/m)
+    assert.equal(stdout.includes(note), saved, stdout)
+  }
 })
 
 test("malformed catalog entries never report Copilot ready", async (t) => {

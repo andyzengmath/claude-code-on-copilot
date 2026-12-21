@@ -4,6 +4,7 @@
  * GitHub OAuth device authentication. GitHub authentication and Copilot readiness
  * are separate outcomes: a catalog outage must never discard an OAuth grant.
  */
+import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { authFilePath, readAuthToken, savePrivateJson } from "./credentials.mjs"
@@ -224,6 +225,8 @@ export async function authenticate({
   token = await pollForToken({ ...device, interval: device.interval ?? 5 }, deadline, options)
 
   // Persist the successful grant BEFORE any optional user/catalog availability checks.
+  // Compose mounts the file itself, so a proxy in Docker keeps the one this replaces.
+  const replaced = existsSync(filePath)
   await savePrivateJson(filePath, {
     access_token: token, provider: "github-copilot", created_at: new Date(now()).toISOString(),
   })
@@ -232,9 +235,9 @@ export async function authenticate({
     user = await verifyToken(token, options)
   } catch (error) {
     if (!(error instanceof RequestError)) throw error
-    return { source: "device", filePath, github: unavailable(error), copilot: { status: "not_checked" } }
+    return { source: "device", filePath, replaced, github: unavailable(error), copilot: { status: "not_checked" } }
   }
-  return { source: "device", filePath, github: { status: "authenticated", user },
+  return { source: "device", filePath, replaced, github: { status: "authenticated", user },
     copilot: await checkCopilotAccess(token, options) }
 }
 
@@ -276,6 +279,7 @@ export async function main({ command, switchAccount = false } = {}) {
     }
     console.warn("GitHub credentials are saved. Retry later or check your Copilot subscription/access.")
   }
+  if (result.replaced) console.log("A proxy already running in Docker keeps the previous sign-in until you recreate it.")
   if (command) {
     console.log(`\nStart Claude Code through the proxy: ${command} launch`)
   } else {
