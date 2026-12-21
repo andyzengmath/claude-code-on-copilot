@@ -826,6 +826,7 @@ test("device sign-in uses and names OpenCode's OAuth app, as the README does, un
     log.mock.resetCalls()
     await main()
     assert.deepEqual(clientIds, [expected, expected], "the device code request and the poll must both use the chosen app")
+    assert.equal(JSON.parse(await readFile(filePath, "utf8")).client_id, expected, "the auth file must record the app")
     const lines = log.mock.calls.map(({ arguments: [line] }) => line)
     const code = lines.indexOf("Enter the device code: FIXTURE")
     assert.ok(code >= 0, "sign-in must print the device code")
@@ -835,6 +836,38 @@ test("device sign-in uses and names OpenCode's OAuth app, as the README does, un
   const readme = await readFile(new URL("../README.md", import.meta.url), "utf8")
   assert.ok(readme.includes("https://github.com/settings/connections/applications/Ov23li8tweQw6odWQebz"),
     "the README must link to the page where users revoke the app the sign-in uses")
+})
+
+test("a saved sign-in from another app is replaced only after signing in with the configured app", async (t) => {
+  const { authenticate } = await authentication()
+  const { readAuthToken } = await credentials()
+  const setClientId = oauthClientIdSetter(t)
+  const { filePath } = await fixture(t)
+  // Saved before the auth file recorded the app, so from OpenCode's.
+  const original = JSON.stringify({ access_token: OTHER_TOKEN })
+  await writeFile(filePath, original)
+  const notices = []
+  const onNotice = (message) => notices.push(message)
+  setClientId("Iv1.fixture_app-01")
+  const denied = scenario({ polls: [{ error: "access_denied" }] })
+  await assert.rejects(authenticate({ filePath, ...denied.options, onNotice }), /denied/i)
+  assert.deepEqual(denied.requests.map(({ path }) => path), ["/login/device/code", "/login/oauth/access_token"])
+  assert.equal(await readFile(filePath, "utf8"), original)
+  assert.equal((await authenticate({ filePath, ...scenario().options, onNotice })).source, "device")
+  const saved = JSON.parse(await readFile(filePath, "utf8"))
+  assert.equal(saved.access_token, TOKEN)
+  assert.equal(saved.client_id, "Iv1.fixture_app-01")
+  assert.equal(await readAuthToken(filePath), TOKEN, "the proxy uses whichever sign-in is saved")
+  assert.equal((await authenticate({ filePath, ...scenario().options, onNotice })).source, "existing")
+  setClientId(undefined)
+  const back = scenario({ polls: [{ access_token: OTHER_TOKEN }] })
+  assert.equal((await authenticate({ filePath, ...back.options, onNotice })).source, "device")
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).client_id, "Ov23li8tweQw6odWQebz")
+  assert.deepEqual(notices, [
+    "The saved sign-in is from OpenCode; signing in with the app from COPILOT_OAUTH_CLIENT_ID.",
+    "The saved sign-in is from OpenCode; signing in with the app from COPILOT_OAUTH_CLIENT_ID.",
+    "The saved sign-in is from another app; signing in with OpenCode's app, since COPILOT_OAUTH_CLIENT_ID is unset.",
+  ])
 })
 
 test("an invalid COPILOT_OAUTH_CLIENT_ID stops sign-in with a clear message before any request", async (t) => {

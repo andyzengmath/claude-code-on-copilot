@@ -117,7 +117,8 @@ export function onlyAllows(dacl, sid) {
   })
 }
 
-async function readPrivateString(filePath, field, label) {
+// Reads a private JSON file and checks that `field` holds a safe string.
+async function readPrivateJson(filePath, field, label) {
   const target = checkedPath(filePath)
   let data
   let info
@@ -152,11 +153,21 @@ async function readPrivateString(filePath, field, label) {
       value[field] !== value[field].trim() || /[^\x20-\x7e]/.test(value[field])) {
     throw storageError(`Invalid ${label} file: ${target}; ${field} must be a nonempty printable ASCII string without surrounding whitespace.`, "ERR_CREDENTIAL_FORMAT")
   }
-  return value[field]
+  return value
+}
+
+async function readPrivateString(filePath, field, label) {
+  return (await readPrivateJson(filePath, field, label))[field]
 }
 
 export async function readAuthToken(filePath = authFilePath()) {
   return readPrivateString(filePath, "access_token", "authentication credential")
+}
+
+/** The saved sign-in's token, and the client ID of the OAuth app that issued it if the file records one. */
+export async function readAuthCredential(filePath = authFilePath()) {
+  const value = await readPrivateJson(filePath, "access_token", "authentication credential")
+  return { accessToken: value.access_token, clientId: typeof value.client_id === "string" ? value.client_id : undefined }
 }
 
 function windowsSystem32() {

@@ -6,7 +6,7 @@
  */
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { authFilePath, readAuthToken, savePrivateJson } from "./credentials.mjs"
+import { authFilePath, readAuthCredential, savePrivateJson } from "./credentials.mjs"
 import { parseRetryAfterMs } from "./runtime.mjs"
 
 // OpenCode's public OAuth app: this project has none of its own, so GitHub
@@ -182,8 +182,8 @@ async function checkCopilotAccess(token, options) {
 
 /**
  * Run the real authentication workflow without CLI side effects.
- * Options permit offline callers/tests to inject fetchImpl, now, sleep, timeoutMs
- * and onDeviceCode. Returned statuses never include the access token.
+ * Options permit offline callers/tests to inject fetchImpl, now, sleep, timeoutMs,
+ * onDeviceCode and onNotice. Returned statuses never include the access token.
  */
 export async function authenticate({
   filePath = authFilePath(),
@@ -192,16 +192,27 @@ export async function authenticate({
   sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
   timeoutMs = 10000,
   onDeviceCode = () => {},
+  onNotice = () => {},
 } = {}) {
   if (!positive(timeoutMs) || timeoutMs > 2147483647) {
     throw new TypeError("Request timeoutMs must be positive and no greater than 2147483647.")
   }
   const options = { fetchImpl, now, sleep, timeoutMs, clientId: oauthClientId() }
   let token
+  let savedClientId
   try {
-    token = await readAuthToken(filePath)
+    const saved = await readAuthCredential(filePath)
+    token = saved.accessToken
+    // A file without client_id predates it: OpenCode's app issued that sign-in.
+    savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
   } catch (error) {
     if (error.code !== "ENOENT") throw error
+  }
+  // A sign-in from another app is replaced only once the new one succeeds.
+  if (token && savedClientId !== options.clientId) {
+    await onNotice(`The saved sign-in is from ${savedClientId === OPENCODE_CLIENT_ID ? "OpenCode" : "another app"}; ` +
+      `signing in with ${process.env.COPILOT_OAUTH_CLIENT_ID ? "the app from COPILOT_OAUTH_CLIENT_ID" : "OpenCode's app, since COPILOT_OAUTH_CLIENT_ID is unset"}.`)
+    token = undefined
   }
   if (token) {
     let user
@@ -233,7 +244,7 @@ export async function authenticate({
 
   // Persist the successful grant BEFORE any optional user/catalog availability checks.
   await savePrivateJson(filePath, {
-    access_token: token, provider: "github-copilot", created_at: new Date(now()).toISOString(),
+    access_token: token, provider: "github-copilot", client_id: options.clientId, created_at: new Date(now()).toISOString(),
   })
   let user
   try {
@@ -249,6 +260,7 @@ export async function authenticate({
 export async function main({ proxyCommand = "node scripts/proxy.mjs" } = {}) {
   console.log("GitHub Copilot authentication for Claude Code\n")
   const result = await authenticate({
+    onNotice: (message) => console.log(message),
     onDeviceCode: ({ user_code, verification_uri }) => {
       console.log(`Open this URL in your browser: ${verification_uri}`)
       console.log(`Enter the device code: ${user_code}`)
