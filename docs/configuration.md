@@ -1,6 +1,6 @@
 # Configuration
 
-Export variables before starting Node or the launcher. Compose explicitly maps the variables below, except host/internal port, which are fixed inside the container as described under [Docker](../README.md#docker). `scripts/config.mjs` validates runtime configuration; `scripts/credentials.mjs` resolves credential paths.
+Export variables before starting Node or the launcher. Compose explicitly maps the variables below, except host/internal port, which are fixed inside the container as described under [Docker](../README.md#docker). `scripts/config.mjs` validates runtime configuration; `scripts/credentials.mjs` resolves credential paths. At startup, the proxy warns about a variable that looks like a misspelled setting, such as `WEB_SEARCH_THIRDPARTY`, since it has no effect.
 
 ## Proxy and credentials
 
@@ -41,7 +41,7 @@ Export variables before starting Node or the launcher. Compose explicitly maps t
 | `WEB_SEARCH_MODEL` | `gpt-6-luna` | Copilot model for hosted search; must list the `/responses` endpoint in your catalog |
 | `WEB_SEARCH_CONTEXT_SIZE` | `low` | Hosted search context size: `low`, `medium`, or `high` (more context is slower and uses more tokens) |
 | `WEB_SEARCH_REASONING_EFFORT` | `low` | Hosted search model reasoning effort: `low`, `medium`, or `high` |
-| `WEBSEARCH_PROVIDER` | *(empty)* | Provider search order: GitHub first, then Exa/Parallel; `github`, `exa`, or `parallel` moves that provider to the front |
+| `WEBSEARCH_PROVIDER` | *(empty)* | Provider search order: GitHub first, then Exa/Parallel; `github`, `exa`, or `parallel` moves that provider to the front. When it is not set, `WEB_SEARCH_PROVIDER` is read instead (not mapped by Compose) |
 | `WEB_SEARCH_THIRD_PARTY` | `1` | `0` limits provider search to GitHub's search, so queries never reach Exa, Parallel, Brave, Serper or DuckDuckGo; `WEBSEARCH_PROVIDER` must then be `github` or empty. Hosted search is unaffected |
 | `BRAVE_API_KEY` | *(empty)* | Brave Search API key |
 | `SERPER_API_KEY` | *(empty)* | Serper API key |

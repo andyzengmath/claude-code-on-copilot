@@ -6,7 +6,7 @@ import { createServer as createTcpServer } from "node:net"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { authFilePath, getProxyKey, readAuthToken } from "./credentials.mjs"
-import { readConfig } from "./config.mjs"
+import { misspelledSettings, readConfig } from "./config.mjs"
 import { BUILD, VERSION } from "./version.mjs"
 import { adaptToModel, claudeApiId, createModelCatalog, isRoutable, withoutSafeguards } from "./models.mjs"
 import { buildChatRequest, createStreamTranslator, translateResponseToAnthropic } from "./chat.mjs"
@@ -590,6 +590,7 @@ export async function startServer({
     }
     throw new Error(`Usage: ${command} [--print-api-key]; configure the server with environment variables`)
   }
+  for (const warning of misspelledSettings()) console.warn(warning)
   const config = readConfig()
   try {
     await readAuthToken()

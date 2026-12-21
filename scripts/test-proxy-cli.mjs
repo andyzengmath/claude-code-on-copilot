@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import test from "node:test"
 import { getProxyKey, savePrivateJson } from "./credentials.mjs"
+import { misspelledSettings, readConfig } from "./config.mjs"
 import { BUILD, VERSION } from "./version.mjs"
 
 const exec = promisify(execFile)
@@ -118,6 +119,40 @@ test("the version comes from package.json, and the build ID from the runtime scr
   assert.equal(image.BUILD, clone.BUILD)
   const changed = await copy("changed", { "proxy.mjs": "export const a = 2\n" }, { version: "9.8.7-fixture" })
   assert.notEqual(changed.BUILD, clone.BUILD)
+})
+
+// A misspelled privacy switch would otherwise leave third-party search on without a word.
+test("startup warns about a misspelled setting and names the setting it resembles", { timeout: 20000 }, async (t) => {
+  const { output } = await startProxy(t, {
+    ...await environment(t), WEB_SEARCH_THIRDPARTY: "0", WEB_SEARCH_PROVIDER: "github", COPILOT_MODEL: "another-tool",
+  })
+  for (let waited = 0; !output.stderr.includes("WEB_SEARCH_THIRDPARTY") && waited < 5000; waited += 20) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.match(output.stderr, /the proxy does not read WEB_SEARCH_THIRDPARTY, so it has no effect; did you mean WEB_SEARCH_THIRD_PARTY\?/)
+  // An alias that is read, and another tool's variable, are not misspellings.
+  assert.doesNotMatch(output.stderr, /WEB_SEARCH_PROVIDER|COPILOT_MODEL/)
+})
+
+test("misspelled settings are named with the setting they resemble, unlike other tools' variables", () => {
+  const warnings = misspelledSettings({
+    WEB_SEARCH_THIRDPARTY: "secret-1", COPILOT_MAX_RETRY: "secret-2", WEB_SEARCH_FOO: "secret-3", COPILOT_PROXY_PORT: "18080",
+    WEB_SEARCH_PROVIDER: "exa", COPILOT_MODEL: "x", COPILOT_GITHUB_TOKEN: "x", XAI_API_KEY: "x", E2B_API_KEY: "x",
+  })
+  assert.deepEqual(warnings.map((warning) => /does not read (\w+), so it has no effect; (?:did you mean (\w+)\?|docs\/configuration\.md)/.exec(warning)?.slice(1)), [
+    ["WEB_SEARCH_THIRDPARTY", "WEB_SEARCH_THIRD_PARTY"], ["COPILOT_MAX_RETRY", "COPILOT_MAX_RETRIES"], ["WEB_SEARCH_FOO", undefined],
+  ])
+  assert.equal(warnings.some((warning) => warning.includes("secret-")), false)
+  // Windows reads environment names regardless of case.
+  assert.equal(misspelledSettings({ web_search_third_party: "0" }).length, process.platform === "win32" ? 0 : 1)
+})
+
+test("WEB_SEARCH_PROVIDER is read when WEBSEARCH_PROVIDER is not set, and errors name it", () => {
+  assert.equal(readConfig({ WEB_SEARCH_PROVIDER: "exa" }).websearchProvider, "exa")
+  assert.equal(readConfig({ WEBSEARCH_PROVIDER: "github", WEB_SEARCH_PROVIDER: "exa" }).websearchProvider, "github")
+  assert.throws(() => readConfig({ WEB_SEARCH_PROVIDER: "exa", WEB_SEARCH_THIRD_PARTY: "0" }), {
+    message: "WEB_SEARCH_PROVIDER must be github or empty when WEB_SEARCH_THIRD_PARTY=0",
+  })
 })
 
 test("on 127.0.0.1 the proxy also holds [::1], so clients using localhost cannot reach another process", { timeout: 20000 }, async (t) => {
