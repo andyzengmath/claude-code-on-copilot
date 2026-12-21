@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -164,21 +165,38 @@ def validate_namespace(value):
     return directory
 
 
-def transcript_exists(record, root):
-    def saved(directory):
-        transcript = directory / (record["cliSessionId"] + ".jsonl")
-        return not directory.is_symlink() and not transcript.is_symlink() and transcript.is_file()
+def project_folder(path):
+    # The name of the folder in ~/.claude/projects where Claude Code saves a path's transcripts.
+    return re.sub(r"[^a-zA-Z0-9]", "-", path)
 
-    folders = [record.get(field) for field in ("cwd", "originCwd", "worktreePath")]
-    folders = [folder for folder in folders if isinstance(folder, str) and os.path.isabs(folder)]
-    # Claude Code saves a transcript under the folder's resolved path, while
-    # Desktop records the path it opened, which can lead through a symlink.
-    for folder in folders + [os.path.realpath(folder) for folder in folders]:
-        if saved(root / re.sub(r"[^a-zA-Z0-9]", "-", folder)):
+
+def transcript_index(root):
+    # Symlinked folders and transcripts don't count, as in transcript_exists, and
+    # an unreadable folder must not hide the transcripts in the others.
+    names = set()
+    with os.scandir(root) as folders:
+        for folder in folders:
+            with contextlib.suppress(OSError):
+                if folder.is_dir(follow_symlinks=False):
+                    with os.scandir(folder.path) as files:
+                        names.update(file.name for file in files if file.is_file(follow_symlinks=False))
+    return names
+
+
+def transcript_exists(record, root, index):
+    name = record["cliSessionId"] + ".jsonl"
+    for field in ("cwd", "originCwd", "worktreePath"):
+        folder = record.get(field)
+        if not isinstance(folder, str) or not os.path.isabs(folder):
+            continue
+        directory = root / project_folder(folder)
+        transcript = directory / name
+        if not directory.is_symlink() and not transcript.is_symlink() and transcript.is_file():
             return True
-    # Its file name is the session's UUID, so a transcript saved under a folder
-    # that has since moved or been deleted is still this session's.
-    return any(saved(directory) for directory in root.iterdir() if directory.is_dir())
+    # Its file name is the session's UUID, so a transcript under another folder is
+    # still this session's: Claude Code saves it under the resolved path of a folder
+    # opened through a symlink, and a folder can move or be deleted.
+    return name in index()
 
 
 def project_history(value, schema):
@@ -196,7 +214,7 @@ def project_history(value, schema):
             for key, item in value.items() if key in schema}
 
 
-def projection(record, name, transcripts):
+def projection(record, name, transcripts, index):
     if not isinstance(record, dict) or record.get("recordKind") != "ccd":
         raise ValueError("Not a local Code record")
     if (record.get("sessionId") != name[:-5]
@@ -208,7 +226,7 @@ def projection(record, name, transcripts):
             or record.get("backend", {}).get("kind", "local") != "local"
             or record.get("isRemote") or record.get("environmentId")):
         raise ValueError("Remote sessions are not synchronized")
-    if not transcript_exists(record, transcripts):
+    if not transcript_exists(record, transcripts, index):
         raise ValueError("Local transcript is missing")
     projected = {key: value for key, value in record.items() if key in FIELDS}
     for key, schema in HISTORY_FIELDS.items():
@@ -218,7 +236,7 @@ def projection(record, name, transcripts):
     return projected
 
 
-def snapshot(directory, transcripts):
+def snapshot(directory, transcripts, index):
     records, present, deleted = {}, set(), set()
     for entry in directory.iterdir():
         tombstone = DELETED_NAME.fullmatch(entry.name)
@@ -230,7 +248,7 @@ def snapshot(directory, transcripts):
         try:
             raw = read_bytes(entry)
             record = json.loads(raw)
-            projected = projection(record, entry.name, transcripts)
+            projected = projection(record, entry.name, transcripts, index)
             fingerprint = hashlib.sha256(encode(projected)).hexdigest()
             records[entry.name] = (record, projected, fingerprint, raw)
         except (OSError, ValueError, TypeError, AttributeError):
@@ -307,8 +325,11 @@ def sync_history(config, dry_run=False, resolve=None):
             side: stack.enter_context(locked(root.parents[2] / "running-app.lock"))
             for side, root in (("left", left), ("right", right))
         }
-        lrecords, lpresent, ldeleted = snapshot(left, transcripts)
-        rrecords, rpresent, rdeleted = snapshot(right, transcripts)
+        # Desktop keeps sessions whose old transcripts Claude Code has deleted, so
+        # list the project folders at most once per run, and only if one is needed.
+        index = functools.lru_cache(maxsize=None)(lambda: transcript_index(transcripts))
+        lrecords, lpresent, ldeleted = snapshot(left, transcripts, index)
+        rrecords, rpresent, rdeleted = snapshot(right, transcripts, index)
         result["skipped"] = len(lpresent - lrecords.keys()) + len(rpresent - rrecords.keys())
         for name in sorted(lpresent | rpresent | state["sessions"].keys()):
             old = state["sessions"].get(name, {})

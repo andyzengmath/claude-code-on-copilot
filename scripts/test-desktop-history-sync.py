@@ -348,12 +348,44 @@ class HistorySyncTests(unittest.TestCase):
             with self.subTest(cwd=cwd):
                 self.session = str(uuid.uuid4())
                 self.record.update(sessionId="local_" + self.session, cliSessionId=self.session, cwd=str(cwd))
-                directory = self.transcripts / sync.re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(saved_under))
+                directory = self.transcripts / sync.project_folder(os.path.realpath(saved_under))
                 directory.mkdir(exist_ok=True)
                 (directory / (self.session + ".jsonl")).write_text('{"type":"assistant"}\n')
                 self.write(self.left)
-                self.assertEqual(sync.sync_history(self.config)["copied"], 1)
+                # Resolving a recorded folder can stall on a network share or bring up
+                # a macOS privacy prompt, and the search finds the transcript anyway.
+                with mock.patch.object(sync.os.path, "realpath", side_effect=AssertionError("realpath")):
+                    self.assertEqual(sync.sync_history(self.config)["copied"], 1)
                 self.assertEqual(json.loads(self.file(self.right).read_text())["cwd"], str(cwd))
+
+    def test_lists_project_folders_once_per_run_and_only_when_needed(self):
+        self.write(self.left)
+        with mock.patch.object(sync, "transcript_index", wraps=sync.transcript_index) as index:
+            sync.sync_history(self.config)
+            self.assertEqual(index.call_count, 0)
+            # Claude Code deletes old transcripts, while Desktop keeps their sessions.
+            for directory in (self.left, self.right):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.write(directory)
+            self.assertEqual(sync.sync_history(self.config)["skipped"], 2)
+            self.assertEqual(index.call_count, 1)
+
+    def test_unreadable_project_folder_does_not_hide_a_transcript(self):
+        if os.geteuid() == 0:
+            self.skipTest("Root can read any folder")
+        for name in ("-first", "-second"):
+            (self.transcripts / name).mkdir()
+        # The folder the search meets first is unreadable; the other holds the transcript.
+        unreadable, saved = [self.transcripts / name for name in os.listdir(self.transcripts)
+                             if name in ("-first", "-second")]
+        unreadable.chmod(0)
+        self.addCleanup(unreadable.chmod, 0o700)
+        self.session = str(uuid.uuid4())
+        self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+        (saved / (self.session + ".jsonl")).write_text('{"type":"assistant"}\n')
+        self.write(self.left)
+        self.assertEqual(sync.sync_history(self.config)["copied"], 1)
 
     def test_skips_malformed_remote_missing_transcript_and_symlink_records(self):
         for changes in [
