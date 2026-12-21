@@ -143,6 +143,40 @@ test("a credential file other users can read, as older versions wrote it, is res
   assert.equal((await stat(filePath)).mode & 0o777, 0o600)
 })
 
+test("a credential file other users can change is restricted with a warning that they could have changed it", {
+  skip: process.platform === "win32" && "POSIX permissions only",
+}, async (t) => {
+  const { getProxyKey } = await credentials()
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ api_key: "fixture-key" }))
+  await chmod(filePath, 0o666)
+  const warn = t.mock.method(console, "warn", () => {})
+  assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
+  assert.equal((await stat(filePath)).mode & 0o777, 0o600)
+  assert.equal(warn.mock.callCount(), 1)
+  assert.match(warn.mock.calls[0].arguments[0], /other users could have changed it/)
+})
+
+test("a credential file another user owns is refused, except by root as in Docker", {
+  skip: process.platform === "win32" && "POSIX owners only",
+}, async (t) => {
+  const { readAuthToken, getProxyKey, savePrivateJson } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  const keyPath = join(dir, "key.json")
+  await savePrivateJson(filePath, { access_token: TOKEN })
+  const key = await getProxyKey({ filePath: keyPath })
+  // Only root can give a file to another user, so this process pretends to be another user instead.
+  const owner = (await stat(filePath)).uid
+  const getuid = t.mock.method(process, "getuid", () => owner + 1)
+  await assert.rejects(readAuthToken(filePath), (error) =>
+    error.code === "ERR_CREDENTIAL_OWNER" && error.message.includes(filePath) && !error.message.includes(TOKEN))
+  await assert.rejects(getProxyKey({ filePath: keyPath }), { code: "ERR_CREDENTIAL_OWNER" })
+  assert.equal(JSON.parse(await readFile(keyPath, "utf8")).api_key, key, "a refused key file must not be replaced")
+  getuid.mock.mockImplementation(() => 0)
+  assert.equal(await readAuthToken(filePath), TOKEN)
+  assert.equal(await getProxyKey({ filePath: keyPath }), key)
+})
+
 test("private JSON replacement is complete and leaves directory permissions and unrelated files intact", async (t) => {
   const { savePrivateJson, readAuthToken } = await credentials()
   const { dir, filePath } = await fixture(t)
@@ -234,6 +268,26 @@ test("Windows credential temp files never inherit access from a folder other use
   await assertPrivate(filePath)
   await assertPrivate(keyPath)
   assert.deepEqual((await readdir(dir)).sort(), ["auth fixture & private.json", "key.json"])
+})
+
+test("a Windows credential file other users can access is restricted to the current user with a warning", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const { getProxyKey, readAuthToken, savePrivateJson } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ api_key: "fixture-key" }))
+  // Like a key file another user placed, granting Everyone full control.
+  const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")
+  await execFileAsync(icacls, [filePath, "/grant", "*S-1-1-0:(F)"], { windowsHide: true })
+  const warn = t.mock.method(console, "warn", () => {})
+  assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
+  await assertPrivate(filePath)
+  assert.equal(warn.mock.callCount(), 1)
+  assert.match(warn.mock.calls[0].arguments[0], /other users could read or change it/)
+  const privatePath = join(dir, "private.json")
+  await savePrivateJson(privatePath, { access_token: TOKEN })
+  assert.equal(await readAuthToken(privatePath), TOKEN)
+  assert.equal(warn.mock.callCount(), 1, "a file that only the current user can access must be read without a warning")
 })
 
 test("readers never observe partial JSON during replacements", async (t) => {

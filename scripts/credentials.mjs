@@ -1,4 +1,4 @@
-import { chmod, open, readFile, rename, link, unlink, stat, mkdir, rmdir } from "node:fs/promises"
+import { chmod, open, rename, link, unlink, stat, mkdir, rmdir } from "node:fs/promises"
 import { randomBytes, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
@@ -38,28 +38,86 @@ function storageError(message, code) {
   return error
 }
 
-// Older versions wrote the token with default permissions (often 0644).
-// Restrict such a file to its owner once per process, or say how to.
-const modeChecked = new Set()
-async function restrictLegacyMode(target) {
-  if (process.platform === "win32" || modeChecked.has(target)) return
-  modeChecked.add(target)
-  let mode
-  try { mode = (await stat(target)).mode } catch { return }
+// A credential file that another user owns may hold their key or sign-in, so
+// it is refused, except by root: in Docker, root reads the host user's files.
+function checkOwner(target, info, label) {
+  const uid = process.getuid?.()
+  if (uid === undefined || uid === 0 || info.uid === uid) return
+  throw storageError(`Refusing the ${label} file ${target}: another user owns it and could have chosen its contents. Keep credential files in a folder only you can write to.`, "ERR_CREDENTIAL_OWNER")
+}
+
+// Older versions wrote the token with default permissions (often 0644), and
+// other users may be able to read or change a file at a custom path. Restrict
+// such a file to the current user once per process, or say how to.
+const accessChecked = new Map()
+function restrictAccess(target, mode) {
+  if (!accessChecked.has(target)) {
+    accessChecked.set(target, process.platform === "win32" ? restrictWindowsAccess(target) : restrictMode(target, mode))
+  }
+  return accessChecked.get(target)
+}
+
+async function restrictMode(target, mode) {
   if ((mode & 0o077) === 0) return
+  const writable = (mode & 0o022) !== 0
   try {
     await chmod(target, 0o600)
-    console.warn(`Restricted ${target} to owner-only access; other users could read it.`)
+    console.warn(`Restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
   } catch (error) {
-    console.warn(`Warning: other users can read ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
+    console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
   }
+}
+
+// On Windows the file should allow no one but the current user, as
+// protectWindowsPath leaves it. cacls /S prints the DACL as SDDL, which names
+// SIDs rather than localized account names.
+async function restrictWindowsAccess(target) {
+  let dacl
+  let sid
+  try {
+    const [{ stdout }, currentSid] = await Promise.all([
+      execFileAsync(join(windowsSystem32(), "cacls.exe"), [target, "/S"], { windowsHide: true, timeout: 5000 }),
+      currentWindowsSid(),
+    ])
+    dacl = stdout.match(/"(D:[^"]*)"\s*$/m)?.[1]
+    sid = currentSid
+  } catch (error) {
+    console.warn(`Warning: cannot check who can access ${target} (${error.code || "error"}).`)
+    return
+  }
+  if (dacl && onlyAllows(dacl, sid)) return
+  try {
+    await protectWindowsPath(target, "(F)")
+    console.warn(`Restricted ${target} to your account only; other users could read or change it.`)
+  } catch (error) {
+    console.warn(`Warning: other users can access ${target}, and it could not be restricted (${error.code || "error"}). Remove their access in the file's Security properties.`)
+  }
+}
+
+// Whether an SDDL DACL allows access to no one but `sid`. A null DACL
+// (NO_ACCESS_CONTROL) allows everyone, and deny entries never widen access.
+function onlyAllows(dacl, sid) {
+  const [, flags, entries] = /^D:([A-Z_]*)(.*)$/.exec(dacl) ?? []
+  if (flags === undefined || flags.includes("NO_ACCESS_CONTROL")) return false
+  return [...entries.matchAll(/\(([^)]*)\)/g)].every(([, entry]) => {
+    const fields = entry.split(";")
+    return /^[OX]?D$/.test(fields[0]) || fields[5] === sid
+  })
 }
 
 async function readPrivateString(filePath, field, label) {
   const target = checkedPath(filePath)
   let text
+  let info
   try {
-    text = await readFile(target, "utf8")
+    // Check the file that was read, even if something replaces it meanwhile.
+    const handle = await open(target, "r")
+    try {
+      info = await handle.stat()
+      text = await handle.readFile("utf8")
+    } finally {
+      await handle.close()
+    }
   } catch (error) {
     throw storageError(
       error.code === "ENOENT"
@@ -68,7 +126,8 @@ async function readPrivateString(filePath, field, label) {
       error.code,
     )
   }
-  await restrictLegacyMode(target)
+  checkOwner(target, info, label)
+  await restrictAccess(target, info.mode)
   let value
   try {
     value = JSON.parse(text)
@@ -88,21 +147,31 @@ export async function readAuthToken(filePath = authFilePath()) {
   return readPrivateString(filePath, "access_token", "authentication credential")
 }
 
+function windowsSystem32() {
+  return join(process.env.SystemRoot || "C:\\Windows", "System32")
+}
+
+// The current user's SID, from whoami, looked up once per process.
 let windowsSid
-// `permissions` is "(F)" for a file, or "(OI)(CI)(F)" for a directory whose new entries inherit it.
-async function protectWindowsPath(path, permissions) {
-  const system32 = join(process.env.SystemRoot || "C:\\Windows", "System32")
-  windowsSid ??= execFileAsync(join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+function currentWindowsSid() {
+  windowsSid ??= execFileAsync(join(windowsSystem32(), "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
     windowsHide: true, timeout: 5000,
   }).then(({ stdout }) => {
     const sid = stdout.match(/"(S-\d+(?:-\d+)+)"\s*$/m)?.[1]
     if (!sid) throw new Error("Cannot determine the current Windows SID for private credential storage.")
     return sid
   })
+  return windowsSid
+}
+
+// `permissions` is "(F)" for a file, or "(OI)(CI)(F)" for a directory whose new entries inherit it.
+async function protectWindowsPath(path, permissions) {
+  const system32 = windowsSystem32()
   try {
-    const sid = await windowsSid
-    // Nothing secret has been written yet. Reset explicit default-token grants
-    // before removing inherited access and granting only the current user.
+    const sid = await currentWindowsSid()
+    // Reset explicit grants, such as a new file's default-token ones, before
+    // removing inherited access and granting only the current user. A new file
+    // holds no secret yet, and an existing one was already open to others.
     // execFile arguments (not shell interpolation) safely handle spaces/metacharacters.
     await execFileAsync(join(system32, "icacls.exe"), [path, "/reset"], {
       windowsHide: true, timeout: 5000,
