@@ -114,12 +114,21 @@ healthy() {
             const proof = Buffer.from(typeof body.key_proof === "string" ? body.key_proof : "", "hex");
             if (proof.length !== expected.length || !timingSafeEqual(proof, expected)) process.exit(1);
             // Print the build the proxy reports, if any, for warn_if_other_build.
-            if (typeof body.build !== "string" || !/^[0-9a-f]{12}$/.test(body.build)) process.exit(0);
-            process.stdout.write(body.build, () => process.exit(0));
+            if (typeof body.build !== "string") process.exit(0);
+            process.stdout.write(/^[0-9a-f]{12}$/.test(body.build) ? body.build : "unknown", () => process.exit(0));
         })();
     ' 2>/dev/null)" || status=$?
     if [ "$status" = 2 ]; then LEGACY_PROXY=true; fi
     return "$status"
+}
+
+# A build ID is 12 hex digits; "unknown" comes from a scripts directory that
+# could not be read, and cannot be compared.
+is_build_id() {
+    case "$1" in
+        *[!0123456789abcdef]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 12 ]
 }
 
 # A reused proxy keeps running the code it started with, for example from
@@ -132,7 +141,9 @@ warn_if_other_build() {
         const { BUILD } = await import(pathToFileURL(process.argv[1]));
         process.stdout.write(BUILD);
     ' "$SCRIPT_DIR/version.mjs" 2>/dev/null)" || return 0
-    if [ -z "$build" ] || [ "$PROXY_BUILD" = "$build" ]; then return 0; fi
+    # A proxy from before build IDs reports none at all.
+    if ! is_build_id "$build" || [ "$PROXY_BUILD" = "$build" ]; then return 0; fi
+    if [ -n "$PROXY_BUILD" ] && ! is_build_id "$PROXY_BUILD"; then return 0; fi
     if [ -n "$PROXY_BUILD" ]; then
         echo "Warning: the proxy on port $PORT runs build $PROXY_BUILD, not this launcher's build $build." >&2
     else

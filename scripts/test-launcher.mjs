@@ -190,6 +190,28 @@ for (const build of ["0123456789ab", undefined]) {
   })
 }
 
+// A proxy whose scripts directory could not be read reports the build "unknown",
+// which says nothing about its code.
+test("launcher does not compare a reused proxy's build ID that is not one", options, async (t) => {
+  const key = "launcher-fixture-key"
+  const server = createServer((req, res) => {
+    const nonce = new URL(req.url, "http://localhost").searchParams.get("nonce")
+    res.writeHead(nonce ? 200 : 400, { "content-type": "application/json" })
+    res.end(JSON.stringify(nonce ? {
+      status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build: "unknown",
+      key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+    } : { type: "error", error: { type: "invalid_request_error", message: "fixture" } }))
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) })
+  const { env } = await setup(t, server.address().port, key)
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+  assert.doesNotMatch(result.stderr, /Warning: the proxy/)
+})
+
 test("the package command's launch passes Claude Code's arguments through the launcher", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
   const { env } = await setup(t, f.server.address().port, f.key)

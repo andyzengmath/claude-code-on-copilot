@@ -117,6 +117,9 @@ test("the version comes from package.json, and the build ID from the runtime scr
   const image = await copy("image", { "proxy.mjs": "export const a = 1\r\n" })
   assert.equal(image.VERSION, "unknown")
   assert.equal(image.BUILD, clone.BUILD)
+  // Emacs leaves a lock file such as ".#proxy.mjs" next to a script with unsaved changes.
+  const editing = await copy("editing", { "proxy.mjs": "export const a = 1\n", ".#proxy.mjs": "user@host.1234:1700000000" }, { version: "9.8.7-fixture" })
+  assert.equal(editing.BUILD, clone.BUILD)
   const changed = await copy("changed", { "proxy.mjs": "export const a = 2\n" }, { version: "9.8.7-fixture" })
   assert.notEqual(changed.BUILD, clone.BUILD)
 })
