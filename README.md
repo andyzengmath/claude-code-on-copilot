@@ -453,7 +453,7 @@ The request did not carry the proxy's local key; the error says "A valid local p
 <details>
 <summary><b>502 "Copilot rejected the saved GitHub sign-in"</b></summary>
 
-The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`, then restart your proxy; for Docker, recreate it with `docker compose up -d --force-recreate --no-deps proxy`. Do not delete unrelated credentials.
+The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`, then restart your proxy; for Docker, recreate it with `docker compose up -d --build --force-recreate --no-deps proxy`. Do not delete unrelated credentials.
 
 </details>
 
