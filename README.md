@@ -499,7 +499,7 @@ The connection to the proxy closed while a reply was streaming. The proxy log's 
 <details>
 <summary><b>Coming from <code>claude-code-copilot</code></b></summary>
 
-This project continues [samarth777/claude-code-copilot](https://github.com/samarth777/claude-code-copilot) and the archived fork [andyzengmath/claude-code-copilot](https://github.com/andyzengmath/claude-code-copilot) under a new name. Point an existing checkout here with `git remote set-url origin https://github.com/andyzengmath/claude-code-on-copilot.git`, then `git pull`. The credential files and the `claude-copilot-proxy` container keep their names. If that checkout still runs the old proxy, follow the next entry.
+This project continues [samarth777/claude-code-copilot](https://github.com/samarth777/claude-code-copilot) and the archived fork [andyzengmath/claude-code-copilot](https://github.com/andyzengmath/claude-code-copilot) under a new name. Point an existing checkout here with `git remote set-url origin https://github.com/andyzengmath/claude-code-on-copilot.git`, then `git pull`. The credential files keep their names, but only the old proxy's container was called `claude-copilot-proxy`: Compose names the current one after the checkout's folder, such as `claude-code-copilot-proxy-1`. To find it or read its log, run `docker compose ps proxy` or `docker compose logs proxy` from the checkout, with `COPILOT_AUTH_FILE` and `COPILOT_PROXY_KEY_FILE` exported as under [Docker](#docker); without them, Compose refuses to read its file. If that checkout still runs the old proxy, follow the next entry.
 
 </details>
 
