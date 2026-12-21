@@ -39,11 +39,14 @@ function storageError(message, code) {
 }
 
 // A credential file that another user owns may hold their key or sign-in, so
-// it is refused, except by root: in Docker, root reads the host user's files.
+// it is refused. As in OpenSSH, files root owns are trusted, since root can
+// change any file; root itself is exempt too: in Docker it reads the host
+// user's files.
 function checkOwner(target, info, label) {
   const uid = process.getuid?.()
-  if (uid === undefined || uid === 0 || info.uid === uid) return
-  throw storageError(`Refusing the ${label} file ${target}: another user owns it and could have chosen its contents. Keep credential files in a folder only you can write to.`, "ERR_CREDENTIAL_OWNER")
+  if (uid === undefined || uid === 0 || info.uid === uid || info.uid === 0) return
+  const remedy = label === "proxy API key" ? "Delete it; the proxy creates a new key when it next starts." : "Delete it and sign in again."
+  throw storageError(`Refusing the ${label} file ${target}: another user owns it and could have chosen its contents. ${remedy} Keep credential files in a folder only you can write to.`, "ERR_CREDENTIAL_OWNER")
 }
 
 // Older versions wrote the token with default permissions (often 0644), and
@@ -296,17 +299,13 @@ async function isDirectory(target) {
 /**
  * Atomically replaces `target` with a new private file holding `data`; never
  * changes parent directory permissions. Given the stats of `target` as it was
- * read, it leaves a file that has changed since alone, so that it never undoes
- * a save made meanwhile, and returns false.
+ * read, it leaves a file that has changed since alone and returns false, so it
+ * doesn't undo a save made meanwhile, short of one landing between its last
+ * check and the rename.
  */
 async function replacePrivately(target, data, readInfo) {
   const temporary = await privateTemp(target, data)
   try {
-    if (readInfo) {
-      const current = await stat(target).catch(() => null)
-      if (!current || current.ino !== readInfo.ino || current.size !== readInfo.size ||
-          current.mtimeMs !== readInfo.mtimeMs) return false
-    }
     // Windows can temporarily deny replacement while readers/antivirus hold a
     // handle. Retry only sharing/access errors, bounded in time; never unlink
     // the destination or fall back to an in-place (partial) write. Measured on
@@ -314,6 +313,12 @@ async function replacePrivately(target, data, readInfo) {
     // failed about one write in eight. 10s still fails fast on a real lock.
     const retryDeadline = Date.now() + 10000
     for (;;) {
+      // Before every attempt: a save can land while a rename is retried.
+      if (readInfo) {
+        const current = await stat(target).catch(() => null)
+        if (!current || current.ino !== readInfo.ino || current.size !== readInfo.size ||
+            current.mtimeMs !== readInfo.mtimeMs) return false
+      }
       try {
         await rename(temporary.path, target)
         return true

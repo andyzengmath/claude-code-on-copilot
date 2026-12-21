@@ -157,7 +157,7 @@ test("a credential file other users can change is restricted with a warning that
   assert.match(warn.mock.calls[0].arguments[0], /other users could have changed it/)
 })
 
-test("a credential file another user owns is refused, except by root as in Docker", {
+test("a credential file another user owns is refused, unless root owns it or reads it, as in Docker", {
   skip: process.platform === "win32" && "POSIX owners only",
 }, async (t) => {
   const { readAuthToken, getProxyKey, savePrivateJson } = await credentials()
@@ -165,16 +165,37 @@ test("a credential file another user owns is refused, except by root as in Docke
   const keyPath = join(dir, "key.json")
   await savePrivateJson(filePath, { access_token: TOKEN })
   const key = await getProxyKey({ filePath: keyPath })
-  // Only root can give a file to another user, so this process pretends to be another user instead.
-  const owner = (await stat(filePath)).uid
-  const getuid = t.mock.method(process, "getuid", () => owner + 1)
-  await assert.rejects(readAuthToken(filePath), (error) =>
-    error.code === "ERR_CREDENTIAL_OWNER" && error.message.includes(filePath) && !error.message.includes(TOKEN))
-  await assert.rejects(getProxyKey({ filePath: keyPath }), { code: "ERR_CREDENTIAL_OWNER" })
-  assert.equal(JSON.parse(await readFile(keyPath, "utf8")).api_key, key, "a refused key file must not be replaced")
-  getuid.mock.mockImplementation(() => 0)
-  assert.equal(await readAuthToken(filePath), TOKEN)
-  assert.equal(await getProxyKey({ filePath: keyPath }), key)
+  // Only root can give a file away, so the test reports the owners it needs.
+  const me = 4242
+  let owner = me + 1
+  const getuid = t.mock.method(process, "getuid", () => me)
+  const originalOpen = fsPromises.open
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const handle = await originalOpen(file, ...options)
+    if (file === filePath || file === keyPath) {
+      const realStat = handle.stat.bind(handle)
+      handle.stat = async (...args) => Object.assign(await realStat(...args), { uid: owner })
+    }
+    return handle
+  })
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(readAuthToken(filePath), (error) => error.code === "ERR_CREDENTIAL_OWNER" &&
+      error.message.includes(filePath) && error.message.includes("Delete it and sign in again.") && !error.message.includes(TOKEN))
+    await assert.rejects(getProxyKey({ filePath: keyPath }), (error) =>
+      error.code === "ERR_CREDENTIAL_OWNER" && error.message.includes("the proxy creates a new key"))
+    assert.equal(JSON.parse(await readFile(keyPath, "utf8")).api_key, key, "a refused key file must not be replaced")
+    // As OpenSSH does, trust root's files: root can change any file anyway.
+    owner = 0
+    assert.equal(await readAuthToken(filePath), TOKEN)
+    owner = me + 1
+    getuid.mock.mockImplementation(() => 0)
+    assert.equal(await readAuthToken(filePath), TOKEN)
+    assert.equal(await getProxyKey({ filePath: keyPath }), key)
+  } finally {
+    interceptedOpen.mock.restore()
+    syncBuiltinESMExports()
+  }
 })
 
 test("private JSON replacement is complete and leaves directory permissions and unrelated files intact", async (t) => {
@@ -316,32 +337,51 @@ test("a Windows credential file other users can access is rewritten into a file 
   assert.deepEqual((await readdir(dir)).sort(), ["auth fixture & private.json", "private.json"])
 })
 
-test("rewriting a Windows credential file never undoes a save made after it was read", {
+test("rewriting a Windows credential file doesn't undo a save made after it was read, even while a rename is retried", {
   skip: process.platform !== "win32",
 }, async (t) => {
   const { getProxyKey } = await credentials()
   const { dir, filePath } = await fixture(t)
-  await writeFile(filePath, JSON.stringify({ api_key: "fixture-key" }))
+  const retried = join(dir, "retried.json")
   const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")
-  await execFileAsync(icacls, [filePath, "/grant", "*S-1-1-0:(F)"], { windowsHide: true })
+  for (const path of [filePath, retried]) {
+    await writeFile(path, JSON.stringify({ api_key: "fixture-key" }))
+    await execFileAsync(icacls, [path, "/grant", "*S-1-1-0:(F)"], { windowsHide: true })
+  }
   const newer = JSON.stringify({ api_key: "newer-fixture-key" })
+  // The private copy of filePath is created in a staging folder named after it.
+  const filePathCopy = join(dir, ".auth fixture & private.json.")
   const originalOpen = fsPromises.open
   const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
     const handle = await originalOpen(file, ...options)
     // Another process saves while this one prepares its private copy.
-    if (typeof file === "string" && file.startsWith(dir) && file.endsWith(".tmp")) await writeFile(filePath, newer)
+    if (typeof file === "string" && file.startsWith(filePathCopy) && file.endsWith(".tmp")) await writeFile(filePath, newer)
     return handle
+  })
+  // Here the save lands while the first rename fails, as when a reader holds the file.
+  const originalRename = fsPromises.rename
+  let renames = 0
+  const interceptedRename = t.mock.method(fsPromises, "rename", async (from, to) => {
+    if (to === retried && !renames++) {
+      await writeFile(retried, newer)
+      throw Object.assign(new Error("Simulated sharing violation"), { code: "EPERM" })
+    }
+    return originalRename(from, to)
   })
   syncBuiltinESMExports()
   t.mock.method(console, "warn", () => {})
   try {
     assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
+    assert.equal(await getProxyKey({ filePath: retried, create: false }), "fixture-key")
   } finally {
     interceptedOpen.mock.restore()
+    interceptedRename.mock.restore()
     syncBuiltinESMExports()
   }
+  assert.equal(renames, 1, "a file that changed must not be renamed over on a retry")
   assert.equal(await readFile(filePath, "utf8"), newer)
-  assert.deepEqual(await readdir(dir), ["auth fixture & private.json"])
+  assert.equal(await readFile(retried, "utf8"), newer)
+  assert.deepEqual((await readdir(dir)).sort(), ["auth fixture & private.json", "retried.json"])
 })
 
 test("the Windows ACL check knows the current account by SID or SDDL alias, and counts everyone else", async () => {
