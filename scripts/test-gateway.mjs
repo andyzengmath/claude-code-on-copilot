@@ -1073,6 +1073,42 @@ test("persisted proxy search history remains usable after the search tool is rem
   assert.equal(forwarded.messages[3].content[0].text, "The earlier answer")
 })
 
+test("persisted proxy search history remains usable on the Chat transport", async (t) => {
+  let forwarded
+  const f = await fixture(t, (call) => {
+    assert.equal(call.url.pathname, "/chat/completions")
+    forwarded = JSON.parse(call.body)
+    return Response.json({ choices: [{ message: { role: "assistant", content: "The summary" }, finish_reason: "stop" }] })
+  }, { config: { transport: "chat" } })
+  // Results as provider search (with a saved snippet) and hosted search (title and URL only) return them.
+  const response = await f.request({ messages: [
+    { role: "user", content: "Look it up" },
+    { role: "assistant", content: [
+      { type: "server_tool_use", id: "srvtoolu_prior", name: "web_search", input: { query: "fixture" } },
+      { type: "web_search_tool_result", tool_use_id: "srvtoolu_prior", content: [
+        { type: "web_search_result", url: "https://example.com/a", title: "Fixture", page_age: null,
+          encrypted_content: Buffer.from("Saved public snippet").toString("base64") },
+        { type: "web_search_result", url: "https://example.org/b", title: "Cited", encrypted_content: "", page_age: null },
+      ] },
+      { type: "text", text: "The earlier answer" },
+    ] },
+    { role: "user", content: "Summarize that answer" },
+  ] })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).content[0].text, "The summary")
+  assert.equal(forwarded.tools, undefined)
+  assert.deepEqual(forwarded.messages[1].tool_calls, [
+    { id: "srvtoolu_prior", type: "function", function: { name: "web_search", arguments: '{"query":"fixture"}' } },
+  ])
+  assert.equal(forwarded.messages[2].role, "tool")
+  assert.equal(forwarded.messages[2].tool_call_id, "srvtoolu_prior")
+  assert.match(forwarded.messages[2].content, /\(https:\/\/example\.com\/a\)\nSaved public snippet/)
+  assert.match(forwarded.messages[2].content, /\(https:\/\/example\.org\/b\)/)
+  assert.deepEqual(forwarded.messages.slice(3), [
+    { role: "assistant", content: "The earlier answer" }, { role: "user", content: "Summarize that answer" },
+  ])
+})
+
 test("contradictory zero-use forced search is rejected before starting SSE or contacting Copilot", async (t) => {
   const f = await fixture(t, () => assert.fail("contradictory input dispatched inference"))
   const response = await f.request({

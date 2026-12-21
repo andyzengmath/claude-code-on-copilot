@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { createStreamTranslator, translateContentPart, translateMessages } from "./chat.mjs"
+import { SSEDecoder } from "./sse.mjs"
 
 function sink() {
   const events = []
@@ -16,6 +17,117 @@ function sink() {
 }
 
 const chunk = (delta, finish = null) => ({ choices: [{ delta, finish_reason: finish }] })
+
+const encoder = new TextEncoder()
+function decodeSSE(chunks, options) {
+  const decoder = new SSEDecoder(options)
+  const frames = chunks.flatMap((part) => decoder.push(typeof part === "string" ? encoder.encode(part) : part))
+  return [...frames, ...decoder.finish()]
+}
+
+// Seeded pseudo-random numbers (mulberry32), so a failing case reproduces.
+function random(seed) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let value = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+// The frames of a whole stream, read in one piece as the SSE format defines them.
+function parseWhole(text) {
+  const frames = []
+  let event = ""
+  let data = []
+  let raw = ""
+  const parts = text.split(/(\r\n|\r|\n)/)
+  for (let index = 0; index < parts.length; index += 2) {
+    const line = parts[index]
+    const lineBreak = parts[index + 1] ?? ""
+    raw += line + lineBreak
+    if (line === "" && lineBreak) {
+      frames.push({ event, data: data.length ? data.join("\n") : null, raw })
+      event = ""
+      data = []
+      raw = ""
+    } else if (line && !line.startsWith(":")) {
+      const colon = line.indexOf(":")
+      const name = colon < 0 ? line : line.slice(0, colon)
+      const value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "")
+      if (name === "event") event = value
+      else if (name === "data") data.push(value)
+    }
+  }
+  if (raw) frames.push({ event, data: data.length ? data.join("\n") : null, raw, unterminated: true })
+  return frames
+}
+
+test("SSE decoding does not depend on where the upstream splits its chunks", () => {
+  const next = random(20261221)
+  const pick = (items) => items[Math.floor(next() * items.length)]
+  const pieces = ["data: ", "data:", "data", "event: ", "event:x", ": comment", "id: 7", "x", "é", "☺", "😀", "a:b", " ",
+    '{"text":"☺"}', "\n", "\r\n", "\r", "\n\n", "\r\n\r\n", "\r\r"]
+  for (let stream = 0; stream < 400; stream++) {
+    let text = ""
+    for (let count = Math.floor(next() * 40); count > 0; count--) text += pick(pieces)
+    const expected = parseWhole(text)
+    // Every byte of the stream is relayed in exactly one frame.
+    assert.equal(expected.map((frame) => frame.raw).join(""), text)
+    const bytes = encoder.encode(text)
+    for (let chunking = 0; chunking < 30; chunking++) {
+      const chunks = []
+      // Some chunks are empty, and many end inside a CRLF or a UTF-8 sequence.
+      for (let offset = 0, size = 0; offset < bytes.length; offset += size) {
+        size = Math.floor(next() * (next() < 0.8 ? 8 : 64))
+        chunks.push(bytes.subarray(offset, offset + size))
+      }
+      assert.deepEqual(decodeSSE(chunks), expected)
+    }
+  }
+})
+
+test("a CRLF split between chunks is one line break, and a CR alone is one too", () => {
+  assert.deepEqual(decodeSSE(["data: a\r", "\ndata: b\r\n\r", "\n"]), [{ event: "", data: "a\nb", raw: "data: a\r\ndata: b\r\n\r\n" }])
+  assert.deepEqual(decodeSSE(["data: a\r", "", "\n\n"]), [{ event: "", data: "a", raw: "data: a\r\n\n" }])
+  assert.deepEqual(decodeSSE(["data: a\r", "data: b\r", "\r"]), [{ event: "", data: "a\nb", raw: "data: a\rdata: b\r\r" }])
+  assert.deepEqual(decodeSSE(["data: a\r"]), [{ event: "", data: "a", raw: "data: a\r", unterminated: true }])
+})
+
+test("the SSE event size limit counts UTF-8 bytes across lines and chunks", () => {
+  // Exactly the 20-byte limit: "data: " (6 bytes), four 3-byte smileys, LF, LF.
+  const event = [...encoder.encode("data: ☺☺☺☺\n\n")].map((byte) => new Uint8Array([byte]))
+  const decoder = new SSEDecoder({ maxEventBytes: 20 })
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual(event.flatMap((byte) => decoder.push(byte)).map((frame) => frame.data), ["☺☺☺☺"])
+  }
+  assert.throws(() => decodeSSE(["data: ☺☺☺☺", "x\n", "\n"], { maxEventBytes: 20 }), (error) => error.status === 502)
+  // A CR held at the end of a chunk, until the next chunk shows whether LF
+  // follows, counts too: 20 bytes of line and the CR.
+  assert.throws(() => new SSEDecoder({ maxEventBytes: 20 }).push(encoder.encode("data: ☺☺☺☺xy\r")), (error) => error.status === 502)
+})
+
+// Rescanning or recounting the pending text for every chunk took minutes for
+// these events; reading each byte once takes well under a second.
+test("a large SSE event decodes in time linear in its size", () => {
+  const budgetMs = 10000
+  for (const [start, part, count, end, dataLength] of [
+    ["data: ", "x".repeat(1024), 8000, "\n\n", 8000 * 1024],
+    ["", `data: ${"y".repeat(70)}\n`.repeat(200), 500, "\n", 100000 * 71 - 1],
+  ]) {
+    const decoder = new SSEDecoder()
+    const bytes = encoder.encode(part)
+    const started = performance.now()
+    decoder.push(encoder.encode(start))
+    for (let index = 0; index < count; index++) {
+      decoder.push(bytes)
+      if (performance.now() - started > budgetMs) assert.fail(`decoding ${index} chunks took more than ${budgetMs} ms`)
+    }
+    const frames = decoder.push(encoder.encode(end))
+    assert.equal(frames.length, 1)
+    assert.equal(frames[0].data.length, dataLength)
+  }
+})
 
 test("parallel argument fragments are routed by the provider tool index", () => {
   const res = sink()

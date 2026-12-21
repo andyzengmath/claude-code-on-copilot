@@ -279,7 +279,7 @@ export function createProxyServer({
     const upstreamBody = (payload) => withoutSafeguards(adaptToModel(payload, modelInfo))
     if (preparedSearch) preparedSearch = { ...upstreamBody(preparedSearch), model }
     let request = { ...upstreamBody(body), model }
-    if (ctx.nativeTransport && !searchSettings) request = prepareSearchRequest(request, config, null)
+    if (!searchSettings) request = prepareSearchRequest(request, config, null)
     ctx.inference = true
     logger.log(`[${new Date().toISOString()}] ${req.method} ${url.pathname} | model: ${JSON.stringify(model)} | transport: ${transport}${searchSettings ? " + search" : ""}`)
     if (countOnly) {
