@@ -355,12 +355,12 @@ test("a global dispatcher that cannot be renewed is reported once after a Copilo
 
 // Node's fetch uses one global dispatcher per process, which proxy variables
 // in the environment replace, so each case runs in a process of its own.
-// The `proxy` scenario runs the proxy server; the others, its connections alone.
+// The `proxy` scenarios run the proxy server; the others, its connections alone.
 const proxyVariables = /^(node_use_env_proxy|https?_proxy|no_proxy|all_proxy)$/i
 // The child is stopped when its test ends or times out, so a hung scenario cannot keep the runner alive.
 async function renewalScenario(t, scenario, extraEnv = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !proxyVariables.test(name)))
-  const helper = scenario === "proxy" ? "proxy-renewal.mjs" : "upstream-connections.mjs"
+  const helper = scenario.startsWith("proxy") ? "proxy-renewal.mjs" : "upstream-connections.mjs"
   const child = spawn(process.execPath, [fileURLToPath(new URL(`./test-helpers/${helper}`, import.meta.url)), scenario], {
     env: { ...env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"], signal: t.signal,
   })
@@ -385,6 +385,16 @@ test("after a Copilot timeout, the proxy sends its next request over a new conne
   assert.deepEqual(warnings, ["Copilot did not answer in time; new requests use a new connection"])
   const next = requests.at(-1)
   assert.equal(next.path, "/v1/messages/count_tokens")
+  assert.ok(requests.slice(0, -1).every(({ connection }) => connection !== next.connection), JSON.stringify(requests))
+})
+
+// Provider search must use the proxy's connections to Copilot, or a GitHub search timeout could not renew them.
+test("after a GitHub search timeout, the proxy sends its next Copilot request over a new connection", { timeout: 15000 }, async (t) => {
+  const { warnings, requests } = await renewalScenario(t, "proxy-search")
+  assert.deepEqual(warnings.filter((line) => line.startsWith("Copilot")), ["Copilot did not answer in time; new requests use a new connection"])
+  assert.ok(requests.some(({ path }) => path === "/mcp/"), JSON.stringify(requests))
+  const next = requests.at(-1)
+  assert.equal(next.path, "/v1/messages")
   assert.ok(requests.slice(0, -1).every(({ connection }) => connection !== next.connection), JSON.stringify(requests))
 })
 
