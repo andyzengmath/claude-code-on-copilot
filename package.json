@@ -16,6 +16,7 @@
     "scripts/*.mjs",
     "!scripts/test-*.mjs",
     "scripts/launch.sh",
+    "scripts/desktop-history-sync.py",
     "Dockerfile",
     "docker-compose.yml",
     "NOTICE.md"

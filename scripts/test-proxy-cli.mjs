@@ -157,6 +157,23 @@ test("the package command shows its usage for --help, and fails on an unknown co
   assert.match(typo.stderr, /^Usage: /)
 })
 
+test("the package command's history sync explains that it runs only on macOS", async (t) => {
+  if (process.platform === "darwin") { t.skip("this is macOS"); return }
+  const failure = await exec(process.execPath, [cliFile, "history-sync", "--status"], { env: await environment(t), timeout: 15000 })
+    .then(() => assert.fail("the history sync ran"), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.match(failure.stderr, /^The history sync runs only on macOS\.$/m)
+})
+
+test("on macOS, the package command's history sync passes its arguments to the script and returns its exit code", async (t) => {
+  if (process.platform !== "darwin") { t.skip("the history sync runs only on macOS"); return }
+  // The script rejects --left without --right before it reads any Desktop data.
+  const failure = await exec(process.execPath, [cliFile, "history-sync", "--left", "/nonexistent"], { env: await environment(t), timeout: 15000 })
+    .then(() => assert.fail("the history sync succeeded"), (error) => error)
+  assert.equal(failure.code, 2)
+  assert.match(failure.stderr, /--left and --right must be supplied together/)
+})
+
 test("the npm package contains the command and every runtime script, and no tests", { timeout: 180000 }, async (t) => {
   // npm test sets npm_execpath to npm's own script.
   const npm = process.env.npm_execpath
@@ -165,7 +182,7 @@ test("the npm package contains the command and every runtime script, and no test
   const { stdout } = await exec(process.execPath, [npm, "pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root, timeout: 170000 })
   const packed = JSON.parse(stdout)[0].files.map((file) => file.path)
   const { bin } = JSON.parse(await readFile(join(root, "package.json"), "utf8"))
-  const scripts = (await readdir(join(root, "scripts"))).filter((name) => /\.(?:mjs|sh)$/.test(name) && !name.startsWith("test-"))
+  const scripts = (await readdir(join(root, "scripts"))).filter((name) => /\.(?:mjs|sh|py)$/.test(name) && !name.startsWith("test-"))
   for (const path of [bin["claude-code-on-copilot"], ...scripts.map((name) => `scripts/${name}`)]) {
     assert.ok(packed.includes(path), `${path} is missing from the package`)
   }

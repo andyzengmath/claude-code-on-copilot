@@ -256,25 +256,27 @@ The optional history synchronizer makes local **Code** sessions available in bot
 
 ##### One-time setup
 
-Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing. From this checkout:
+Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing:
 
 ```bash
-python3 scripts/desktop-history-sync.py --dry-run  # preview
-python3 scripts/desktop-history-sync.py --install  # synchronize every five seconds
-python3 scripts/desktop-history-sync.py --status
+npx github:andyzengmath/claude-code-on-copilot history-sync --dry-run  # preview
+npx github:andyzengmath/claude-code-on-copilot history-sync --install  # synchronize every five seconds
+npx github:andyzengmath/claude-code-on-copilot history-sync --status
 ```
 
-The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent, which runs it with the same `python3` command, so upgrading that Python doesn't stop it. It does not depend on keeping the checkout in place.
+From a clone, use `python3 scripts/desktop-history-sync.py` in place of `npx github:andyzengmath/claude-code-on-copilot history-sync`, here and below.
+
+The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent, which runs it with the same `python3` command, so upgrading that Python doesn't stop it. It depends on neither the npx cache nor a clone.
 
 Setup pins one subscription account/org namespace and one Gateway namespace. It refuses to guess when identities are ambiguous. To select the pair explicitly, replace the UUID placeholders with the actual metadata directory names:
 
 ```bash
-python3 scripts/desktop-history-sync.py --install \
+npx github:andyzengmath/claude-code-on-copilot history-sync --install \
   --left "$HOME/Library/Application Support/Claude/claude-code-sessions/<account-UUID>/<org-UUID>" \
   --right "$HOME/Library/Application Support/Claude-3p/claude-code-sessions/<gateway-account-UUID>/<gateway-org-UUID>"
 ```
 
-It does not automatically merge other accounts. After updating this checkout, rerun `--install` to update the standalone copy without resetting its baseline or backups.
+It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups.
 
 ##### Switching with CC Switch
 
@@ -303,7 +305,7 @@ python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-his
 Overwritten metadata is backed up privately under the installation's `backups/` directory, retaining the latest 20 ordinary backups per session. Conflicting edits are backed up without automatic deletion and neither side is overwritten. Snapshots labeled `left-conflict` and `right-conflict` sit under a `local_<session-UUID>` folder identifying the affected Desktop record. With Desktop closed, choose that record's metadata explicitly:
 
 ```bash
-python3 scripts/desktop-history-sync.py --resolve 'local_<session-UUID>=left'
+npx github:andyzengmath/claude-code-on-copilot history-sync --resolve 'local_<session-UUID>=left'
 # left = subscription metadata; right = Gateway metadata
 ```
 
@@ -316,7 +318,7 @@ This never deletes either conversation transcript. Deletions are not propagated,
 To stop automatic synchronization without deleting history or backups:
 
 ```bash
-python3 scripts/desktop-history-sync.py --uninstall
+npx github:andyzengmath/claude-code-on-copilot history-sync --uninstall
 ```
 
 ## Choosing a model
