@@ -12,6 +12,7 @@ import { promisify } from "node:util"
 const execFileAsync = promisify(execFile)
 const credentialsUrl = new URL("./credentials.mjs", import.meta.url)
 const authUrl = new URL("./auth.mjs", import.meta.url)
+const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
 // All values below are fixtures, never credentials from the user's environment.
 const TOKEN = "test-only-oauth-fixture"
 const OTHER_TOKEN = "test-only-replacement-fixture"
@@ -82,6 +83,24 @@ function scenario({ deviceData = device(), polls = [{ access_token: TOKEN }],
 function hangingRequest(init) {
   return new Promise((resolve, reject) => {
     init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })
+  })
+}
+
+// For --import: answers GitHub's and Copilot's endpoints from TEST_FETCH_ROUTES,
+// by URL path, and fails any other request.
+const fetchFixture = `data:text/javascript,${encodeURIComponent(`
+const routes = JSON.parse(process.env.TEST_FETCH_ROUTES);
+globalThis.fetch = async (url) => {
+  const route = routes[new URL(url).pathname];
+  if (!route) throw new Error("unexpected request to " + url);
+  return new Response(JSON.stringify(route.body), { status: route.status ?? 200, headers: { "content-type": "application/json" } });
+};`)}`
+
+// Runs the sign-in script, or the package command, against the fixture routes.
+function signIn(args, filePath, routes) {
+  return execFileAsync(process.execPath, ["--import", fetchFixture, ...args], {
+    env: { ...process.env, COPILOT_AUTH_FILE: filePath, TEST_FETCH_ROUTES: JSON.stringify(routes), npm_lifecycle_event: "" },
+    timeout: 15000,
   })
 }
 
@@ -619,7 +638,34 @@ test("existing GitHub 401 permits reauthentication and replaces the fixture only
   const run = scenario({ userReply: () => response({ login: "fixture-user" }, ++userCalls === 1 ? 401 : 200) })
   const result = await authenticate({ filePath, ...run.options })
   assert.equal(result.source, "device")
+  assert.equal(result.replaced, true)
   assert.equal(result.github.status, "authenticated")
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).access_token, TOKEN)
+})
+
+test("auth --switch starts the device flow despite a valid saved token", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN }))
+  const run = scenario()
+  const result = await authenticate({ filePath, ...run.options, switchAccount: true })
+  assert.equal(result.source, "device")
+  assert.deepEqual(run.requests.map(({ path }) => path), ["/login/device/code", "/login/oauth/access_token", "/user", "/models"])
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).access_token, TOKEN)
+})
+
+test("auth --switch refuses an unusable auth file path before the device flow, and replaces a malformed file", async (t) => {
+  const { authenticate } = await authentication()
+  for (const filePath of ["bad\0path", ...(process.platform === "win32" ? ["C:\\fixture.json:stream"] : [])]) {
+    const run = scenario()
+    await assert.rejects(authenticate({ filePath, ...run.options, switchAccount: true }), /path/i)
+    assert.deepEqual(run.requests, [])
+  }
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, "{")
+  const run = scenario()
+  const result = await authenticate({ filePath, ...run.options, switchAccount: true })
+  assert.equal(result.replaced, true)
   assert.equal(JSON.parse(await readFile(filePath, "utf8")).access_token, TOKEN)
 })
 
@@ -731,6 +777,65 @@ test("auth CLI errors are safe and nonzero, using only a corrupt fixture", async
   }), (err) => err.code === 1 && /invalid|json/i.test(err.stderr) && !err.stderr.includes(TOKEN))
 })
 
+test("an existing token without Copilot names how to sign in with another account", async (t) => {
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
+  for (const status of [403, 401]) {
+    const routes = { "/user": { body: { login: "octocat-personal" } }, "/models": { status, body: {} } }
+    for (const [args, command] of [[[fileURLToPath(authUrl)], "node scripts/auth.mjs"], [[cliFile, "auth"], "claude-code-on-copilot auth"]]) {
+      const failure = await signIn(args, filePath, routes).then(() => assert.fail("auth succeeded"), (error) => error)
+      assert.equal(failure.code, 1)
+      assert.ok(failure.stderr.includes("Copilot refused the saved GitHub account, octocat-personal."), failure.stderr)
+      assert.ok(failure.stderr.includes(`run: ${command} --switch\n`), failure.stderr)
+      assert.ok(failure.stderr.includes(`set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${command}\n`), failure.stderr)
+      // Starting Claude Code would not help.
+      assert.doesNotMatch(failure.stdout, /^Start /m)
+    }
+  }
+})
+
+test("auth --switch signs in again through the sign-in script and the package command", async (t) => {
+  const routes = {
+    "/login/device/code": { body: device({ interval: 0.01 }) },
+    "/login/oauth/access_token": { body: { access_token: TOKEN } },
+    "/user": { body: { login: "fixture-user" } },
+    "/models": { body: { data: [{ id: "fixture-model" }] } },
+  }
+  for (const args of [[fileURLToPath(authUrl), "--switch"], [cliFile, "auth", "--switch"]]) {
+    const { filePath } = await fixture(t)
+    await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN }))
+    const { stdout } = await signIn(args, filePath, routes)
+    assert.match(stdout, /^Enter the device code: FIXTURE$/m)
+    assert.equal(JSON.parse(await readFile(filePath, "utf8")).access_token, TOKEN)
+  }
+  // A mistyped option never starts a sign-in.
+  const { filePath } = await fixture(t)
+  const failure = await signIn([fileURLToPath(authUrl), "--swtich"], filePath, routes)
+    .then(() => assert.fail("auth succeeded"), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.match(failure.stderr, /^Usage: node scripts\/auth\.mjs \[--switch\]/)
+  assert.equal(existsSync(filePath), false)
+})
+
+test("after replacing a saved sign-in, auth says that a proxy in Docker keeps the previous one", async (t) => {
+  const note = "A proxy already running in Docker keeps the previous sign-in until you recreate it (see README: Switching accounts).\n"
+  // A switch replaces the saved file, even when GitHub then fails to verify the new token;
+  // a first sign-in leaves no previous one.
+  for (const [saved, args, userStatus] of [[true, ["--switch"], 200], [true, ["--switch"], 503], [false, [], 200]]) {
+    const routes = {
+      "/login/device/code": { body: device({ interval: 0.01 }) },
+      "/login/oauth/access_token": { body: { access_token: TOKEN } },
+      "/user": { status: userStatus, body: { login: "fixture-user" } },
+      "/models": { body: { data: [{ id: "fixture-model" }] } },
+    }
+    const { filePath } = await fixture(t)
+    if (saved) await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN }))
+    const { stdout } = await signIn([fileURLToPath(authUrl), ...args], filePath, routes).catch((error) => error)
+    assert.match(stdout, /^Token saved to: /m)
+    assert.equal(stdout.includes(note), saved, stdout)
+  }
+})
+
 test("malformed catalog entries never report Copilot ready", async (t) => {
   const { authenticate } = await authentication()
   const { filePath } = await fixture(t)
@@ -776,6 +881,16 @@ test("a denied replacement flow leaves the previous GitHub 401 credential untouc
   await writeFile(filePath, original)
   const run = scenario({ userStatus: 401, polls: [{ error: "access_denied" }] })
   await assert.rejects(authenticate({ filePath, ...run.options }), /denied/i)
+  assert.equal(await readFile(filePath, "utf8"), original)
+})
+
+test("a denied switch leaves the saved sign-in untouched", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  const original = JSON.stringify({ access_token: OTHER_TOKEN })
+  await writeFile(filePath, original)
+  const run = scenario({ polls: [{ error: "access_denied" }] })
+  await assert.rejects(authenticate({ filePath, ...run.options, switchAccount: true }), /denied/i)
   assert.equal(await readFile(filePath, "utf8"), original)
 })
 

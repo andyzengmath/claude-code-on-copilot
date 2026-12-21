@@ -222,6 +222,18 @@ test("the package command's launch passes Claude Code's arguments through the la
   assert.deepEqual(client.args, ["-p", "fixture with spaces"])
 })
 
+test("without a sign-in, the package command's launch names the package command's sign-in", options, async (t) => {
+  const { env } = await setup(t, await availablePort())
+  await rm(env.COPILOT_AUTH_FILE)
+  // Run directly, the launcher names auth.mjs by its path, which through Git Bash is an MSYS path.
+  const direct = await launch(t, env)
+  assert.equal(direct.code, 1)
+  assert.match(direct.stderr, /^ {2}node \S+\/scripts\/auth\.mjs$/m)
+  const result = await launch(t, { ...env, npm_lifecycle_event: "" }, [], { cli: true })
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /^ {2}claude-code-on-copilot auth$/m)
+})
+
 test("launcher Node fallback stays available for other sessions after the initial Claude exits", options, async (t) => {
   const port = await availablePort()
   const { env } = await setup(t, port)

@@ -2,10 +2,11 @@ import assert from "node:assert/strict"
 import { execFile, spawn } from "node:child_process"
 import { createHmac, randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import test from "node:test"
@@ -17,6 +18,9 @@ const exec = promisify(execFile)
 const proxyFile = fileURLToPath(new URL("./proxy.mjs", import.meta.url))
 const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
 const root = fileURLToPath(new URL("../", import.meta.url))
+// On Windows, the folder of Git for Windows' Bash, which the package command's launch runs.
+const gitBin = process.platform === "win32" ? [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean)
+  .map((folder) => join(folder, "Git", "bin")).find((folder) => existsSync(join(folder, "bash.exe"))) : undefined
 
 async function environment(t) {
   const directory = await mkdtemp(join(tmpdir(), "copilot-proxy-cli-"))
@@ -72,6 +76,33 @@ async function hasIPv6Loopback() {
     throw error
   } finally { server.close() }
 }
+
+// The package as npx installs it: under node_modules in a folder whose
+// package.json, written from `manifest` if given, records what the user typed.
+async function npxInstall(t, manifest) {
+  const folder = await mkdtemp(join(tmpdir(), "copilot-npx-"))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  const installed = join(folder, "node_modules", "claude-code-on-copilot")
+  await mkdir(join(installed, "scripts"), { recursive: true })
+  if (manifest) await writeFile(join(folder, "package.json"), JSON.stringify(manifest))
+  await copyFile(join(root, "package.json"), join(installed, "package.json"))
+  for (const name of await readdir(join(root, "scripts"))) {
+    if (/\.(?:mjs|sh)$/.test(name) && !name.startsWith("test-")) {
+      await copyFile(join(root, "scripts", name), join(installed, "scripts", name))
+    }
+  }
+  return join(installed, "scripts", "cli.mjs")
+}
+
+// For --import: answers GitHub's and Copilot's endpoints from TEST_FETCH_ROUTES,
+// by URL path, and fails any other request.
+const fetchFixture = `data:text/javascript,${encodeURIComponent(`
+const routes = JSON.parse(process.env.TEST_FETCH_ROUTES);
+globalThis.fetch = async (url) => {
+  const route = routes[new URL(url).pathname];
+  if (!route) throw new Error("unexpected request to " + url);
+  return new Response(JSON.stringify(route.body), { status: route.status ?? 200, headers: { "content-type": "application/json" } });
+};`)}`
 
 test("--print-api-key returns only the persistent key without requiring GitHub credentials", async (t) => {
   const env = await environment(t)
@@ -203,25 +234,100 @@ test("the package command runs the proxy, and prints the same local key as the p
 
 test("without a saved sign-in, startup names the sign-in command for the way the proxy was started", async (t) => {
   const env = await environment(t)
-  for (const [file, invokedBy, command] of [
-    [proxyFile, "", "node scripts/auth.mjs"],
-    [cliFile, "", "claude-code-on-copilot auth"],
-    [cliFile, "npx", "npx claude-code-on-copilot auth"],
+  const typed = "github:andyzengmath/claude-code-on-copilot#fixture"
+  const npx = { npm_lifecycle_event: "npx" }
+  for (const [file, invoked, command] of [
+    [proxyFile, {}, "node scripts/auth.mjs"],
+    [cliFile, {}, "claude-code-on-copilot auth"],
+    [await npxInstall(t, { _npx: { packages: [typed] } }), npx, `npx ${typed} auth`],
+    // Until the npm release, the bare name would install whichever package registers it.
+    [await npxInstall(t), npx, "npx github:andyzengmath/claude-code-on-copilot auth"],
+    // The package command's launcher starts the proxy script with the package command's sign-in.
+    [proxyFile, { COPILOT_SIGN_IN_COMMAND: `npx ${typed} auth` }, `npx ${typed} auth`],
   ]) {
-    const failure = await exec(process.execPath, [file], { env: { ...env, npm_lifecycle_event: invokedBy }, timeout: 15000 })
-      .then(() => assert.fail("startup succeeded"), (error) => error)
+    // Empty, as Compose passes it when unset, the variable leaves the proxy's own command.
+    const failure = await exec(process.execPath, [file], {
+      env: { ...env, npm_lifecycle_event: "", COPILOT_SIGN_IN_COMMAND: "", ...invoked }, timeout: 15000,
+    }).then(() => assert.fail("startup succeeded"), (error) => error)
     assert.equal(failure.code, 1)
     assert.ok(failure.stderr.includes(`; run ${command} first`), failure.stderr)
   }
 })
 
-test("the package command shows its usage for --help, and fails on an unknown command instead of starting", async (t) => {
+test("after signing in, the package command names its own launch as the next step", async (t) => {
+  const env = await environment(t)
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "cli-fixture-upstream-token" })
+  const typed = "github:andyzengmath/claude-code-on-copilot#fixture"
+  const routes = { "/user": { body: { login: "fixture-user" } }, "/models": { body: { data: [{ id: "fixture-model" }] } } }
+  const { stdout } = await exec(process.execPath, ["--import", fetchFixture, await npxInstall(t, { _npx: { packages: [typed] } }), "auth"], {
+    env: { ...env, npm_lifecycle_event: "npx", TEST_FETCH_ROUTES: JSON.stringify(routes) }, timeout: 15000,
+  })
+  assert.match(stdout, /^Copilot ready/m)
+  assert.ok(stdout.endsWith(`\nStart Claude Code through the proxy: npx ${typed} launch\n`), stdout)
+})
+
+test("the package command shows its usage for --help, and fails on an unknown command or argument instead of starting", async (t) => {
   const env = await environment(t)
   assert.match((await exec(process.execPath, [cliFile, "--help"], { env, timeout: 15000 })).stdout, /^Usage: /)
-  const typo = await exec(process.execPath, [cliFile, "atuh"], { env, timeout: 15000 })
-    .then(() => assert.fail("an unknown command succeeded"), (error) => error)
-  assert.equal(typo.code, 1)
-  assert.match(typo.stderr, /^Usage: /)
+  for (const args of [["atuh"], ["auth", "extra"]]) {
+    // A sign-in that starts anyway fails on its first request instead of reaching GitHub.
+    const typo = await exec(process.execPath, ["--import", fetchFixture, cliFile, ...args], {
+      env: { ...env, TEST_FETCH_ROUTES: "{}" }, timeout: 15000,
+    }).then(() => assert.fail(`${args.join(" ")} succeeded`), (error) => error)
+    assert.equal(typo.code, 1)
+    assert.match(typo.stderr, /^Usage: /)
+  }
+})
+
+test("the package command prints its package's version", async (t) => {
+  const cli = await npxInstall(t)
+  const manifest = join(dirname(cli), "..", "package.json")
+  await writeFile(manifest, JSON.stringify({ ...JSON.parse(await readFile(manifest, "utf8")), version: "9.8.7-fixture" }))
+  assert.equal((await exec(process.execPath, [cli, "--version"], { env: await environment(t), timeout: 15000 })).stdout, "9.8.7-fixture\n")
+})
+
+test("on Windows, launch runs Git Bash by its full path, never a bash.exe from the current directory or WSL's", {
+  skip: process.platform !== "win32" && "Windows only", timeout: 60000,
+}, async (t) => {
+  if (!gitBin) { t.skip("Git Bash is not installed"); return }
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "launched by $OSTYPE bash"\n')
+  const folder = await mkdtemp(join(tmpdir(), "copilot-bash-"))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  // Empty files: Windows would fail to run them, but the old lookup picked them.
+  for (const name of ["checkout", "System32", "WindowsApps", "elsewhere"]) await mkdir(join(folder, name))
+  for (const name of ["checkout", "System32", "WindowsApps"]) await writeFile(join(folder, name, "bash.exe"), "")
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    !/^(?:path|nodefaultcurrentdirectoryinexepath)$/i.test(name)))
+  for (const [cwd, path] of [
+    // Launch from Git Bash inside an untrusted checkout, which holds a bash.exe.
+    [join(folder, "checkout"), [".", gitBin]],
+    // MSYSTEM inherited by another shell, whose PATH has WSL's bash first.
+    [join(folder, "elsewhere"), [join(folder, "WindowsApps"), join(folder, "System32"), gitBin]],
+  ]) {
+    const result = await exec(process.execPath, [cli, "launch"], {
+      cwd, env: { ...env, MSYSTEM: "MINGW64", PATH: path.join(delimiter) }, timeout: 30000,
+    }).catch((error) => error)
+    // Git for Windows' Bash reports msys or, in recent releases, cygwin; WSL's reports linux-gnu.
+    assert.match(result.stdout, /^launched by (?:msys|cygwin) bash\n$/, `from ${cwd}: ${result.stderr}`)
+  }
+})
+
+test("the package command's launch exits with the launcher's exit code", {
+  skip: process.platform === "win32" && !gitBin && "Git Bash is not installed", timeout: 60000,
+}, async (t) => {
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), "exit 3\n")
+  const failure = await exec(process.execPath, [cli, "launch"], { env: await environment(t), timeout: 30000 })
+    .then(() => assert.fail("launch succeeded"), (error) => error)
+  assert.equal(failure.code, 3, failure.stderr)
+})
+
+// npx runs the command through this line on macOS and Linux, and npm's Windows shim reads it.
+test("the package's command starts with #!/usr/bin/env node", async () => {
+  const { bin } = JSON.parse(await readFile(join(root, "package.json"), "utf8"))
+  const source = await readFile(join(root, bin["claude-code-on-copilot"]), "utf8")
+  assert.equal(source.slice(0, source.indexOf("\n")), "#!/usr/bin/env node")
 })
 
 test("the package command's history sync explains that it runs only on macOS", async (t) => {

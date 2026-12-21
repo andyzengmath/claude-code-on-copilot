@@ -4,6 +4,7 @@
  * GitHub OAuth device authentication. GitHub authentication and Copilot readiness
  * are separate outcomes: a catalog outage must never discard an OAuth grant.
  */
+import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { authFilePath, readAuthCredential, savePrivateJson } from "./credentials.mjs"
@@ -183,7 +184,9 @@ async function checkCopilotAccess(token, options) {
 /**
  * Run the real authentication workflow without CLI side effects.
  * Options permit offline callers/tests to inject fetchImpl, now, sleep, timeoutMs,
- * onDeviceCode and onNotice. Returned statuses never include the access token.
+ * onDeviceCode and onNotice. With switchAccount, a new sign-in replaces the saved
+ * one even if that still works. After a device sign-in, `replaced` tells whether it
+ * replaced a saved file. Returned statuses never include the access token.
  */
 export async function authenticate({
   filePath = authFilePath(),
@@ -193,6 +196,7 @@ export async function authenticate({
   timeoutMs = 10000,
   onDeviceCode = () => {},
   onNotice = () => {},
+  switchAccount = false,
 } = {}) {
   if (!positive(timeoutMs) || timeoutMs > 2147483647) {
     throw new TypeError("Request timeoutMs must be positive and no greater than 2147483647.")
@@ -201,12 +205,17 @@ export async function authenticate({
   let token
   let savedClientId
   try {
+    // A switch ignores the saved sign-in but still reads it, so that an unusable
+    // path fails before the user authorizes. The file stays until a new grant replaces it.
     const saved = await readAuthCredential(filePath)
-    token = saved.accessToken
-    // A file without client_id predates it: OpenCode's app issued that sign-in.
-    savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
+    if (!switchAccount) {
+      token = saved.accessToken
+      // A file without client_id predates it: OpenCode's app issued that sign-in.
+      savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
+    }
   } catch (error) {
-    if (error.code !== "ENOENT") throw error
+    // A switch replaces a malformed file too.
+    if (error.code !== "ENOENT" && !(switchAccount && error.code === "ERR_CREDENTIAL_FORMAT")) throw error
   }
   // A sign-in from another app is replaced only once the new one succeeds.
   if (token && savedClientId !== options.clientId) {
@@ -243,6 +252,8 @@ export async function authenticate({
   token = await pollForToken({ ...device, interval: device.interval ?? 5 }, deadline, options)
 
   // Persist the successful grant BEFORE any optional user/catalog availability checks.
+  // Compose mounts the file itself, so a proxy in Docker keeps the one this replaces.
+  const replaced = existsSync(filePath)
   await savePrivateJson(filePath, {
     access_token: token, provider: "github-copilot", client_id: options.clientId, created_at: new Date(now()).toISOString(),
   })
@@ -251,17 +262,24 @@ export async function authenticate({
     user = await verifyToken(token, options)
   } catch (error) {
     if (!(error instanceof RequestError)) throw error
-    return { source: "device", filePath, github: unavailable(error), copilot: { status: "not_checked" } }
+    return { source: "device", filePath, replaced, github: unavailable(error), copilot: { status: "not_checked" } }
   }
-  return { source: "device", filePath, github: { status: "authenticated", user },
+  return { source: "device", filePath, replaced, github: { status: "authenticated", user },
     copilot: await checkCopilotAccess(token, options) }
 }
 
-export async function main({ proxyCommand = "node scripts/proxy.mjs" } = {}) {
+// `command` is the package command the user ran, if any, for the messages that
+// name it. From a clone, they name the scripts instead.
+export async function main({ command, switchAccount = false } = {}) {
+  const signIn = command ? `${command} auth` : "node scripts/auth.mjs"
   console.log("GitHub Copilot authentication for Claude Code\n")
   const result = await authenticate({
     onNotice: (message) => console.log(message),
+    switchAccount,
     onDeviceCode: ({ user_code, verification_uri }) => {
+      if (switchAccount) {
+        console.log("Authorize the account you want: if your browser is signed in to GitHub with another one, sign out there or use another browser profile first.")
+      }
       console.log(`Open this URL in your browser: ${verification_uri}`)
       console.log(`Enter the device code: ${user_code}`)
       if (oauthClientId() === OPENCODE_CLIENT_ID) {
@@ -271,27 +289,48 @@ export async function main({ proxyCommand = "node scripts/proxy.mjs" } = {}) {
     },
   })
   console.log(result.source === "device" ? `Token saved to: ${result.filePath}` : `Token file: ${result.filePath}`)
+  if (result.replaced) {
+    console.log("A proxy already running in Docker keeps the previous sign-in until you recreate it (see README: Switching accounts).")
+  }
   if (result.github.status !== "authenticated") {
     console.error(`Token saved, but GitHub verification is ${result.github.status}: ${result.github.message}`)
     process.exitCode = 1
     return
   }
-  console.log(`GitHub authenticated as: ${result.github.user.login}`)
+  const { login } = result.github.user
+  console.log(`GitHub authenticated as: ${login}`)
   if (result.copilot.status === "ready") {
     console.log("Copilot ready: model catalog is accessible.")
   } else {
     console.warn(`Copilot not ready (${result.copilot.status}): ${result.copilot.message}`)
-    console.warn("GitHub credentials are saved. Retry later or check your Copilot subscription/access.")
     process.exitCode = 1
+    if (result.copilot.status === "unauthorized" || result.copilot.status === "forbidden") {
+      // GitHub still accepts this account, so signing in again would keep it.
+      console.warn(`Copilot refused the saved GitHub account, ${login}. If it should have Copilot, check its Copilot subscription or seat.`)
+      console.warn(`To sign in again, for example with another account, run: ${signIn} --switch`)
+      console.warn(`To keep this sign-in as well, give the other account its own file: set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${signIn}`)
+      return
+    }
+    console.warn("GitHub credentials are saved. Retry later or check your Copilot subscription/access.")
   }
-  console.log(`\nStart the proxy: ${proxyCommand}`)
-  console.log(`To retrieve its private local API key explicitly: ${proxyCommand} --print-api-key`)
+  if (command) {
+    console.log(`\nStart Claude Code through the proxy: ${command} launch`)
+  } else {
+    console.log("\nStart the proxy: node scripts/proxy.mjs")
+    console.log("To retrieve its private local API key explicitly: node scripts/proxy.mjs --print-api-key")
+  }
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isMain) {
-  main().catch((error) => {
-    console.error(`Authentication failed: ${error.message}`)
+  const args = process.argv.slice(2)
+  if (args.length > 1 || (args.length === 1 && args[0] !== "--switch")) {
+    console.error("Usage: node scripts/auth.mjs [--switch]; --switch signs in again even if the saved account still works")
     process.exitCode = 1
-  })
+  } else {
+    main({ switchAccount: args[0] === "--switch" }).catch((error) => {
+      console.error(`Authentication failed: ${error.message}`)
+      process.exitCode = 1
+    })
+  }
 }

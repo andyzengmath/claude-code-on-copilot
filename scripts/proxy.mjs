@@ -670,7 +670,8 @@ export async function startServer({
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isMain) {
-  startServer().catch((error) => {
+  // The package command's launcher passes the sign-in command its user runs.
+  startServer({ signInCommand: process.env.COPILOT_SIGN_IN_COMMAND || undefined }).catch((error) => {
     console.error(`Proxy startup failed: ${error.message}`)
     process.exitCode = 1
   })

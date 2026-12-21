@@ -28,6 +28,9 @@ services:
       COPILOT_PROXY_PORT: "18080"
       COPILOT_AUTH_FILE: /run/secrets/copilot-auth.json
       COPILOT_PROXY_KEY_FILE: /run/secrets/copilot-proxy-key.json
+      # Set by the package command's launcher, so that sign-in errors name the
+      # command its user runs; empty keeps the proxy's default.
+      COPILOT_SIGN_IN_COMMAND: "${COPILOT_SIGN_IN_COMMAND:-}"
       COPILOT_TRANSPORT: "${COPILOT_TRANSPORT:-auto}"
       COPILOT_MAX_BODY_BYTES: "${COPILOT_MAX_BODY_BYTES:-33554432}"
       COPILOT_MAX_RESPONSE_BYTES: "${COPILOT_MAX_RESPONSE_BYTES:-67108864}"
