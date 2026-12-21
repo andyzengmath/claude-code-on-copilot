@@ -326,6 +326,12 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
     if (duration > 0) pausedUntil = Math.max(pausedUntil, Date.now() + duration)
     return duration
   }
+  // Whether hosted search is paused; if so, logs that provider search answers.
+  function paused() {
+    const remaining = pausedUntil - Date.now()
+    if (remaining > 0) logger.log(`  search: providers (hosted search paused for ${Math.ceil(remaining / 1000)}s)`)
+    return remaining > 0
+  }
 
   // Answer a search-only request with one Copilot /responses call using the
   // hosted web_search tool. Returns { message, searchModel } on success.
@@ -333,17 +339,14 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
   // search; `usage` holds the tokens and searches of a hosted answer that was
   // received but rejected.
   return async function hostedSearch({ body, settings, model, token, signal }) {
-    const paused = pausedUntil - Date.now()
-    if (paused > 0) {
-      logger.log(`  search: providers (hosted search paused for ${Math.ceil(paused / 1000)}s)`)
-      return { message: null }
-    }
+    if (paused()) return { message: null }
     let upstream
     let data
     let deadline
     let timer
     let dispatched = false
     let dispatchedAt
+    let skipped = false
     try {
       const info = (await catalog.get(token, signal)).find((entry) => entry.id === config.webSearchModel)
       if (!info || !isRoutable(info) || !info.supported_endpoints?.includes("/responses")) {
@@ -365,7 +368,17 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
       // No incoming headers: anthropic-* headers do not apply to /responses.
       upstream = await client.request("/responses", buildHostedSearchRequest(body, settings, config, info), {
         token, headers: {}, signal: AbortSignal.any([signal, deadline.signal]),
-        onDispatch: () => { dispatched = true; dispatchedAt = Date.now() },
+        // A search that waited for admission is not sent when another search's
+        // answer paused hosted search meanwhile: throwing here stops the fetch
+        // and releases the admission permit.
+        onDispatch: () => {
+          if (paused()) {
+            skipped = true
+            throw new ProxyError(503, "Hosted web search is paused")
+          }
+          dispatched = true
+          dispatchedAt = Date.now()
+        },
       })
       if (!upstream.response.ok) throw await upstreamError(upstream)
       // Parse errors only: a failed or timed-out read keeps its own error.
@@ -383,6 +396,8 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
       return { message, searchModel: info.id }
     } catch (error) {
       signal.throwIfAborted()
+      // Nothing was sent, so the pause stays as it is and nothing failed.
+      if (skipped) return { message: null }
       // A timeout means /responses was sent but did not answer in time: the
       // deadline expired, or the client's own 504 ended one wait. A 504 that
       // /responses returned is an answer like any other status.
