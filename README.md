@@ -98,14 +98,14 @@ unset ANTHROPIC_API_KEY
 claude
 ```
 
-`--print-api-key` explicitly writes only the key to stdout; capture it rather than displaying it. It works without a GitHub auth file and never contacts GitHub. Normal startup does not print the key. Keep both credentials files private and out of version control. Without a clone, use `npx github:andyzengmath/claude-code-on-copilot` in place of `node scripts/proxy.mjs` in both commands.
+`--print-api-key` explicitly writes only the key to stdout; capture it rather than displaying it. It works without a GitHub auth file and never contacts GitHub. Normal startup does not print the key. Keep both credentials files private and out of version control. Without a clone, use `npx --yes github:andyzengmath/claude-code-on-copilot` in place of `node scripts/proxy.mjs` in both commands. `--yes` matters where the key is captured: whenever npx has to install the package, it first asks for confirmation on standard output, where the capture would hide the question and then store it with the key.
 
 > [!TIP]
 > Give Claude Code the key as `ANTHROPIC_AUTH_TOKEN`, as the launcher does, and leave `ANTHROPIC_API_KEY` unset. Interactive Claude Code uses `ANTHROPIC_API_KEY` only after asking "Do you want to use this API key?", where the default answer is No, and it remembers the answer. `ANTHROPIC_AUTH_TOKEN` needs no confirmation, takes precedence over a claude.ai login, and is sent as `Authorization: Bearer`, which the proxy accepts. With both variables set, Claude Code can still ask about the API key. Set the token only together with `ANTHROPIC_BASE_URL`: without the base URL, Claude Code sends it to Anthropic.
 
 ### Windows (PowerShell)
 
-Use Node.js 22+ and the actual `scripts\proxy.mjs` entry point. Without a clone, use `npx github:andyzengmath/claude-code-on-copilot auth` and `npx github:andyzengmath/claude-code-on-copilot` in place of `node scripts\auth.mjs` and `node scripts\proxy.mjs`, here and below. With Git for Windows installed, `npx github:andyzengmath/claude-code-on-copilot launch` also works from PowerShell, in place of these steps.
+Use Node.js 22+ and the actual `scripts\proxy.mjs` entry point. Without a clone, use `npx github:andyzengmath/claude-code-on-copilot auth` and `npx --yes github:andyzengmath/claude-code-on-copilot` in place of `node scripts\auth.mjs` and `node scripts\proxy.mjs`, here and below; `--yes` keeps npx's installation question out of the captured key. With Git for Windows installed, `npx github:andyzengmath/claude-code-on-copilot launch` also works from PowerShell, in place of these steps.
 
 ```powershell
 # First terminal: authenticate and start the proxy.
@@ -118,7 +118,7 @@ node scripts\proxy.mjs
 ```powershell
 # Second terminal, from the same checkout:
 $key = node scripts\proxy.mjs --print-api-key
-if ($LASTEXITCODE -ne 0) { throw "Unable to read the local API key" }
+if ($LASTEXITCODE -ne 0 -or $key -isnot [string]) { throw "Unable to read the local API key; run the command alone to see its output" }
 $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:18080"
 $env:ANTHROPIC_AUTH_TOKEN = $key
 Remove-Item Env:ANTHROPIC_API_KEY -ErrorAction Ignore
@@ -130,7 +130,7 @@ To have new terminals use the proxy, store the key in your user environment, onl
 
 ```powershell
 $key = node scripts\proxy.mjs --print-api-key
-if ($LASTEXITCODE -ne 0) { throw "Unable to read the local API key" }
+if ($LASTEXITCODE -ne 0 -or $key -isnot [string]) { throw "Unable to read the local API key; run the command alone to see its output" }
 [Environment]::SetEnvironmentVariable("ANTHROPIC_BASE_URL", "http://127.0.0.1:18080", "User")
 [Environment]::SetEnvironmentVariable("ANTHROPIC_AUTH_TOKEN", $key, "User")
 [Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", [NullString]::Value, "User")
@@ -151,7 +151,7 @@ if (!$env:COPILOT_PROXY_KEY_FILE) {
     $env:COPILOT_PROXY_KEY_FILE = Join-Path $HOME ".claude-copilot-proxy-key.json"
 }
 $key = node scripts\proxy.mjs --print-api-key
-if ($LASTEXITCODE -ne 0) { throw "Unable to create/read the local API key" }
+if ($LASTEXITCODE -ne 0 -or $key -isnot [string]) { throw "Unable to create/read the local API key; run the command alone to see its output" }
 docker compose up -d --build proxy
 $port = if ($env:COPILOT_PROXY_PORT) { $env:COPILOT_PROXY_PORT } else { "18080" }
 $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:$port"
@@ -210,6 +210,8 @@ fs.chmodSync(file, 0o600)
 '
 ```
 
+Without a clone, run it from any folder, with `"npx", ["--yes", "github:andyzengmath/claude-code-on-copilot", "--print-api-key"]` in place of `process.execPath, ["scripts/proxy.mjs", "--print-api-key"]`. This works on macOS and Linux; on Windows, Node.js can't start npx without a shell.
+
 The command keeps your other settings, removes `ANTHROPIC_API_KEY` from them, doesn't print the key, and leaves the file readable only by you. Don't commit the file to a dotfiles repository. From then on, every Claude Code session uses the proxy, including those started in a terminal.
 
 - **Keep the proxy running.** The app doesn't start it: use `node scripts/proxy.mjs` or [Docker](#docker).
@@ -238,9 +240,11 @@ Claude Desktop can use the proxy as a [third-party gateway](https://claude.com/d
    '
    ```
 
+   Without a clone, run it from any folder, with `"npx", ["--yes", "github:andyzengmath/claude-code-on-copilot", "--print-api-key"]` in place of `process.execPath, ["scripts/proxy.mjs", "--print-api-key"]`.
+
    The command doesn't print the key. CC Switch shows an import dialog, which warns that the address points to this machine; that's expected. Leave the switch toggle on and confirm. The link does put the key on the command line of `open` or `xdg-open`, where other users of the computer can see it for a moment, so on a shared computer add the provider by hand instead.
 
-   On Windows, or to add it by hand: in CC Switch, select **Claude Desktop**, then **Add Provider** → **Custom configuration**. Enter the endpoint `http://127.0.0.1:18080`, without `/v1`, and the key from `node scripts/proxy.mjs --print-api-key`. Keep **Connection Mode** on **Direct**: the proxy speaks the Messages API and lists Claude model IDs at `/v1/models`, so no model mapping is needed.
+   On Windows, or to add it by hand: in CC Switch, select **Claude Desktop**, then **Add Provider** → **Custom configuration**. Enter the endpoint `http://127.0.0.1:18080`, without `/v1`, and the key from `node scripts/proxy.mjs --print-api-key`, or without a clone from `npx --yes github:andyzengmath/claude-code-on-copilot --print-api-key`. Keep **Connection Mode** on **Direct**: the proxy speaks the Messages API and lists Claude model IDs at `/v1/models`, so no model mapping is needed.
 4. Fully quit Claude Desktop and reopen it. It shows "You're using Gateway", and its model menu lists the Claude models in your Copilot catalog.
 
 Without CC Switch, use Claude Desktop's own [configuration window](https://claude.com/docs/third-party/claude-desktop/in-app-configuration): **Help → Troubleshooting → Enable Developer Mode**, then **Developer → Configure Third-Party Inference…**. Set **Inference provider** to **Gateway**, **Credential kind** to **Static API key**, the base URL and key as above, and **Gateway auth scheme** to **Bearer**, then **Apply Changes**.
