@@ -247,7 +247,6 @@ test("malformed nonstream envelopes and unsupported finishes cannot fabricate su
 test("malformed tool JSON and headers are never repaired into executable calls", () => {
   for (const tool of [
     { id: "call_1", function: { name: "read", arguments: "{broken" } },
-    { id: "call_1", function: { name: "read", arguments: "" } },
     { id: "call_1", function: { name: "read", arguments: "[]" } },
     { id: "call_1", function: { name: "read", arguments: "null" } },
     { id: "call_1", function: { name: "read", arguments: "7" } },
@@ -255,6 +254,19 @@ test("malformed tool JSON and headers are never repaired into executable calls",
     { id: "call_1", function: { arguments: "{}" } },
     { id: "call_1", type: "custom", function: { name: "read", arguments: "{}" } },
   ]) upstreamError(() => translateResponseToAnthropic(response({ tool_calls: [tool] }, "tool_calls"), "model"))
+})
+
+// Copilot's non-streaming replies send "{}" for a tool called without
+// arguments, but its streams send an empty string; both mean the same call.
+test("a non-streaming tool call with empty arguments completes with an empty input", () => {
+  const listFiles = (fields) => ({ id: "call_1", type: "function", function: { name: "list_files", ...fields } })
+  const out = translateResponseToAnthropic(response({ tool_calls: [listFiles({ arguments: "" })] }, "tool_calls"), "model")
+  assert.equal(out.stop_reason, "tool_use")
+  assert.deepEqual(out.content, [{ type: "tool_use", id: "call_1", name: "list_files", input: {} }])
+  // After a length cut an empty string is a truncated call, and a call that
+  // has no arguments field at all is malformed.
+  upstreamError(() => translateResponseToAnthropic(response({ tool_calls: [listFiles({ arguments: "" })] }, "length"), "model"))
+  upstreamError(() => translateResponseToAnthropic(response({ tool_calls: [listFiles({})] }, "tool_calls"), "model"))
 })
 
 test("usage preserves prompt/cache accounting and rejects impossible counters", () => {
@@ -347,6 +359,22 @@ test("a streamed tool call without arguments completes with an empty input", () 
   assert.equal(eventsOf(res, "content_block_stop").length, 1)
   assert.equal(eventsOf(res, "message_delta")[0].delta.stop_reason, "tool_use")
   assert.equal(eventsOf(res, "message_stop").length, 1)
+})
+
+// Unlike the call above, this header never sends an arguments field, so the
+// call is incomplete, and no tool block is closed, not even a valid one.
+test("a streamed tool header that never sends arguments is an error, not a call without arguments", () => {
+  const headerOnly = { index: 1, id: "toolu_list", type: "function", function: { name: "list_open_tasks" } }
+  for (const calls of [[{ ...headerOnly, index: 0 }], [call(0, "toolu_read", "read", '{"path":"a"}'), headerOnly]]) {
+    const res = sink()
+    const translator = createStreamTranslator("model", res)
+    translator.processChunk(chunk({ content: null, tool_calls: calls }))
+    translator.processChunk(chunk({ content: null }, "tool_calls"))
+    upstreamError(() => translator.processChunk("[DONE]"))
+    assert.equal(eventsOf(res, "content_block_start").length, calls.length)
+    assert.equal(eventsOf(res, "content_block_stop").length, 0)
+    assert.equal(eventsOf(res, "message_stop").length, 0)
+  }
 })
 
 test("fragmented tool headers and orphan argument deltas cannot name an executable call", () => {
