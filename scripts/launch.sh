@@ -290,6 +290,10 @@ else
         fi
         echo "✓ Proxy started (PID: $PROXY_PID)"
         echo "  It remains available for other sessions. Stop it from Bash with: kill $PROXY_PID"
+        # Git Bash's PIDs are its own; PowerShell knows the proxy by its Windows PID.
+        if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] && read -r WINPID 2>/dev/null < "/proc/$PROXY_PID/winpid"; then
+            echo "  From PowerShell: Stop-Process -Id $WINPID"
+        fi
         echo "  Its log: $LOG_SHOWN"
         PROXY_PID=""
     fi

@@ -95,12 +95,14 @@ await writeFile(process.env.TEST_CLIENT_RESULT, JSON.stringify({
 console.log("fixture client finished");
 `)
   await writeFile(join(directory, "proxy-hook.mjs"), `
+import { writeFileSync } from "node:fs";
 import net from "node:net";
 globalThis.fetch = async () => { throw new Error("Fixture forbids all upstream API calls"); };
 if (process.env.TEST_PROXY_EXIT) {
   console.error(process.env.TEST_PROXY_EXIT);
   process.exit(1);
 }
+if (process.env.TEST_PROXY_PID_FILE) writeFileSync(process.env.TEST_PROXY_PID_FILE, String(process.pid));
 const control = net.createServer(socket => {
   socket.once("data", data => {
     if (data.toString() === process.env.TEST_CONTROL_TOKEN) {
@@ -277,6 +279,23 @@ test("launcher Node fallback logs to a private file, so the launcher's output en
     assert.equal((await stat(log)).mode & 0o777, 0o600)
   }
   assert.equal((await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })).status, 200)
+})
+
+// In Git Bash, $! is an MSYS PID, which means nothing to PowerShell.
+test("launcher says how to stop the proxy it started, on Windows also by its Windows PID", options, async (t) => {
+  const { env, directory } = await setup(t, await availablePort())
+  env.TEST_PROXY_PID_FILE = join(directory, "proxy.pid")
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  const pid = Number(await readFile(env.TEST_PROXY_PID_FILE, "utf8"))
+  const bashPid = Number(result.stdout.match(/Stop it from Bash with: kill (\d+)\n/)?.[1])
+  assert.ok(bashPid > 0, result.stdout)
+  if (process.platform === "win32") {
+    assert.match(result.stdout, new RegExp(`\\n {2}From PowerShell: Stop-Process -Id ${pid}\\n`))
+  } else {
+    assert.equal(bashPid, pid)
+    assert.doesNotMatch(result.stdout, /Stop-Process/)
+  }
 })
 
 test("when the proxy it starts fails, the launcher shows what the proxy logged during that start", options, async (t) => {
