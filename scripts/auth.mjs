@@ -172,7 +172,8 @@ async function checkCopilotAccess(token, options) {
 /**
  * Run the real authentication workflow without CLI side effects.
  * Options permit offline callers/tests to inject fetchImpl, now, sleep, timeoutMs
- * and onDeviceCode. Returned statuses never include the access token.
+ * and onDeviceCode. With switchAccount, a new sign-in replaces the saved one
+ * even if that still works. Returned statuses never include the access token.
  */
 export async function authenticate({
   filePath = authFilePath(),
@@ -181,6 +182,7 @@ export async function authenticate({
   sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
   timeoutMs = 10000,
   onDeviceCode = () => {},
+  switchAccount = false,
 } = {}) {
   if (!positive(timeoutMs) || timeoutMs > 2147483647) {
     throw new TypeError("Request timeoutMs must be positive and no greater than 2147483647.")
@@ -188,7 +190,8 @@ export async function authenticate({
   const options = { fetchImpl, now, sleep, timeoutMs }
   let token
   try {
-    token = await readAuthToken(filePath)
+    // The saved sign-in stays in place until a new grant replaces it.
+    if (!switchAccount) token = await readAuthToken(filePath)
   } catch (error) {
     if (error.code !== "ENOENT") throw error
   }
@@ -237,10 +240,15 @@ export async function authenticate({
 
 // `command` is the package command the user ran, if any, for the messages that
 // name it. From a clone, they name the scripts instead.
-export async function main({ command } = {}) {
+export async function main({ command, switchAccount = false } = {}) {
+  const signIn = command ? `${command} auth` : "node scripts/auth.mjs"
   console.log("GitHub Copilot authentication for Claude Code\n")
   const result = await authenticate({
+    switchAccount,
     onDeviceCode: ({ user_code, verification_uri }) => {
+      if (switchAccount) {
+        console.log("Authorize the account you want: if your browser is signed in to GitHub with another one, sign out there or use another browser profile first.")
+      }
       console.log(`Open this URL in your browser: ${verification_uri}`)
       console.log(`Enter the device code: ${user_code}`)
       console.log("Waiting for authorization...")
@@ -252,13 +260,21 @@ export async function main({ command } = {}) {
     process.exitCode = 1
     return
   }
-  console.log(`GitHub authenticated as: ${result.github.user.login}`)
+  const { login } = result.github.user
+  console.log(`GitHub authenticated as: ${login}`)
   if (result.copilot.status === "ready") {
     console.log("Copilot ready: model catalog is accessible.")
   } else {
     console.warn(`Copilot not ready (${result.copilot.status}): ${result.copilot.message}`)
-    console.warn("GitHub credentials are saved. Retry later or check your Copilot subscription/access.")
     process.exitCode = 1
+    if (result.copilot.status === "unauthorized" || result.copilot.status === "forbidden") {
+      // GitHub still accepts this account, so signing in again would keep it.
+      console.warn(`Copilot refused the saved GitHub account, ${login}. If it should have Copilot, check its Copilot subscription or seat.`)
+      console.warn(`To sign in again, for example with another account, run: ${signIn} --switch`)
+      console.warn(`To keep this sign-in as well, give the other account its own file: set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${signIn}`)
+      return
+    }
+    console.warn("GitHub credentials are saved. Retry later or check your Copilot subscription/access.")
   }
   if (command) {
     console.log(`\nStart Claude Code through the proxy: ${command} launch`)
@@ -270,8 +286,14 @@ export async function main({ command } = {}) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isMain) {
-  main().catch((error) => {
-    console.error(`Authentication failed: ${error.message}`)
+  const args = process.argv.slice(2)
+  if (args.length > 1 || (args.length === 1 && args[0] !== "--switch")) {
+    console.error("Usage: node scripts/auth.mjs [--switch]; --switch signs in again even if the saved account still works")
     process.exitCode = 1
-  })
+  } else {
+    main({ switchAccount: args[0] === "--switch" }).catch((error) => {
+      console.error(`Authentication failed: ${error.message}`)
+      process.exitCode = 1
+    })
+  }
 }

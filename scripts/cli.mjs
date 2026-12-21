@@ -30,6 +30,7 @@ const usage = `Usage: ${self} [command]
 Commands:
   (none)            Run the proxy in this terminal
   auth              Sign in to GitHub with a device code; needed once
+  auth --switch     Sign in again, for example with another GitHub account
   launch [args...]  Start the proxy if needed, then Claude Code with these arguments
                     (needs Bash; Git Bash on Windows)
   --print-api-key   Print the local API key, which Claude Code needs as ANTHROPIC_AUTH_TOKEN
@@ -89,10 +90,10 @@ if (command === "--help" || command === "-h") {
     const { startServer } = await import("./proxy.mjs")
     await startServer({ args: process.argv.slice(2), command: self, signInCommand: `${self} auth` })
   })
-} else if (command === "auth" && rest.length === 0) {
+} else if (command === "auth" && (rest.length === 0 || (rest.length === 1 && rest[0] === "--switch"))) {
   await run("Authentication failed", async () => {
     const { main } = await import("./auth.mjs")
-    await main({ command: self })
+    await main({ command: self, switchAccount: rest[0] === "--switch" })
   })
 } else if (command === "launch") {
   await run("Launch failed", () => launch(rest))
