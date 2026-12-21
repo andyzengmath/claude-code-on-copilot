@@ -19,7 +19,9 @@ function invokedAs() {
   let packages
   try {
     packages = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"))?._npx?.packages
-  } catch {}
+  } catch {
+    // Deliberately empty: without a readable record, the fallback below applies.
+  }
   const spec = Array.isArray(packages) && packages.length === 1 ? packages[0] : undefined
   // Printable and without spaces, so that it can be copied as shown.
   return typeof spec === "string" && /^[\x21-\x7e]+$/.test(spec) ? `npx ${spec}` : `npx github:andyzengmath/${name}`
@@ -55,11 +57,13 @@ async function run(failure, work) {
 // saved credentials. Git Bash sets MSYSTEM and puts its own bash on PATH.
 function findBash() {
   if (process.platform !== "win32") return "bash"
-  const path = process.env.MSYSTEM ? (process.env.PATH ?? "").split(delimiter).filter((directory) =>
-    isAbsolute(directory) && !/[\\/](?:system32|windowsapps)[\\/]?$/i.test(directory)) : []
+  const pathDirectories = process.env.MSYSTEM
+    ? (process.env.PATH ?? "").split(delimiter)
+      .filter((directory) => isAbsolute(directory) && !/[\\/](?:system32|windowsapps)[\\/]?$/i.test(directory))
+    : []
   const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"],
     process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "Programs")]
-  return [...path, ...roots.filter(Boolean).map((root) => join(root, "Git", "bin"))]
+  return [...pathDirectories, ...roots.filter(Boolean).map((root) => join(root, "Git", "bin"))]
     .map((directory) => join(directory, "bash.exe")).find(existsSync)
 }
 

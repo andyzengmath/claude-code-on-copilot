@@ -479,6 +479,21 @@ test("auth --switch starts the device flow despite a valid saved token", async (
   assert.equal(JSON.parse(await readFile(filePath, "utf8")).access_token, TOKEN)
 })
 
+test("auth --switch refuses an unusable auth file path before the device flow, and replaces a malformed file", async (t) => {
+  const { authenticate } = await authentication()
+  for (const filePath of ["bad\0path", ...(process.platform === "win32" ? ["C:\\fixture.json:stream"] : [])]) {
+    const run = scenario()
+    await assert.rejects(authenticate({ filePath, ...run.options, switchAccount: true }), /path/i)
+    assert.deepEqual(run.requests, [])
+  }
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, "{")
+  const run = scenario()
+  const result = await authenticate({ filePath, ...run.options, switchAccount: true })
+  assert.equal(result.replaced, true)
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).access_token, TOKEN)
+})
+
 for (const status of [403, 429, 500, 503]) {
   test(`existing GitHub HTTP ${status} preserves the token and does not start a device flow`, async (t) => {
     const { authenticate } = await authentication()
@@ -590,15 +605,17 @@ test("auth CLI errors are safe and nonzero, using only a corrupt fixture", async
 test("an existing token without Copilot names how to sign in with another account", async (t) => {
   const { filePath } = await fixture(t)
   await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
-  const routes = { "/user": { body: { login: "octocat-personal" } }, "/models": { status: 403, body: {} } }
-  for (const [args, command] of [[[fileURLToPath(authUrl)], "node scripts/auth.mjs"], [[cliFile, "auth"], "claude-code-on-copilot auth"]]) {
-    const failure = await signIn(args, filePath, routes).then(() => assert.fail("auth succeeded"), (error) => error)
-    assert.equal(failure.code, 1)
-    assert.ok(failure.stderr.includes("Copilot refused the saved GitHub account, octocat-personal."), failure.stderr)
-    assert.ok(failure.stderr.includes(`run: ${command} --switch\n`), failure.stderr)
-    assert.ok(failure.stderr.includes(`set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${command}\n`), failure.stderr)
-    // Starting Claude Code would not help.
-    assert.doesNotMatch(failure.stdout, /^Start /m)
+  for (const status of [403, 401]) {
+    const routes = { "/user": { body: { login: "octocat-personal" } }, "/models": { status, body: {} } }
+    for (const [args, command] of [[[fileURLToPath(authUrl)], "node scripts/auth.mjs"], [[cliFile, "auth"], "claude-code-on-copilot auth"]]) {
+      const failure = await signIn(args, filePath, routes).then(() => assert.fail("auth succeeded"), (error) => error)
+      assert.equal(failure.code, 1)
+      assert.ok(failure.stderr.includes("Copilot refused the saved GitHub account, octocat-personal."), failure.stderr)
+      assert.ok(failure.stderr.includes(`run: ${command} --switch\n`), failure.stderr)
+      assert.ok(failure.stderr.includes(`set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${command}\n`), failure.stderr)
+      // Starting Claude Code would not help.
+      assert.doesNotMatch(failure.stdout, /^Start /m)
+    }
   }
 })
 

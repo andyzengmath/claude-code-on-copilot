@@ -192,10 +192,13 @@ export async function authenticate({
   const options = { fetchImpl, now, sleep, timeoutMs }
   let token
   try {
-    // The saved sign-in stays in place until a new grant replaces it.
-    if (!switchAccount) token = await readAuthToken(filePath)
+    // A switch ignores the saved sign-in but still reads it, so that an unusable
+    // path fails before the user authorizes. The file stays until a new grant replaces it.
+    const saved = await readAuthToken(filePath)
+    if (!switchAccount) token = saved
   } catch (error) {
-    if (error.code !== "ENOENT") throw error
+    // A switch replaces a malformed file too.
+    if (error.code !== "ENOENT" && !(switchAccount && error.code === "ERR_CREDENTIAL_FORMAT")) throw error
   }
   if (token) {
     let user
