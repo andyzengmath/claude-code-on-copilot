@@ -8,8 +8,23 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const name = "claude-code-on-copilot"
-const self = process.env.npm_lifecycle_event === "npx" ? `npx ${name}` : name
 const repository = "https://github.com/andyzengmath/claude-code-on-copilot"
+
+// How the user runs this command, for the messages that name it. npx sets no
+// variable with the package as typed, but records it in the folder whose
+// node_modules holds this package. Until the npm release, the bare name would
+// install whichever package registers it.
+function invokedAs() {
+  if (process.env.npm_lifecycle_event !== "npx") return name
+  let packages
+  try {
+    packages = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"))?._npx?.packages
+  } catch {}
+  const spec = Array.isArray(packages) && packages.length === 1 ? packages[0] : undefined
+  // Printable and without spaces, so that it can be copied as shown.
+  return typeof spec === "string" && /^[\x21-\x7e]+$/.test(spec) ? `npx ${spec}` : `npx github:andyzengmath/${name}`
+}
+const self = invokedAs()
 const usage = `Usage: ${self} [command]
 
 Commands:
@@ -75,7 +90,7 @@ if (command === "--help" || command === "-h") {
 } else if (command === "auth" && rest.length === 0) {
   await run("Authentication failed", async () => {
     const { main } = await import("./auth.mjs")
-    await main({ proxyCommand: self })
+    await main({ command: self })
   })
 } else if (command === "launch") {
   await run("Launch failed", () => launch(rest))

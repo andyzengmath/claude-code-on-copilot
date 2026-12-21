@@ -48,7 +48,7 @@ npx github:andyzengmath/claude-code-on-copilot auth      # once: sign in to GitH
 npx github:andyzengmath/claude-code-on-copilot launch    # starts the proxy if needed, then Claude Code
 ```
 
-Arguments after `launch` go to Claude Code, and `--help` lists the other commands. The package isn't on npm yet, so these commands install the latest main branch from GitHub; once it is published, `npx claude-code-on-copilot` will install the release instead. Until then, use `npx github:andyzengmath/claude-code-on-copilot` wherever a message from the proxy says `npx claude-code-on-copilot`. From a clone, the same two steps are:
+Arguments after `launch` go to Claude Code, and `--help` lists the other commands. The package isn't on npm yet, so these commands install the latest main branch from GitHub; once it is published, `npx claude-code-on-copilot` will install the release instead. From a clone, the same two steps are:
 
 ```bash
 git clone https://github.com/andyzengmath/claude-code-on-copilot.git
