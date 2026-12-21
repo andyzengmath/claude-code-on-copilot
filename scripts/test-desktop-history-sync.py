@@ -328,6 +328,21 @@ class HistorySyncTests(unittest.TestCase):
         sync.sync_history(self.config)
         self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "New title")
 
+    def test_concurrent_run_defers_without_writing(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        self.write(self.left, title="Edited during another run")
+        directory = self.root / "sync state"
+        before = {p: p.read_bytes() for p in [*directory.rglob("*"), *self.right.iterdir()]
+                  if p.is_file()}
+        with (directory / "sync.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = sync.sync_history(self.config)
+        self.assertEqual(result, dict(copied=0, updated=0, conflicts=0, deferred=1, skipped=0))
+        after = {p: p.read_bytes() for p in [*directory.rglob("*"), *self.right.iterdir()]
+                 if p.is_file()}
+        self.assertEqual(after, before)
+
     def test_dry_run_has_no_writes(self):
         self.write(self.left)
         result = sync.sync_history(self.config, dry_run=True)
@@ -354,6 +369,15 @@ class HistorySyncTests(unittest.TestCase):
         secret.write_text(json.dumps(self.record))
         self.file(self.left).symlink_to(secret)
         sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+
+    def test_skips_records_over_the_size_bound(self):
+        self.write(self.left)
+        # Padding after valid JSON, so that a read cut at the bound would still parse.
+        with self.file(self.left).open("a") as file:
+            file.write(" " * sync.MAX_RECORD_BYTES)
+        result = sync.sync_history(self.config)
+        self.assertEqual(result["skipped"], 1)
         self.assertFalse(self.file(self.right).exists())
 
     def test_does_not_overwrite_malformed_destination(self):
@@ -393,6 +417,15 @@ class HistorySyncTests(unittest.TestCase):
         sync.sync_history(self.config, resolve={self.file(self.left).name: "left"})
         self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Left version")
         self.assertTrue(list((self.root / "sync state/backups").rglob("*conflict*.json")))
+
+    def test_misspelled_resolution_fails_without_writing(self):
+        self.write(self.left, title="Left version")
+        self.write(self.right, title="Right version")
+        sync.sync_history(self.config)
+        before = [self.file(d).read_bytes() for d in (self.left, self.right)]
+        with self.assertRaises(ValueError):
+            sync.sync_history(self.config, resolve={self.file(self.left).name: "lfet"})
+        self.assertEqual([self.file(d).read_bytes() for d in (self.left, self.right)], before)
 
     def test_discovery_uses_current_official_account_and_rejects_ambiguous_gateway(self):
         appdata = self.root / "Library/Application Support"
@@ -470,14 +503,27 @@ class HistorySyncTests(unittest.TestCase):
         self.assertFalse(agent.exists())
         self.assertTrue(backup.exists())
 
+    def test_uninstall_refuses_an_unrelated_launch_agent(self):
+        home = self.root / "home"
+        agent = sync.agent_path(home)
+        agent.parent.mkdir(parents=True)
+        agent.write_bytes(plistlib.dumps({"Label": "com.example.other", "ProgramArguments": ["true"]}))
+        calls = []
+        with self.assertRaises(ValueError):
+            sync.uninstall_service(home, runner=lambda args, **kwargs: calls.append(args))
+        self.assertTrue(agent.exists())
+        self.assertEqual(calls, [])
+
     def test_overwrite_backup_retention_does_not_remove_conflicts(self):
         self.write(self.left)
         sync.sync_history(self.config)
         for i in range(25):
             self.write(self.left, title="Title " + str(i))
             sync.sync_history(self.config)
-        backups = list((self.root / "sync state/backups").rglob("*.json"))
-        self.assertLessEqual(len(backups), 20)
+        backups = (self.root / "sync state/backups").rglob("*.json")
+        # Each update backs up the title it replaced; only the newest 20 remain.
+        self.assertEqual(sorted(json.loads(p.read_text())["title"] for p in backups),
+                         sorted("Title " + str(i) for i in range(4, 24)))
         self.write(self.left, title="Left conflict")
         self.write(self.right, title="Right conflict")
         sync.sync_history(self.config)
