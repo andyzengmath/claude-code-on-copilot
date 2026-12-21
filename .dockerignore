@@ -1,5 +1,6 @@
 **
 !Dockerfile
+!package.json
 !scripts/
 !scripts/*.mjs
 scripts/test-*.mjs

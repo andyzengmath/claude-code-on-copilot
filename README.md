@@ -74,7 +74,7 @@ To sign in through an OAuth app that you or your organization registered instead
 
 </details>
 
-The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy or Docker container. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; stop it with the `kill` command the launcher prints. Export configuration variables before launching: the launcher doesn't read `.env`.
+The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy or Docker container. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; stop it with the `kill` command the launcher prints. A proxy the launcher reuses keeps the code and settings it started with; if it runs a different build, for example after an update, the launcher warns and prints how to restart it, as described under [Updating](#updating). Export configuration variables before launching: the launcher doesn't read `.env`.
 
 ### Enterprise Managed Users and Microsoft Entra ID
 
@@ -199,7 +199,7 @@ Use absolute host paths for custom credential files. Compose requires both path 
 
 Inside the container the proxy listens on `0.0.0.0:18080`, but Compose publishes **only** `127.0.0.1:${COPILOT_PROXY_PORT:-18080}`. `COPILOT_PROXY_HOST` only controls direct Node mode, not container publishing. `restart: always` keeps the proxy available when Docker restarts. The container has a read-only root filesystem and `no-new-privileges`, and drops every capability except `DAC_OVERRIDE`, which lets it read the credential files that your user owns.
 
-Compose reads `.env` for explicitly mapped configuration, including provider API keys. Direct Node mode and the launcher use exported shell variables; when using the launcher, export port and credential paths there too. `.env*` and the default credential filenames are Git-ignored; keep custom credential files outside the checkout. The Docker context allowlist excludes these secrets. After changing configuration or replacing a mounted credential file, recreate **only this service** with `docker compose up -d --force-recreate --no-deps proxy`.
+Compose reads `.env` for explicitly mapped configuration, including provider API keys. Direct Node mode and the launcher use exported shell variables; when using the launcher, export port and credential paths there too. `.env*` and the default credential filenames are Git-ignored; keep custom credential files outside the checkout. The Docker context allowlist excludes these secrets. After changing configuration or replacing a mounted credential file, recreate **only this service** with `docker compose up -d --build --force-recreate --no-deps proxy`.
 
 </details>
 
@@ -406,7 +406,7 @@ Every non-health route requires the persistent local key in `x-api-key` or `Auth
 {"status":"ok","provider":"github-copilot","api_key_required":true}
 ```
 
-With `?nonce=` followed by 32 to 128 lowercase hex characters, the response also includes `key_proof`: an HMAC-SHA256 of the nonce under the local key. The launcher checks it before it sends the key, so a process that occupies the port cannot collect the key or Claude Code's prompts. The proof is not bound to the address, though: a program listening on the probed port could relay the nonce to another proxy that holds the same key. Run one proxy per key, and use the same `COPILOT_PROXY_PORT` for that proxy and every launch.
+With `?nonce=` followed by 32 to 128 lowercase hex characters, the response also includes `key_proof`: an HMAC-SHA256 of the nonce under the local key. The launcher checks it before it sends the key, so a process that occupies the port cannot collect the key or Claude Code's prompts. The proof is not bound to the address, though: a program listening on the probed port could relay the nonce to another proxy that holds the same key. Run one proxy per key, and use the same `COPILOT_PROXY_PORT` for that proxy and every launch. This response also includes the proxy's `version` and `build`, which the launcher compares with its own.
 
 OAuth credentials and the local API key are persisted privately on disk. On Windows, credential files, including their temporary copies, grant access only to you from the moment they are created. A credential file that other users can read or change, such as one written by an older version, is restricted to you when it is read, with a warning; on macOS and Linux with Docker, where the files are mounted read-only, the launcher restricts the auth file before it starts the container. On macOS and Linux, a credential file owned by a user other than you or root is refused, unless the proxy runs as root, as in the Docker container, which reads your files. On Windows the check covers who a file grants access to, not who owns it: a file that another user created and restricted to you passes without a warning, and that user can change its permissions later, so delete any credential file you didn't create. Still keep custom credential paths in a folder only you can write to, not one created directly under `C:\`: there every signed-in user can create files, so another user could place a key file before the proxy creates its own, and would still know the key after it is restricted. If a warning says that other users could change a credential file, delete it unless you are sure of its contents: the proxy then creates a new key, and signing in again creates a new auth file. Model metadata and query results are cached in memory; query logging is disabled by default, but operational/error logs can still be emitted. Prompts go to GitHub Copilot. Hosted search sends the search request, including Claude Code's search prompt, to Copilot's `/responses` endpoint, where the search model runs OpenAI's web search. Provider search sends queries to GitHub's search first and then to configured or fallback providers, unless `WEB_SEARCH_THIRD_PARTY=0` limits it to GitHub's search. Their data handling policies apply. Do not put secrets in queries, publish credential files, or assume that a local proxy means data stays on your machine.
 
@@ -499,9 +499,31 @@ A 504 "Copilot request timed out after 120000ms" means Copilot did not answer wi
 <details>
 <summary><b>Claude Code reports "Connection lost mid-response"</b></summary>
 
-The connection to the proxy closed while a reply was streaming. The proxy log's line for that request says why: `<- client stopped reading` means Claude Code read nothing for `COPILOT_CLIENT_DRAIN_TIMEOUT_MS`, and `<- client disconnected` means the client side closed the connection. A Copilot failure instead logs `Proxy request failed`, and Claude Code reports it as a server error. Earlier versions closed a stream after Claude Code had read nothing for two minutes, logging only `<- failed`.
+The connection to the proxy closed while a reply was streaming. The proxy log's outcome line for that request says why: `<- client stopped reading` means Claude Code read nothing for `COPILOT_CLIENT_DRAIN_TIMEOUT_MS`, and `<- client disconnected` means the client side closed the connection. A Copilot or proxy failure instead logs a `Proxy request failed` line with its cause, and Claude Code reports it as a server error. Earlier versions closed a stream after Claude Code had read nothing for two minutes, logging only `<- failed`.
 
 </details>
+
+<details>
+<summary><b>Finding why a request failed in the proxy log</b></summary>
+
+Each request has an ID, such as `#k3x9qa`, on all of its log lines. The request line shows the model and transport, and the outcome line, such as `<- complete (#k3x9qa, 41213ms)`, the result and duration. A failure adds a line between them that names the status, the error type and where the failure comes from:
+
+- `Proxy request failed (#k3x9qa): 400 invalid_request_error from Copilot (code model_max_prompt_tokens_exceeded, request-id …)`: Copilot rejected the request. The log names Copilot's error code and request ID, but never its message, which can quote your prompt; Claude Code shows the message.
+- `… from the proxy: Copilot request timed out after 120000ms`: the proxy ended the request, for the reason shown.
+- `… from the model catalog: Copilot reports model claude-opus-5.5 as disabled`: the account can't use the model, it isn't in the catalog, or the catalog is unavailable. These requests never reach a model, so they have no request line, and their failure line starts with the time.
+- `… from the client's request: …`: the request can't be sent to Copilot as it is.
+
+A Copilot error in the middle of a reply ends with an outcome such as `<- upstream error: overloaded_error, request-id …`. Other lines written while a request runs also name its ID, such as `search (#k3x9qa): providers …` or a retry warning. Mistakes in a request that the proxy finds before it resolves the model, such as an invalid body, aren't logged; the client gets the error.
+
+</details>
+
+### Updating
+
+A running proxy keeps the code it started with, and the launcher reuses it, so restart the proxy after an update. The proxy prints its version and build when it starts, and the launcher warns when a proxy it reuses runs another build, with the commands to restart it.
+
+- From a clone: run `git pull`, stop the proxy, for example with the `kill` command the launcher printed when it started it, and run `./scripts/launch.sh` again.
+- With npx: `npx github:andyzengmath/claude-code-on-copilot` installs the latest main branch when it has changed, but a proxy that an earlier run started keeps running. Stop it, then launch again.
+- With Docker: rebuild the image and recreate the container with `docker compose up -d --build --force-recreate --no-deps proxy`, from the checkout and with the variables from [Docker](#docker). Without `--build`, Compose recreates the container from the old image, and `restart: always` keeps an old container running across reboots.
 
 ### Upgrading from earlier versions
 
@@ -534,7 +556,7 @@ Earlier versions of this README and of the `/setup-copilot` command used `ANTHRO
 
 </details>
 
-Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request.
+Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request, which share its ID, and the version and build that the proxy prints when it starts. With Docker, run `docker compose logs proxy` from the checkout to see that line.
 
 ## Documentation
 

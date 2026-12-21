@@ -1,8 +1,8 @@
 import { PREFERRED_SEARCH_PROVIDERS, readConfig } from "./config.mjs"
+import { USER_AGENT } from "./version.mjs"
 
 const EXA_URL = "https://mcp.exa.ai/mcp"
 const PARALLEL_URL = "https://search.parallel.ai/mcp"
-const USER_AGENT = "claude-code-copilot-provider/1.0.0"
 
 export class WebSearchError extends Error {
   constructor(message, errorCode = "unavailable") {

@@ -209,6 +209,7 @@ jobs:
             import { createHmac } from "node:crypto";
             import { setTimeout as delay } from "node:timers/promises";
             import { getProxyKey, proxyKeyFilePath } from "./scripts/credentials.mjs";
+            import { BUILD, VERSION } from "./scripts/version.mjs";
             const base = `http://127.0.0.1:${process.env.COPILOT_PROXY_PORT}`;
             const deadline = Date.now() + 60000;
             let healthy = false;
@@ -231,10 +232,12 @@ jobs:
             await unauthorized.arrayBuffer();
             const key = await getProxyKey({ filePath: proxyKeyFilePath(), create: false });
             const nonce = "0123456789abcdef0123456789abcdef";
-            const proven = await fetch(`${base}/health?nonce=${nonce}`, { signal: AbortSignal.timeout(5000) });
-            assert.equal((await proven.json()).key_proof,
+            const proven = await (await fetch(`${base}/health?nonce=${nonce}`, { signal: AbortSignal.timeout(5000) })).json();
+            assert.equal(proven.key_proof,
               createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
               "The container must prove it holds the mounted local key");
+            assert.deepEqual({ version: proven.version, build: proven.build }, { version: VERSION, build: BUILD },
+              "The image must report the version and build of this checkout");
             const invalid = await fetch(`${base}/v1/messages`, {
               method: "POST",
               headers: { "content-type": "application/json", "x-api-key": key },

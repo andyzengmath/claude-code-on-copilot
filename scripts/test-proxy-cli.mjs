@@ -2,14 +2,16 @@ import assert from "node:assert/strict"
 import { execFile, spawn } from "node:child_process"
 import { createHmac, randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import test from "node:test"
 import { getProxyKey, savePrivateJson } from "./credentials.mjs"
+import { misspelledSettings, readConfig } from "./config.mjs"
+import { BUILD, VERSION } from "./version.mjs"
 
 const exec = promisify(execFile)
 const proxyFile = fileURLToPath(new URL("./proxy.mjs", import.meta.url))
@@ -90,6 +92,71 @@ test("normal CLI startup binds loopback and never prints the local key", { timeo
   assert.equal((await fetch(`${base}/v1/models`)).status, 401)
   assert.equal(output.stdout.includes(key), false)
   assert.equal(output.stderr.includes(key), false)
+  // Bug reports and updates need to know which code is running.
+  assert.ok(output.stdout.includes(`proxy ${VERSION} (build ${BUILD}) listening on 127.0.0.1:${port}`), output.stdout)
+})
+
+// One commit has the same build ID as a clone, an npm package and a Docker
+// image, so tests and line endings don't count; any change to the code does.
+test("the version comes from package.json, and the build ID from the runtime scripts only", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "copilot-version-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const source = await readFile(fileURLToPath(new URL("./version.mjs", import.meta.url)), "utf8")
+  async function copy(name, files, packageJson) {
+    const scripts = join(directory, name, "scripts")
+    await mkdir(scripts, { recursive: true })
+    if (packageJson) await writeFile(join(directory, name, "package.json"), JSON.stringify(packageJson))
+    for (const [file, text] of Object.entries({ "version.mjs": source, ...files })) await writeFile(join(scripts, file), text)
+    return import(pathToFileURL(join(scripts, "version.mjs")).href)
+  }
+  const clone = await copy("clone", { "proxy.mjs": "export const a = 1\n", "test-proxy.mjs": "a test\n", "launch.sh": "#!/bin/bash\n" }, { version: "9.8.7-fixture" })
+  assert.equal(clone.VERSION, "9.8.7-fixture")
+  assert.equal(clone.USER_AGENT, "claude-code-copilot-provider/9.8.7-fixture")
+  assert.match(clone.BUILD, /^[0-9a-f]{12}$/)
+  // An image built without package.json, from a Windows checkout with CRLF line endings.
+  const image = await copy("image", { "proxy.mjs": "export const a = 1\r\n" })
+  assert.equal(image.VERSION, "unknown")
+  assert.equal(image.BUILD, clone.BUILD)
+  // Emacs leaves a lock file such as ".#proxy.mjs" next to a script with unsaved changes.
+  const editing = await copy("editing", { "proxy.mjs": "export const a = 1\n", ".#proxy.mjs": "user@host.1234:1700000000" }, { version: "9.8.7-fixture" })
+  assert.equal(editing.BUILD, clone.BUILD)
+  const changed = await copy("changed", { "proxy.mjs": "export const a = 2\n" }, { version: "9.8.7-fixture" })
+  assert.notEqual(changed.BUILD, clone.BUILD)
+})
+
+// A misspelled privacy switch would otherwise leave third-party search on without a word.
+test("startup warns about a misspelled setting and names the setting it resembles", { timeout: 20000 }, async (t) => {
+  const { output } = await startProxy(t, {
+    ...await environment(t), WEB_SEARCH_THIRDPARTY: "0", WEB_SEARCH_PROVIDER: "github", COPILOT_MODEL: "another-tool",
+  })
+  for (let waited = 0; !output.stderr.includes("WEB_SEARCH_THIRDPARTY") && waited < 5000; waited += 20) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.match(output.stderr, /the proxy does not read WEB_SEARCH_THIRDPARTY, so it has no effect; did you mean WEB_SEARCH_THIRD_PARTY\?/)
+  // An alias that is read, and another tool's variable, are not misspellings.
+  assert.doesNotMatch(output.stderr, /WEB_SEARCH_PROVIDER|COPILOT_MODEL/)
+})
+
+test("misspelled settings are named with the setting they resemble, unlike other tools' variables", () => {
+  const warnings = misspelledSettings({
+    WEB_SEARCH_THIRDPARTY: "secret-1", COPILOT_MAX_RETRY: "secret-2", WEB_SEARCH_FOO: "secret-3", COPILOT_TIMEOUT_MS: "secret-4",
+    COPILOT_PROXY_PORT: "18080", WEB_SEARCH_PROVIDER: "exa", COPILOT_MODEL: "x", COPILOT_GITHUB_TOKEN: "x", XAI_API_KEY: "x", E2B_API_KEY: "x",
+  })
+  assert.deepEqual(warnings.map((warning) => /does not read (\w+), so it has no effect; (?:did you mean (\w+)\?|docs\/configuration\.md)/.exec(warning)?.slice(1)), [
+    ["WEB_SEARCH_THIRDPARTY", "WEB_SEARCH_THIRD_PARTY"], ["COPILOT_MAX_RETRY", "COPILOT_MAX_RETRIES"], ["WEB_SEARCH_FOO", undefined],
+    ["COPILOT_TIMEOUT_MS", undefined],
+  ])
+  assert.equal(warnings.some((warning) => warning.includes("secret-")), false)
+  // Windows reads environment names regardless of case.
+  assert.equal(misspelledSettings({ web_search_third_party: "0" }).length, process.platform === "win32" ? 0 : 1)
+})
+
+test("WEB_SEARCH_PROVIDER is read when WEBSEARCH_PROVIDER is not set, and errors name it", () => {
+  assert.equal(readConfig({ WEB_SEARCH_PROVIDER: "exa" }).websearchProvider, "exa")
+  assert.equal(readConfig({ WEBSEARCH_PROVIDER: "github", WEB_SEARCH_PROVIDER: "exa" }).websearchProvider, "github")
+  assert.throws(() => readConfig({ WEB_SEARCH_PROVIDER: "exa", WEB_SEARCH_THIRD_PARTY: "0" }), {
+    message: "WEB_SEARCH_PROVIDER must be github or empty when WEB_SEARCH_THIRD_PARTY=0",
+  })
 })
 
 test("on 127.0.0.1 the proxy also holds [::1], so clients using localhost cannot reach another process", { timeout: 20000 }, async (t) => {

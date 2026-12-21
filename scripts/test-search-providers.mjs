@@ -4,6 +4,7 @@ import { getEventListeners } from "node:events"
 import { createSearchProvider, WebSearchError } from "./search-providers.mjs"
 import { createWebSearchService } from "./search.mjs"
 import { readConfig } from "./config.mjs"
+import { USER_AGENT } from "./version.mjs"
 
 // All traffic is intercepted by an injected fetch; no credentials or network.
 const QUERY = "private query & site:example.org"
@@ -612,7 +613,7 @@ test("GitHub MCP maps the SSE reply and sends the token only as a bearer header"
     accept: "application/json, text/event-stream",
     authorization: `Bearer ${TOKEN}`,
     "content-type": "application/json",
-    "user-agent": "claude-code-copilot-provider/1.0.0",
+    "user-agent": USER_AGENT,
     "x-mcp-readonly": "true",
     "x-mcp-tools": "web_search",
   })
