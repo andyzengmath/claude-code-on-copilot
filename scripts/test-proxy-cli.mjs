@@ -164,15 +164,19 @@ test("the package command runs the proxy, and prints the same local key as the p
 test("without a saved sign-in, startup names the sign-in command for the way the proxy was started", async (t) => {
   const env = await environment(t)
   const typed = "github:andyzengmath/claude-code-on-copilot#fixture"
-  for (const [file, invokedBy, command] of [
-    [proxyFile, "", "node scripts/auth.mjs"],
-    [cliFile, "", "claude-code-on-copilot auth"],
-    [await npxInstall(t, { _npx: { packages: [typed] } }), "npx", `npx ${typed} auth`],
+  const npx = { npm_lifecycle_event: "npx" }
+  for (const [file, invoked, command] of [
+    [proxyFile, {}, "node scripts/auth.mjs"],
+    [cliFile, {}, "claude-code-on-copilot auth"],
+    [await npxInstall(t, { _npx: { packages: [typed] } }), npx, `npx ${typed} auth`],
     // Until the npm release, the bare name would install whichever package registers it.
-    [await npxInstall(t), "npx", "npx github:andyzengmath/claude-code-on-copilot auth"],
+    [await npxInstall(t), npx, "npx github:andyzengmath/claude-code-on-copilot auth"],
+    // The package command's launcher starts the proxy script with the package command's sign-in.
+    [proxyFile, { COPILOT_SIGN_IN_COMMAND: `npx ${typed} auth` }, `npx ${typed} auth`],
   ]) {
-    const failure = await exec(process.execPath, [file], { env: { ...env, npm_lifecycle_event: invokedBy }, timeout: 15000 })
-      .then(() => assert.fail("startup succeeded"), (error) => error)
+    const failure = await exec(process.execPath, [file], {
+      env: { ...env, npm_lifecycle_event: "", COPILOT_SIGN_IN_COMMAND: "", ...invoked }, timeout: 15000,
+    }).then(() => assert.fail("startup succeeded"), (error) => error)
     assert.equal(failure.code, 1)
     assert.ok(failure.stderr.includes(`; run ${command} first`), failure.stderr)
   }

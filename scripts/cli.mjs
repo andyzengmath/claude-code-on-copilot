@@ -65,7 +65,9 @@ async function launch(args) {
   let script = fileURLToPath(new URL("./launch.sh", import.meta.url))
   // The launcher finds its directory with dirname, which needs forward slashes.
   if (process.platform === "win32") script = script.replaceAll("\\", "/")
-  const child = spawn(bash, [script, ...args], { stdio: "inherit" })
+  // The launcher names the sign-in command, and passes it to a proxy it starts.
+  const env = { ...process.env, COPILOT_SIGN_IN_COMMAND: `${self} auth` }
+  const child = spawn(bash, [script, ...args], { stdio: "inherit", env })
   // Ctrl+C and a closed terminal reach the launcher and Claude Code directly.
   process.on("SIGINT", () => {})
   process.on("SIGHUP", () => {})

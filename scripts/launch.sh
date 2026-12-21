@@ -49,7 +49,13 @@ if ! API_KEY="$(node "$SCRIPT_DIR/proxy.mjs" --print-api-key)" || [ -z "$API_KEY
 fi
 if [ ! -f "$COPILOT_AUTH_FILE" ]; then
     echo "✗ Not authenticated. Run authentication first:" >&2
-    printf '  node %q\n' "$SCRIPT_DIR/auth.mjs" >&2
+    # The package command passes its own sign-in command. This script's path
+    # can be an npx cache folder or, through Git Bash, one PowerShell can't use.
+    if [ -n "${COPILOT_SIGN_IN_COMMAND:-}" ]; then
+        printf '  %s\n' "$COPILOT_SIGN_IN_COMMAND" >&2
+    else
+        printf '  node %q\n' "$SCRIPT_DIR/auth.mjs" >&2
+    fi
     exit 1
 fi
 # Older versions wrote the token readable by other users. Compose mounts it
