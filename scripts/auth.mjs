@@ -174,7 +174,8 @@ async function checkCopilotAccess(token, options) {
  * Run the real authentication workflow without CLI side effects.
  * Options permit offline callers/tests to inject fetchImpl, now, sleep, timeoutMs
  * and onDeviceCode. With switchAccount, a new sign-in replaces the saved one
- * even if that still works. Returned statuses never include the access token.
+ * even if that still works. After a device sign-in, `replaced` tells whether it
+ * replaced a saved file. Returned statuses never include the access token.
  */
 export async function authenticate({
   filePath = authFilePath(),
@@ -258,6 +259,9 @@ export async function main({ command, switchAccount = false } = {}) {
     },
   })
   console.log(result.source === "device" ? `Token saved to: ${result.filePath}` : `Token file: ${result.filePath}`)
+  if (result.replaced) {
+    console.log("A proxy already running in Docker keeps the previous sign-in until you recreate it (see README: Switching accounts).")
+  }
   if (result.github.status !== "authenticated") {
     console.error(`Token saved, but GitHub verification is ${result.github.status}: ${result.github.message}`)
     process.exitCode = 1
@@ -279,7 +283,6 @@ export async function main({ command, switchAccount = false } = {}) {
     }
     console.warn("GitHub credentials are saved. Retry later or check your Copilot subscription/access.")
   }
-  if (result.replaced) console.log("A proxy already running in Docker keeps the previous sign-in until you recreate it.")
   if (command) {
     console.log(`\nStart Claude Code through the proxy: ${command} launch`)
   } else {
