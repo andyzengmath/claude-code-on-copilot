@@ -178,6 +178,7 @@ test("without a saved sign-in, startup names the sign-in command for the way the
     // The package command's launcher starts the proxy script with the package command's sign-in.
     [proxyFile, { COPILOT_SIGN_IN_COMMAND: `npx ${typed} auth` }, `npx ${typed} auth`],
   ]) {
+    // Empty, as Compose passes it when unset, the variable leaves the proxy's own command.
     const failure = await exec(process.execPath, [file], {
       env: { ...env, npm_lifecycle_event: "", COPILOT_SIGN_IN_COMMAND: "", ...invoked }, timeout: 15000,
     }).then(() => assert.fail("startup succeeded"), (error) => error)
