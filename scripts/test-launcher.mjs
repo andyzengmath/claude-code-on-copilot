@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { createHmac, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import net from "node:net"
 import { tmpdir } from "node:os"
@@ -63,6 +63,9 @@ async function setup(t, port, key = "launcher-fixture-key") {
     TEST_PROXY_HOOK: pathToFileURL(join(directory, "proxy-hook.mjs")).href,
     TEST_CONTROL_PIPE: process.platform === "win32" ? `\\\\.\\pipe\\copilot-launch-${randomUUID()}` : join(directory, "control.sock"),
     TEST_CONTROL_TOKEN: randomUUID(),
+    // Where the launcher puts the log of a proxy it starts, here instead of the user's folders.
+    LOCALAPPDATA: join(directory, "local app data"),
+    XDG_STATE_HOME: join(directory, "state"),
     // Stale client settings from older instructions must not reach Claude Code.
     ANTHROPIC_API_KEY: "copilot-proxy",
     ANTHROPIC_AUTH_TOKEN: "stale-fixture-auth-token",
@@ -94,6 +97,10 @@ console.log("fixture client finished");
   await writeFile(join(directory, "proxy-hook.mjs"), `
 import net from "node:net";
 globalThis.fetch = async () => { throw new Error("Fixture forbids all upstream API calls"); };
+if (process.env.TEST_PROXY_EXIT) {
+  console.error(process.env.TEST_PROXY_EXIT);
+  process.exit(1);
+}
 const control = net.createServer(socket => {
   socket.once("data", data => {
     if (data.toString() === process.env.TEST_CONTROL_TOKEN) {
@@ -131,7 +138,8 @@ async function launch(t, env, args = [], { trace = false, cli = false } = {}) {
       child.once("error", reject)
       child.once("exit", resolve)
     })
-    return { code, stdout, stderr }
+    // `closed`: when the launcher's output ends, which a process it leaves running can delay.
+    return { code, stdout, stderr, closed }
   } finally { clearTimeout(timer) }
 }
 
@@ -241,6 +249,48 @@ test("launcher Node fallback stays available for other sessions after the initia
   assert.equal(result.code, 0, result.stderr)
   const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })
   assert.equal(response.status, 200)
+})
+
+function proxyLogFolder(env) {
+  return process.platform === "win32" ? join(env.LOCALAPPDATA, "claude-code-copilot") : join(env.XDG_STATE_HOME, "claude-code-on-copilot")
+}
+
+// In the launcher's terminal, the proxy's lines would land in Claude Code's
+// screen, and a command capturing the launcher's output would wait for the proxy.
+test("launcher Node fallback logs to a private file, so the launcher's output ends when the launcher exits", options, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  let timer
+  const closed = await Promise.race([result.closed.then(() => true), new Promise((resolve) => { timer = setTimeout(resolve, 10000, false) })])
+  clearTimeout(timer)
+  assert.equal(closed, true, "the proxy kept the launcher's output open")
+  const folder = proxyLogFolder(env)
+  const log = join(folder, "proxy.log")
+  assert.match(await readFile(log, "utf8"), new RegExp(`listening on 127\\.0\\.0\\.1:${port}\\n`))
+  assert.doesNotMatch(result.stdout + result.stderr, /listening on/)
+  // Git Bash shows C:/..., which PowerShell reads too.
+  assert.ok(result.stdout.includes(`\n  Its log: ${process.platform === "win32" ? log.replaceAll("\\", "/") : log}\n`), result.stdout)
+  if (process.platform !== "win32") {
+    assert.equal((await stat(folder)).mode & 0o777, 0o700)
+    assert.equal((await stat(log)).mode & 0o777, 0o600)
+  }
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })).status, 200)
+})
+
+test("when the proxy it starts fails, the launcher shows what the proxy logged during that start", options, async (t) => {
+  const { env } = await setup(t, await availablePort())
+  const folder = proxyLogFolder(env)
+  await mkdir(folder, { recursive: true, mode: 0o700 })
+  await writeFile(join(folder, "proxy.log"), "an earlier proxy's line\n", { mode: 0o600 })
+  env.TEST_PROXY_EXIT = "fixture proxy startup failure"
+  const result = await launch(t, env)
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /✗ Proxy failed to start[^\n]*\nfixture proxy startup failure\n {2}Its log: /)
+  assert.doesNotMatch(result.stderr, /an earlier proxy's line/)
+  assert.equal(await readFile(join(folder, "proxy.log"), "utf8"), "an earlier proxy's line\nfixture proxy startup failure\n")
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 
 test("launcher shell tracing cannot print the local API key", options, async (t) => {

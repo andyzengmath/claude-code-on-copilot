@@ -260,15 +260,37 @@ else
             exit 1
         fi
         BASE_URL="$DIRECT_BASE_URL"
+        # The proxy outlives the launcher and serves other sessions, so it logs
+        # to a file. In this terminal, its lines would land in Claude Code's
+        # screen, and a command capturing the launcher's output would wait for it.
+        if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] && [ -n "${LOCALAPPDATA:-}" ]; then
+            LOG_DIR="$(cygpath -u "$LOCALAPPDATA")/claude-code-copilot"
+        else
+            LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-code-on-copilot"
+        fi
+        PROXY_LOG="$LOG_DIR/proxy.log"
+        # Private: the log names the models used and, with COPILOT_LOG_SEARCH_QUERIES=1, the searches.
+        if ! (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG"); then
+            echo "✗ Cannot create the proxy's log file $PROXY_LOG." >&2
+            exit 1
+        fi
+        # C:/... works in both Git Bash and PowerShell.
+        LOG_SHOWN="$PROXY_LOG"
+        if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then LOG_SHOWN="$(cygpath -m "$PROXY_LOG")"; fi
+        LOG_START="$(wc -c < "$PROXY_LOG")"
         echo "Starting proxy with Node.js..."
-        node "$SCRIPT_DIR/proxy.mjs" &
+        node "$SCRIPT_DIR/proxy.mjs" < /dev/null >> "$PROXY_LOG" 2>&1 &
         PROXY_PID=$!
         if ! wait_ready; then
             echo "✗ Proxy failed to start or did not become ready within 30 seconds." >&2
+            # What the proxy logged during this attempt says why.
+            tail -c "+$((LOG_START + 1))" "$PROXY_LOG" | tail -n 20 >&2 || true
+            echo "  Its log: $LOG_SHOWN" >&2
             exit 1
         fi
         echo "✓ Proxy started (PID: $PROXY_PID)"
         echo "  It remains available for other sessions. Stop it from Bash with: kill $PROXY_PID"
+        echo "  Its log: $LOG_SHOWN"
         PROXY_PID=""
     fi
 fi

@@ -75,7 +75,7 @@ To sign in through an OAuth app that you or your organization registered instead
 
 </details>
 
-The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy or Docker container. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; stop it with the `kill` command the launcher prints. A proxy the launcher reuses keeps the code and settings it started with; if it runs a different build, for example after an update, the launcher warns and prints how to restart it, as described under [Updating](#updating). Export configuration variables before launching: the launcher doesn't read `.env`.
+The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy or Docker container. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; it writes its log to a file whose path the launcher prints (see [Troubleshooting](#troubleshooting)), and you stop it with the `kill` command the launcher prints. A proxy the launcher reuses keeps the code and settings it started with; if it runs a different build, for example after an update, the launcher warns and prints how to restart it, as described under [Updating](#updating). Export configuration variables before launching: the launcher doesn't read `.env`.
 
 ### Enterprise Managed Users and Microsoft Entra ID
 
@@ -522,6 +522,8 @@ The connection to the proxy closed while a reply was streaming. The proxy log's 
 <details>
 <summary><b>Finding why a request failed in the proxy log</b></summary>
 
+A proxy that the launcher starts with Node.js appends its log to `~/.local/state/claude-code-on-copilot/proxy.log` (under `$XDG_STATE_HOME` when set), or on Windows to `%LOCALAPPDATA%\claude-code-copilot\proxy.log`. The launcher prints the path when it starts the proxy, and only you can read the file. A proxy that you start yourself logs to its terminal, and one in Docker to `docker compose logs proxy`, run from the checkout.
+
 Each request has an ID, such as `#k3x9qa`, on all of its log lines. The request line shows the model and transport, and the outcome line, such as `<- complete (#k3x9qa, 41213ms)`, the result and duration. A failure adds a line between them that names the status, the error type and where the failure comes from:
 
 - `Proxy request failed (#k3x9qa): 400 invalid_request_error from Copilot (code model_max_prompt_tokens_exceeded, request-id …)`: Copilot rejected the request. The log names Copilot's error code and request ID, but never its message, which can quote your prompt; Claude Code shows the message.
@@ -572,7 +574,7 @@ Earlier versions of this README used `ANTHROPIC_API_KEY` (set to `copilot-proxy`
 
 </details>
 
-Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request, which share its ID, and the version and build that the proxy prints when it starts. With Docker, run `docker compose logs proxy` from the checkout to see that line.
+Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request, which share its ID, and the version and build that the proxy prints when it starts. A proxy that the launcher started with Node.js writes them to its log file, which "Finding why a request failed in the proxy log" above locates. With Docker, run `docker compose logs proxy` from the checkout to see that line.
 
 ## Documentation
 
