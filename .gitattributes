@@ -1,0 +1,5 @@
+# Scripts keep LF line endings on every platform: a CRLF shebang or Bash script
+# breaks on macOS and Linux, including in a package packed from a Windows checkout.
+*.mjs text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
