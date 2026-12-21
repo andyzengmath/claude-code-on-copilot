@@ -264,7 +264,7 @@ python3 scripts/desktop-history-sync.py --install  # synchronize every five seco
 python3 scripts/desktop-history-sync.py --status
 ```
 
-The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent. It does not depend on keeping the checkout in place.
+The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent, which runs it with the same `python3` command, so upgrading that Python doesn't stop it. It does not depend on keeping the checkout in place.
 
 Setup pins one subscription account/org namespace and one Gateway namespace. It refuses to guess when identities are ambiguous. To select the pair explicitly, replace the UUID placeholders with the actual metadata directory names:
 

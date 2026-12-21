@@ -480,13 +480,21 @@ class HistorySyncTests(unittest.TestCase):
         def runner(args, **kwargs):
             return subprocess.CompletedProcess(args, 0, "", "")
 
-        sync.install_service(config, home, runner=runner)
+        # Like Homebrew's python3: a link into a versioned directory that upgrades remove.
+        python = self.root / "bin" / "python3"
+        python.parent.mkdir()
+        python.symlink_to(sys.executable)
+        with mock.patch.object(sys, "executable", str(python)):
+            sync.install_service(config, home, runner=runner)
         service_dir = Path(config["state_dir"])
         agent = next((home / "Library/LaunchAgents").glob("*history-sync.plist"))
         data = plistlib.loads(agent.read_bytes())
         self.assertEqual(data["StartInterval"], 5)
+        self.assertEqual(data["ProgramArguments"], [
+            str(python), "-B", str(service_dir / "desktop-history-sync.py"),
+            "--once", "--config", str(service_dir / "config.json"),
+        ])
         self.assertTrue(Path(data["ProgramArguments"][2]).is_file())
-        self.assertEqual(Path(data["ProgramArguments"][-1]).parent, service_dir)
         self.assertEqual(agent.stat().st_mode & 0o777, 0o600)
         installed_config = json.loads((service_dir / "config.json").read_text())
         self.assertEqual(installed_config["left"], str(self.left))

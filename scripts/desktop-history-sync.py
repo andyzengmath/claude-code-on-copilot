@@ -472,7 +472,9 @@ def install_service(config, home, runner=subprocess.run):
     atomic_write(installed, read_bytes(Path(__file__)))
     config_file = directory / "config.json"
     atomic_write(config_file, encode(config))
-    python = str(Path(sys.executable).resolve())
+    # Unresolved, because a link such as /opt/homebrew/bin/python3 outlives the
+    # versioned directory it points to, which an upgrade removes.
+    python = sys.executable
     agent = agent_path(home)
     agent.parent.mkdir(parents=True, exist_ok=True)
     for log in ("sync.log", "sync.err.log"):
