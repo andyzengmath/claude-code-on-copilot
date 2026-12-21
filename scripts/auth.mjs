@@ -9,7 +9,9 @@ import { fileURLToPath } from "node:url"
 import { authFilePath, readAuthToken, savePrivateJson } from "./credentials.mjs"
 import { parseRetryAfterMs } from "./runtime.mjs"
 
-const CLIENT_ID = "Ov23li8tweQw6odWQebz"
+// OpenCode's public OAuth app: this project has none of its own, so GitHub
+// shows "OpenCode" when you authorize the sign-in (see NOTICE.md).
+const OPENCODE_CLIENT_ID = "Ov23li8tweQw6odWQebz"
 const DEVICE_CODE_URL = "https://github.com/login/device/code"
 const ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token"
 const USER_AGENT = "claude-code-copilot-provider/1.0.0"
@@ -70,11 +72,20 @@ async function requestJson(url, init, options, label, { timeoutMs = options.time
   }
 }
 
-function oauthRequest(body) {
+function oauthClientId() {
+  const value = process.env.COPILOT_OAUTH_CLIENT_ID
+  if (!value) return OPENCODE_CLIENT_ID
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(value)) {
+    throw new Error("COPILOT_OAUTH_CLIENT_ID must be a GitHub OAuth app client ID, or unset to use OpenCode's app.")
+  }
+  return value
+}
+
+function oauthRequest(clientId, body) {
   return {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": USER_AGENT },
-    body: JSON.stringify({ client_id: CLIENT_ID, ...body }),
+    body: JSON.stringify({ client_id: clientId, ...body }),
   }
 }
 
@@ -90,7 +101,7 @@ async function pollForToken(device, deadline, options) {
     if (options.now() >= deadline) throw expired()
     let data
     try {
-      data = await requestJson(ACCESS_TOKEN_URL, oauthRequest({
+      data = await requestJson(ACCESS_TOKEN_URL, oauthRequest(options.clientId, {
         device_code: device.device_code,
         grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       }), options, "GitHub authorization polling", {
@@ -185,7 +196,7 @@ export async function authenticate({
   if (!positive(timeoutMs) || timeoutMs > 2147483647) {
     throw new TypeError("Request timeoutMs must be positive and no greater than 2147483647.")
   }
-  const options = { fetchImpl, now, sleep, timeoutMs }
+  const options = { fetchImpl, now, sleep, timeoutMs, clientId: oauthClientId() }
   let token
   try {
     token = await readAuthToken(filePath)
@@ -207,7 +218,7 @@ export async function authenticate({
   }
 
   const startedAt = now()
-  const device = await requestJson(DEVICE_CODE_URL, oauthRequest({ scope: "read:user" }),
+  const device = await requestJson(DEVICE_CODE_URL, oauthRequest(options.clientId, { scope: "read:user" }),
     options, "GitHub device code request")
   if (!device || !positive(device.expires_in) || !positive(device.interval ?? 5) ||
       !["device_code", "user_code", "verification_uri"].every((key) =>

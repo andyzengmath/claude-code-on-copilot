@@ -10,6 +10,7 @@ Export variables before starting Node or the launcher. Compose explicitly maps t
 | `COPILOT_PROXY_PORT` | `18080` | Direct listen / Docker host port; container port stays `18080` |
 | `COPILOT_AUTH_FILE` | `~/.claude-copilot-auth.json` | OAuth credential file; explicit host path required for manual Compose |
 | `COPILOT_PROXY_KEY_FILE` | `~/.claude-copilot-proxy-key.json` | Local key file; explicit host path required for manual Compose |
+| `COPILOT_OAUTH_CLIENT_ID` | `Ov23li8tweQw6odWQebz` | Client ID of the GitHub OAuth app the sign-in authorizes, OpenCode's by default; see [Quick start](../README.md#quick-start). Only the sign-in reads it, so Compose doesn't map it |
 | `COPILOT_TRANSPORT` | `auto` | `auto`, `messages`, or explicit `chat` |
 | `COPILOT_FORWARD_REASONING` | `1` | Legacy Chat reasoning translation only; `0` opts out |
 | `COPILOT_LOG_SEARCH_QUERIES` | `0` | Opt in to query logging with `1` |

@@ -61,7 +61,18 @@ node scripts/auth.mjs    # once: sign in to GitHub with a device code
   <img src="docs/images/terminal.svg" width="100%" alt="Terminal output. node scripts/auth.mjs asks you to open https://github.com/login/device and enter a device code, then saves the token, confirms the GitHub account and reports that the Copilot model catalog is accessible. ./scripts/launch.sh starts the proxy with Node.js, notes that it stays available for other sessions, and starts Claude Code via Copilot.">
 </p>
 
-`scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, guides you through GitHub's device-code flow and stores the OAuth token privately at `~/.claude-copilot-auth.json`, or at `COPILOT_AUTH_FILE` if set.
+`scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, guides you through GitHub's device-code flow and stores the OAuth token privately at `~/.claude-copilot-auth.json`, or at `COPILOT_AUTH_FILE` if set. GitHub's authorization page names **OpenCode**: this project has no OAuth app of its own and signs in through OpenCode's public app.
+
+<details>
+<summary>Why GitHub shows OpenCode, and how to revoke access</summary>
+
+The sign-in uses the device flow of [OpenCode](https://github.com/anomalyco/opencode)'s public OAuth app (client ID `Ov23li8tweQw6odWQebz`), with the `read:user` scope, and the proxy's requests to Copilot identify as VS Code Chat; `COPILOT_EDITOR_VERSION` and `COPILOT_INTEGRATION_ID` change that. So GitHub lists OpenCode among your authorized apps, and an organization's or enterprise's decision to approve, restrict or block OpenCode applies to this proxy too. OpenCode's developers control the app: if they disable it, signing in stops working.
+
+To revoke access, open GitHub's **Settings > Applications > Authorized OAuth Apps**, choose **OpenCode** ([direct link](https://github.com/settings/connections/applications/Ov23li8tweQw6odWQebz)) and click **Revoke**, then delete the auth file. Revoking also signs out OpenCode itself if you use it with the same GitHub account.
+
+To sign in through an OAuth app that you or your organization registered instead, enable device flow in the app's settings and set `COPILOT_OAUTH_CLIENT_ID` to its client ID when you sign in. Copilot doesn't necessarily accept tokens from every app; if it doesn't, the sign-in reports `Copilot not ready`.
+
+</details>
 
 The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy or Docker container. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; stop it with the `kill` command the launcher prints. Export configuration variables before launching: the launcher doesn't read `.env`.
 
@@ -71,7 +82,7 @@ Enterprise Managed User (EMU) accounts, whose usernames end with an underscore a
 
 1. Run `npx github:andyzengmath/claude-code-on-copilot auth`, or `node scripts/auth.mjs` from a clone, and open the displayed URL.
 2. If GitHub asks you to sign in, enter the managed username and choose **Sign in with your identity provider** ([GitHub documentation](https://docs.github.com/enterprise-cloud@latest/authentication/authenticating-with-single-sign-on/authenticating-with-a-managed-user-account)). Your identity provider, such as Microsoft Entra ID, completes the sign-in.
-3. Enter the code and authorize the app. The sign-in then checks that the account can reach Copilot. A managed account gets Copilot only through a Copilot Business or Copilot Enterprise seat from its enterprise; without one, the sign-in reports `Copilot not ready` and the reason.
+3. Enter the code and authorize **OpenCode**, whose public OAuth app the sign-in uses (see [Quick start](#quick-start)). If your enterprise or organization restricts OAuth apps, its policy for OpenCode applies, and an owner may need to approve the app. The sign-in then checks that the account can reach Copilot. A managed account gets Copilot only through a Copilot Business or Copilot Enterprise seat from its enterprise; without one, the sign-in reports `Copilot not ready` and the reason.
 
 If your organization requires a registered device, Microsoft Entra ID may show a device registration or enrollment page instead of signing you in. Sign in from a normal browser window on a registered device; private or incognito windows usually can't pass the device check. If that browser is already signed in to GitHub with another account, sign out of GitHub or use another browser profile first.
 
@@ -381,6 +392,7 @@ Measured on 2026-11-26 with Claude Opus 5.5, the proxy adds no measurable latenc
 
 - The proxy listens on `127.0.0.1` by default, and also holds `[::1]` on the same port. Every route except the health check requires the local API key.
 - Your GitHub sign-in and the local key are kept in private files on your disk.
+- Signing in authorizes OpenCode's public GitHub OAuth app, because this project has none of its own; [Quick start](#quick-start) explains what that means and how to revoke it.
 - Prompts go to GitHub Copilot, and searches go to Copilot or the search providers. A local proxy doesn't mean your data stays on your machine.
 
 <details>

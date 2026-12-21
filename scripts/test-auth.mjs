@@ -653,6 +653,54 @@ test("authentication requests never follow redirects with OAuth grants or author
   assert.equal(run.requests.length, 4)
 })
 
+// Sign-in reads COPILOT_OAUTH_CLIENT_ID from this process's environment.
+function oauthClientIdSetter(t) {
+  const original = process.env.COPILOT_OAUTH_CLIENT_ID
+  const set = (value) => {
+    if (value === undefined) delete process.env.COPILOT_OAUTH_CLIENT_ID
+    else process.env.COPILOT_OAUTH_CLIENT_ID = value
+  }
+  t.after(() => set(original))
+  return set
+}
+
+test("device sign-in uses OpenCode's OAuth app, which the README names, unless COPILOT_OAUTH_CLIENT_ID sets another", async (t) => {
+  const { authenticate } = await authentication()
+  const setClientId = oauthClientIdSetter(t)
+  for (const [setting, expected] of [[undefined, "Ov23li8tweQw6odWQebz"], ["", "Ov23li8tweQw6odWQebz"],
+    ["Iv1.fixture_app-01", "Iv1.fixture_app-01"]]) {
+    setClientId(setting)
+    const { filePath } = await fixture(t)
+    const run = scenario()
+    const clientIds = []
+    await authenticate({
+      filePath, ...run.options,
+      fetchImpl: (url, init) => {
+        if (init.body) clientIds.push(JSON.parse(init.body).client_id)
+        return run.options.fetchImpl(url, init)
+      },
+    })
+    assert.deepEqual(clientIds, [expected, expected], "the device code request and the poll must both use the chosen app")
+  }
+  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8")
+  assert.ok(readme.includes("https://github.com/settings/connections/applications/Ov23li8tweQw6odWQebz"),
+    "the README must link to the page where users revoke the app the sign-in uses")
+})
+
+test("an invalid COPILOT_OAUTH_CLIENT_ID stops sign-in with a clear message before any request", async (t) => {
+  const { authenticate } = await authentication()
+  const setClientId = oauthClientIdSetter(t)
+  const { filePath } = await fixture(t)
+  for (const value of ["fixture app", "fixture/app", "fixture\napp", "x".repeat(65)]) {
+    setClientId(value)
+    const run = scenario()
+    await assert.rejects(authenticate({ filePath, ...run.options }), (error) =>
+      /^COPILOT_OAUTH_CLIENT_ID must be a GitHub OAuth app client ID/.test(error.message) && !error.message.includes(value))
+    assert.equal(run.requests.length, 0)
+  }
+  assert.equal(existsSync(filePath), false)
+})
+
 test("stored credentials reject values that cannot safely round-trip through HTTP headers and key output", async (t) => {
   const { readAuthToken, getProxyKey } = await credentials()
   const { filePath } = await fixture(t)
