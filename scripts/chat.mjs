@@ -201,10 +201,11 @@ export function buildChatRequest(request, { model = request?.model, modelInfo = 
       result[key] = request[key]
     }
   }
+  // A Chat "stop" finish does not say whether a stop sequence matched, so a
+  // reply could never report Anthropic's stop_reason "stop_sequence".
   if (request.stop_sequences !== undefined) {
-    if (!Array.isArray(request.stop_sequences) || request.stop_sequences.length > 4 ||
-        request.stop_sequences.some((stop) => !present(stop))) failRequest("Legacy Chat supports at most four nonempty stop sequences")
-    result.stop = request.stop_sequences
+    if (!Array.isArray(request.stop_sequences)) failRequest("stop_sequences must be an array")
+    if (request.stop_sequences.length) failRequest("Legacy Chat cannot report which stop sequence matched")
   }
   if (request.tools !== undefined) result.tools = translateTools(request.tools)
   if (request.tool_choice !== undefined) {
@@ -270,10 +271,12 @@ function validateFinish(reason, toolCount) {
 }
 
 function toolInput(args, { complete = false } = {}) {
+  // A call that never sent arguments is malformed, not a call without them.
+  if (args === undefined) failUpstream("Chat tool call ended without sending its arguments")
   if (typeof args !== "string") failUpstream("Chat tool arguments must be a JSON object string")
-  // Copilot streams an empty argument string for a tool called without
-  // arguments. That is a complete call only when the stream finished with
-  // tool_calls; after a length cut it is a truncated one.
+  // Copilot streams one empty argument fragment for a tool called without
+  // arguments. An empty string is a complete call only when the turn finished
+  // with tool_calls; after a length cut it is a truncated one.
   if (args === "" && complete) return {}
   let input
   try { input = JSON.parse(args) } catch { failUpstream("Chat tool arguments contain malformed JSON") }
@@ -372,7 +375,8 @@ export function translateResponseToAnthropic(response, model) {
       toolHeader(tool)
       if (ids.has(tool.id)) failUpstream("Chat tool call IDs must be unique")
       ids.add(tool.id)
-      content.push({ type: "tool_use", id: tool.id, name: tool.function.name, input: toolInput(tool.function.arguments) })
+      content.push({ type: "tool_use", id: tool.id, name: tool.function.name,
+        input: toolInput(tool.function.arguments, { complete: choice.finish_reason === "tool_calls" }) })
     }
   }
   // A split turn is truncated if any part is; otherwise every part shares one
@@ -484,7 +488,9 @@ export function createStreamTranslator(model, res) {
         if (ids.has(tool.id)) failUpstream("Chat streaming tool call IDs must be unique")
         ids.add(tool.id)
         closeText()
-        buffer = { index: nextIndex++, id: tool.id, name: tool.function.name, arguments: "" }
+        // `arguments` stays unset until the call sends a fragment, so a
+        // header-only call is not taken for a call without arguments.
+        buffer = { index: nextIndex++, id: tool.id, name: tool.function.name }
         tools.set(tool.index, buffer)
         send("content_block_start", { index: buffer.index,
           content_block: { type: "tool_use", id: buffer.id, name: buffer.name, input: {} },
@@ -501,7 +507,7 @@ export function createStreamTranslator(model, res) {
       const args = tool.function?.arguments
       if (args !== undefined) {
         if (typeof args !== "string") failUpstream("Chat streaming tool arguments must be JSON string fragments")
-        buffer.arguments += args
+        buffer.arguments = (buffer.arguments ?? "") + args
         if (args) send("content_block_delta", { index: buffer.index, delta: { type: "input_json_delta", partial_json: args } })
       }
     }

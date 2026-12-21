@@ -78,7 +78,7 @@ Export variables before starting Node or the launcher. Compose explicitly maps t
 | `messages` | Explicitly selects native Messages; the upstream must support the requested model and features. |
 | `chat` | Explicit legacy Chat Completions translation; rejects unsupported semantic features instead of dropping them. |
 
-Native mode preserves Anthropic headers and body fields such as thinking, budgets, cache controls, documents, and `output_config`, subject to what the actual upstream supports. It cannot turn a provider-scoped `file_id` into a file accessible to another provider. A forwarded field is not a guarantee of upstream support. Chat mode is intentionally narrower; `COPILOT_FORWARD_REASONING=0` disables only legacy Chat reasoning translation and never overrides native payloads.
+Native mode preserves Anthropic headers and body fields such as thinking, budgets, cache controls, documents, and `output_config`, subject to what the actual upstream supports. It cannot turn a provider-scoped `file_id` into a file accessible to another provider. A forwarded field is not a guarantee of upstream support. Chat mode is intentionally narrower. For example, it rejects a non-empty `stop_sequences` with HTTP 400: a Chat completion does not say whether a stop sequence ended it, so the reply could not report the `stop_sequence` stop reason and matched sequence that Messages clients read. `COPILOT_FORWARD_REASONING=0` disables only legacy Chat reasoning translation and never overrides native payloads.
 
 There is **no inference replay between transports**, including after upstream errors. Change transports explicitly when needed, and use a compatible model identifier from the catalog.
 
