@@ -129,6 +129,12 @@ function beginStream(res, upstreamHeaders = {}) {
   res.flushHeaders()
 }
 
+// The HTTP status each Anthropic error type stands for.
+const errorStatus = {
+  invalid_request_error: 400, authentication_error: 401, permission_error: 403, not_found_error: 404,
+  request_too_large: 413, rate_limit_error: 429, api_error: 500, overloaded_error: 529,
+}
+
 async function nativeMessage(upstream, onEvent, config) {
   if (!upstream.response.headers.get("content-type")?.includes("text/event-stream")) {
     throw new ProxyError(502, "Copilot returned a non-SSE payload for a streaming request")
@@ -142,7 +148,12 @@ async function nativeMessage(upstream, onEvent, config) {
     return done
   }, config.maxEventBytes)
   if (state.error) {
-    const error = new ProxyError(502, state.error.error?.message ?? "Copilot stream failed", state.error.error?.type ?? "api_error")
+    // Without an event relay the client is not streaming and has been sent
+    // nothing, so it gets the status of the error's type, or 502 for a type
+    // not listed. A streaming client gets the error in its stream.
+    const type = state.error.error?.type
+    const status = !onEvent && Object.hasOwn(errorStatus, type) ? errorStatus[type] : 502
+    const error = new ProxyError(status, state.error.error?.message ?? "Copilot stream failed", type ?? "api_error")
     error.envelope = state.error.type === "error" ? state.error : undefined
     throw error
   }

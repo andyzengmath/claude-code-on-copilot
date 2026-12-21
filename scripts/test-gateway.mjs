@@ -1916,6 +1916,32 @@ for (const [name, frames] of [
   })
 }
 
+// Search emulation streams its generations even for a client that is not streaming.
+test("an error event in a search generation gives a JSON client the status of its type", async (t) => {
+  for (const [type, status] of [
+    ["overloaded_error", 529], ["rate_limit_error", 429], ["invalid_request_error", 400], ["api_error", 500],
+    ["unlisted_error", 502], ["authentication_error", 401],
+  ]) {
+    const envelope = { type: "error", error: { type, message: "Fixture failure" }, request_id: "req_inner" }
+    const frames = event("message_start", { type: "message_start", message: { ...message(), content: [], stop_reason: null } }) + event("error", envelope)
+    const f = await fixture(t, () => streamResponse(frames), {
+      config: { webSearchMode: "providers" }, searchProvider: async () => assert.fail("no search without a complete generation"),
+    })
+    const response = await f.request(nestedWebSearch({ stream: false }))
+    const body = await response.json()
+    if (status === 401) {
+      // As for an HTTP 401 from Copilot: only the local key gets a 401, so this is a rejected sign-in.
+      assert.deepEqual([response.status, response.headers.get("x-should-retry")], [502, "false"])
+    } else {
+      assert.equal(response.status, status, type)
+      assert.deepEqual(body, envelope, type)
+    }
+    // A streaming client gets the event itself, whatever its type.
+    const events = parsedEvents(await (await f.request(nestedWebSearch())).text())
+    assert.deepEqual(events.at(-1), envelope, `${type} streamed`)
+  }
+})
+
 test("a chat stream that ends without finishing reports an error, never a finished message", async (t) => {
   const frames = `data: ${JSON.stringify({ choices: [{ delta: { content: "partial" } }] })}\n\n`
   const f = await fixture(t, () => streamResponse(frames), { config: { transport: "chat" } })
