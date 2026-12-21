@@ -901,11 +901,10 @@ test("a temporary catalog outage permits bounded stale data but never indefinite
 test("a catalog failure with nothing cached reaches every route with Copilot's retry headers and the error type for its status", async (t) => {
   let now = Date.now()
   t.mock.method(Date, "now", () => now)
-  // The failure is reused until its Retry-After has passed, for at most a minute, or for a second without one.
-  for (const [status, type, headers, reusedMs] of [
-    [429, "rate_limit_error", { "retry-after": "20", "x-should-retry": "false" }, 20000],
-    [503, "overloaded_error", { "retry-after": "3600" }, 60000],
-    [529, "overloaded_error", {}, 1000],
+  for (const [status, type, headers] of [
+    [429, "rate_limit_error", { "retry-after": "20", "x-should-retry": "false" }],
+    [503, "overloaded_error", { "retry-after": "3600" }],
+    [529, "overloaded_error", {}],
   ]) {
     let discoveries = 0
     const f = await fixture(t, () => assert.fail("no inference without a catalog"), {
@@ -919,6 +918,8 @@ test("a catalog failure with nothing cached reaches every route with Copilot's r
       ["inference", () => f.request()],
       ["token counting", () => f.request({}, "/v1/messages/count_tokens")],
     ]) {
+      // A minute later, the failure before is no longer reused.
+      now += 60000
       const name = `${status} for ${route}`
       const response = await send()
       assert.equal(response.status, status, name)
@@ -927,13 +928,39 @@ test("a catalog failure with nothing cached reaches every route with Copilot's r
       assert.equal(response.headers.get("request-id"), "req_catalog", name)
       assert.deepEqual(await response.json(), { type: "error", error: { type, message: `Copilot model discovery returned HTTP ${status}` } }, name)
     }
-    assert.equal(discoveries, 1, `${status}: one catalog request`)
-    now += reusedMs - 1
-    assert.equal((await f.request()).status, status)
-    assert.equal(discoveries, 1, `${status}: reused until its Retry-After has passed`)
-    now += 1
-    assert.equal((await f.request()).status, status)
-    assert.equal(discoveries, 2, `${status}: asked again after its Retry-After`)
+    assert.equal(discoveries, 3, `${status}: one catalog request per route`)
+  }
+})
+
+// The failure is reused until its Retry-After has passed, for at most a minute,
+// or for a second without one. Only the request that received it gets Copilot's Retry-After.
+test("a reused catalog failure says how long until the proxy asks Copilot again", async (t) => {
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  for (const [headers, steps] of [
+    // [ms after the failure, the retry-after a request gets, catalog requests so far]
+    [{ "retry-after": "20" }, [[0, "20", 1], [0, "20", 1], [19000, "1", 1], [19999, "1", 1], [20000, "20", 2]]],
+    [{ "retry-after": "3600" }, [[0, "3600", 1], [0, "60", 1], [30000, "30", 1], [59999, "1", 1], [60000, "3600", 2]]],
+    [{}, [[0, null, 1], [999, null, 1], [1000, null, 2]]],
+  ]) {
+    let discoveries = 0
+    const f = await fixture(t, () => assert.fail("no inference without a catalog"), {
+      catalog: () => {
+        discoveries++
+        return Response.json({ message: "busy" }, { status: 429, headers: { ...headers, "x-should-retry": "false", "request-id": "req_catalog" } })
+      },
+    })
+    const failedAt = now
+    for (const [elapsed, retryAfter, requests] of steps) {
+      now = failedAt + elapsed
+      const name = `Retry-After ${headers["retry-after"] ?? "none"}, ${elapsed} ms later`
+      const response = await f.request()
+      assert.equal(response.status, 429, name)
+      assert.equal(response.headers.get("retry-after"), retryAfter, name)
+      assert.equal(response.headers.get("x-should-retry"), "false", name)
+      assert.equal(response.headers.get("request-id"), "req_catalog", name)
+      assert.equal(discoveries, requests, name)
+    }
   }
 })
 

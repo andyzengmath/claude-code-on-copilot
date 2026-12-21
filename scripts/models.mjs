@@ -100,6 +100,16 @@ export function forwardedBeta(value) {
   return kept.length ? kept.join(",") : undefined
 }
 
+// A failure reused from the cache says how long remains until the proxy asks
+// Copilot again, as the shared cooldown does for the requests it holds back.
+// Only the requests that received the failure get Copilot's Retry-After.
+function reusedFailure({ error, retryAt }) {
+  if (error.headers?.["retry-after"] === undefined) return error
+  return new ProxyError(error.status, error.message, error.type, {
+    ...error.headers, "retry-after": String(Math.max(1, Math.ceil((retryAt - Date.now()) / 1000))),
+  })
+}
+
 export function createModelCatalog({ fetchImpl, baseUrl, config, logger }) {
   const cache = new Map()
   const flights = createSharedTasks()
@@ -111,7 +121,7 @@ export function createModelCatalog({ fetchImpl, baseUrl, config, logger }) {
     if (cached?.models && age < config.modelCacheTtlMs) return cached.models
     if (cached?.error && Date.now() < cached.retryAt) {
       if (cached.models && age < config.modelCacheTtlMs + config.modelCacheMaxStaleMs) return cached.models
-      throw cached.error
+      throw reusedFailure(cached)
     }
     return flights.run(key, signal, async (sharedSignal) => {
       let upstream
