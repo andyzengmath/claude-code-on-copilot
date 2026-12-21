@@ -480,7 +480,7 @@ Inspect authenticated `/v1/models`, select an available identifier, and check th
 
 Inspect the returned error and `Retry-After`, reduce parallelism, or adjust documented bounds. Raising retries cannot safely repair ambiguous network failures. "Copilot is cooling down" means Copilot recently answered another request with a 429 or 503 and a `Retry-After`; the proxy holds requests back for that time, at most a minute.
 
-A 504 "Copilot request timed out after 120000ms" means Copilot did not answer within `COPILOT_REQUEST_TIMEOUT_MS`. The proxy then sends later requests over a new connection, so Claude Code's retry normally succeeds. On Node 26, earlier versions kept using a connection that had stopped answering, and every request timed out until the proxy was restarted.
+A 504 "Copilot request timed out after 120000ms" means Copilot did not answer within `COPILOT_REQUEST_TIMEOUT_MS`. The proxy then logs `Copilot did not answer in time; new requests use a new connection` and sends later requests over a new connection, so Claude Code's retry normally succeeds. On Node 26, earlier versions kept using a connection that had stopped answering, and every request timed out until the proxy was restarted. When Node.js reaches Copilot through an HTTP proxy (`NODE_USE_ENV_PROXY=1` with `HTTPS_PROXY`), or through another global dispatcher with settings of its own, the proxy keeps that dispatcher and cannot open new connections. It then logs, once, `Copilot did not answer in time; the configured dispatcher (EnvHttpProxyAgent) is kept, so restart the proxy if requests keep timing out` instead.
 
 </details>
 
@@ -535,13 +535,19 @@ Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copi
 
 Issues and pull requests are welcome.
 
-Run all suites using Node's built-in test runner on Node.js 22+:
+Run the main suites with Node's built-in test runner on Node.js 22+:
 
 ```bash
 npm test
 ```
 
-No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows without installing Claude Code, plus an isolated Ubuntu Docker smoke test with fixture credentials.
+The macOS history sync has its own tests. They need Python 3.9 or later and Unix file locks (`fcntl`), so they run on macOS and Linux but not on Windows:
+
+```bash
+npm run test:desktop-history
+```
+
+No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. On a Mac with Homebrew's bash, set `COPILOT_TEST_BASH=/bin/bash` to test Apple's bash 3.2, as CI does. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows, and on Node.js 22 on macOS, without installing Claude Code. It also runs the history-sync tests on macOS with the runner's Python 3 and Apple's `/usr/bin/python3`, and on Linux with Python 3.9. An isolated Docker smoke test with fixture credentials runs on Ubuntu.
 
 To release, run `npm publish` from a clone, logged in to npm with `npm login --registry https://registry.npmjs.org/`; for each release after the first, raise `version` in `package.json` first. `npm publish` runs `npm test` before uploading, and `publishConfig` sends the package to registry.npmjs.org even when your npm uses another registry.
 

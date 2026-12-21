@@ -252,9 +252,12 @@ export async function writeResponse(res, data, { signal, timeoutMs = 120000 } = 
 // given settings of its own, such as a CA, a factory or interceptors from
 // compose(), or any other dispatcher, such as a proxy agent, is kept, since a
 // new Agent would not copy them.
+function nodeDispatcher() {
+  return globalThis[Symbol.for(Number.parseInt(process.versions.undici, 10) >= 8 ? "undici.globalDispatcher.2" : "undici.globalDispatcher.1")]
+}
+
 function nodeAgentClass() {
-  const symbol = Number.parseInt(process.versions.undici, 10) >= 8 ? "undici.globalDispatcher.2" : "undici.globalDispatcher.1"
-  const dispatcher = globalThis[Symbol.for(symbol)]
+  const dispatcher = nodeDispatcher()
   const Agent = dispatcher?.constructor
   if (Agent?.name !== "Agent" || types.isProxy(dispatcher) || Object.getPrototypeOf(dispatcher) !== Agent.prototype ||
     dispatcher.dispatch !== Agent.prototype.dispatch || typeof Agent.prototype.close !== "function") return null
@@ -281,9 +284,11 @@ function nodeAgentClass() {
 // with every other fetch in the process, so it is left open.
 export function createUpstreamConnections(fetchImpl, {
   logger = console, agentClass = fetchImpl === globalThis.fetch ? nodeAgentClass : () => null,
+  globalDispatcher = fetchImpl === globalThis.fetch ? nodeDispatcher : () => null,
 } = {}) {
   let current = null
   let closed = false
+  const reported = new Set()
   function renew(stalled) {
     if (closed || stalled !== current) return
     const Agent = agentClass()
@@ -292,7 +297,17 @@ export function createUpstreamConnections(fetchImpl, {
     // instead of a stalled pool of this proxy's own.
     current = Agent ? new Agent() : null
     stalled?.close().catch(() => {})
-    if (Agent) logger.warn("Copilot did not answer in time; new requests use a new connection")
+    if (Agent) {
+      logger.warn("Copilot did not answer in time; new requests use a new connection")
+      return
+    }
+    // The proxy cannot move requests off a kept dispatcher's stuck connection,
+    // so it says so, once for each dispatcher.
+    const kept = globalDispatcher()
+    if (!kept || reported.has(kept)) return
+    reported.add(kept)
+    const name = kept.constructor?.name
+    logger.warn(`Copilot did not answer in time; the configured dispatcher${name ? ` (${name})` : ""} is kept, so restart the proxy if requests keep timing out`)
   }
   return {
     fetch(url, init = {}) {

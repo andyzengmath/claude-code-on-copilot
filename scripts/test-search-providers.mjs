@@ -794,6 +794,16 @@ test("cancellation during the GitHub request rejects with the caller reason and 
   assert.equal(getEventListeners(controller.signal, "abort").length, 0)
 })
 
+test("a GitHub search timeout marks the Copilot connection it shares as stalled, and an Exa timeout does not", { timeout: 2000 }, async () => {
+  const { search, calls, warnings } = githubHarness((call) => ["github", "exa"].includes(call.name) ? new Promise(() => {}) : unavailable(),
+    { searchTimeoutMs: 15 })
+  await assertUnavailable(search(QUERY, { token: TOKEN }))
+  const [github, exa] = ["github", "exa"].map((name) => calls.find((call) => call.name === name).signal.reason)
+  assert.deepEqual([github.message, github.upstreamStalled], ["request timed out", true])
+  assert.deepEqual([exa.message, exa.upstreamStalled], ["request timed out", undefined])
+  assert.match(warnings[0], /GitHub search failed: request timed out/)
+})
+
 test("results the domain lists exclude do not end the fallback chain", async () => {
   const { search: provider, calls } = githubHarness((call) => call.name === "github"
     ? ghSse(ghPayload([ghItem({ url: "https://wrong.test/page" })]))
