@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto"
-import { createSharedTasks, openResponse, ProxyError } from "./runtime.mjs"
+import { USER_AGENT } from "./version.mjs"
+import { createSharedTasks, openResponse, parseRetryAfterMs, ProxyError } from "./runtime.mjs"
+import { errorType, maxSharedCooldownMs, responseHeaders } from "./upstream.mjs"
 
 export function mapModel(model) {
   const match = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:[.-](\d{1,2}))?(?:-(?:\d{8}|latest))?$/.exec(model)
@@ -19,7 +21,7 @@ export function copilotHeaders(token, config, incoming = {}) {
   const headers = {
     authorization: `Bearer ${token}`,
     "content-type": "application/json",
-    "user-agent": "claude-code-copilot-provider/1.0.0",
+    "user-agent": USER_AGENT,
     "editor-version": config.editorVersion,
     "copilot-integration-id": config.integrationId,
     "openai-intent": "conversation-edits",
@@ -99,6 +101,16 @@ export function forwardedBeta(value) {
   return kept.length ? kept.join(",") : undefined
 }
 
+// A failure reused from the cache says how long remains until the proxy asks
+// Copilot again, as the shared cooldown does for the requests it holds back.
+// Only the requests that received the failure get Copilot's Retry-After.
+function reusedFailure({ error, retryAt }) {
+  if (error.headers?.["retry-after"] === undefined) return error
+  return new ProxyError(error.status, error.message, error.type, {
+    ...error.headers, "retry-after": String(Math.max(1, Math.ceil((retryAt - Date.now()) / 1000))),
+  })
+}
+
 export function createModelCatalog({ fetchImpl, baseUrl, config, logger }) {
   const cache = new Map()
   const flights = createSharedTasks()
@@ -110,7 +122,7 @@ export function createModelCatalog({ fetchImpl, baseUrl, config, logger }) {
     if (cached?.models && age < config.modelCacheTtlMs) return cached.models
     if (cached?.error && Date.now() < cached.retryAt) {
       if (cached.models && age < config.modelCacheTtlMs + config.modelCacheMaxStaleMs) return cached.models
-      throw cached.error
+      throw reusedFailure(cached)
     }
     return flights.run(key, signal, async (sharedSignal) => {
       let upstream
@@ -123,8 +135,8 @@ export function createModelCatalog({ fetchImpl, baseUrl, config, logger }) {
         })
         if (!upstream.response.ok) {
           const status = upstream.response.status
-          throw new ProxyError(status, `Copilot model discovery returned HTTP ${status}`,
-            status === 401 ? "authentication_error" : status === 403 ? "permission_error" : "api_error")
+          throw new ProxyError(status, `Copilot model discovery returned HTTP ${status}`, errorType(status),
+            responseHeaders(upstream.response.headers))
         }
         const text = await upstream.text()
         let data
@@ -143,7 +155,12 @@ export function createModelCatalog({ fetchImpl, baseUrl, config, logger }) {
           cache.delete(key)
           throw error
         }
-        const entry = { ...cached, at: cached?.at ?? 0, error, retryAt: Date.now() + 1000 }
+        // Reuse the failure until Copilot's Retry-After has passed, for at most
+        // a minute as for the shared cooldown, and at least the second it is
+        // reused without one.
+        const hint = parseRetryAfterMs(error.headers?.["retry-after"])
+        const wait = hint === null ? 1000 : Math.max(1000, Math.min(hint, maxSharedCooldownMs))
+        const entry = { ...cached, at: cached?.at ?? 0, error, retryAt: Date.now() + wait }
         cache.set(key, entry)
         while (cache.size > 4) cache.delete(cache.keys().next().value)
         if (cached?.models && Date.now() - cached.at < config.modelCacheTtlMs + config.modelCacheMaxStaleMs) {

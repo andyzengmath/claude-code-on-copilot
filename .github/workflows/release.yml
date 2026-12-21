@@ -1,0 +1,70 @@
+name: Release
+
+# Publishes to npm when a v* tag is pushed: once the tag is checked and the full
+# test workflow passes, the npm environment waits for the maintainer's approval.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The full history shows which commits main pointed to.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check that the tag names the package version and a commit main pointed to
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in package.json; tag v$version instead."
+            exit 1
+          fi
+          # A guard against mistakes, such as tagging a commit from a pull
+          # request's branch. Approving the npm deployment reviews the release.
+          if ! git rev-list --first-parent origin/main | grep -qx "$(git rev-parse HEAD)"; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't name a commit that main pointed to; tag main after merging."
+            exit 1
+          fi
+
+  test:
+    needs: check-tag
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Waits until the maintainer approves the deployment.
+    environment: npm
+    permissions:
+      contents: read
+      # npm trusted publishing exchanges this job's OIDC token for a short-lived
+      # publish token, and signs the provenance statement with it.
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Use npm 11.5.1 or later, which trusted publishing requires
+        run: |
+          if ! node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number)
+            process.exit(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))) ? 0 : 1)
+          ' "$(npm --version)"; then
+            npm install -g npm@^11.5.1
+          fi
+          npm --version
+      - name: Publish with provenance
+        # The test job already ran the suite; prepublishOnly guards local publishing.
+        run: npm publish --provenance --access public --ignore-scripts

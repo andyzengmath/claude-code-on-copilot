@@ -62,9 +62,20 @@ node scripts/auth.mjs    # once: sign in to GitHub with a device code
   <img src="docs/images/terminal.svg" width="100%" alt="Terminal output. node scripts/auth.mjs asks you to open https://github.com/login/device and enter a device code, then saves the token, confirms the GitHub account and reports that the Copilot model catalog is accessible. ./scripts/launch.sh starts the proxy with Node.js, notes that it stays available for other sessions, and starts Claude Code via Copilot.">
 </p>
 
-`scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, guides you through GitHub's device-code flow and stores the OAuth token privately at `~/.claude-copilot-auth.json`, or at `COPILOT_AUTH_FILE` if set.
+`scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, guides you through GitHub's device-code flow and stores the OAuth token privately at `~/.claude-copilot-auth.json`, or at `COPILOT_AUTH_FILE` if set. GitHub's authorization page names **OpenCode**: this project has no OAuth app of its own and signs in through OpenCode's public app.
 
-The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy or Docker container. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; stop it with the `kill` command the launcher prints. Export configuration variables before launching: the launcher doesn't read `.env`.
+<details>
+<summary>Why GitHub shows OpenCode, and how to revoke access</summary>
+
+The sign-in uses the device flow of [OpenCode](https://github.com/anomalyco/opencode)'s public OAuth app (client ID `Ov23li8tweQw6odWQebz`), with the `read:user` scope, and the proxy's requests to Copilot identify as VS Code Chat; `COPILOT_EDITOR_VERSION` and `COPILOT_INTEGRATION_ID` change that. So GitHub lists OpenCode among your authorized apps, and an organization's or enterprise's decision to approve, restrict or block OpenCode applies to this proxy too. OpenCode's developers control the app: if they disable it, signing in stops working.
+
+To revoke access, open GitHub's **Settings > Applications > Authorized OAuth Apps**, choose **OpenCode** ([direct link](https://github.com/settings/connections/applications/Ov23li8tweQw6odWQebz)) and click **Revoke**, then delete the auth file. Revoking also signs out OpenCode itself if you use it with the same GitHub account.
+
+To sign in through an OAuth app that you or your organization registered instead, enable device flow in the app's settings and set `COPILOT_OAUTH_CLIENT_ID` to its client ID when you sign in. The auth file records which app issued the sign-in. When that isn't the configured app, which is OpenCode's while the variable is unset, signing in asks you to authorize the configured app and replaces the saved sign-in only after you do; the proxy uses whichever sign-in is saved. To go back, unset `COPILOT_OAUTH_CLIENT_ID` and sign in again. Copilot doesn't necessarily accept tokens from every app; if it doesn't, the sign-in reports `Copilot not ready`.
+
+</details>
+
+The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy or Docker container. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; stop it with the `kill` command the launcher prints. A proxy the launcher reuses keeps the code and settings it started with; if it runs a different build, for example after an update, the launcher warns and prints how to restart it, as described under [Updating](#updating). Export configuration variables before launching: the launcher doesn't read `.env`.
 
 ### Enterprise Managed Users and Microsoft Entra ID
 
@@ -72,7 +83,7 @@ Enterprise Managed User (EMU) accounts, whose usernames end with an underscore a
 
 1. Run `npx github:andyzengmath/claude-code-on-copilot auth`, or `node scripts/auth.mjs` from a clone, and open the displayed URL.
 2. If GitHub asks you to sign in, enter the managed username and choose **Sign in with your identity provider** ([GitHub documentation](https://docs.github.com/enterprise-cloud@latest/authentication/authenticating-with-single-sign-on/authenticating-with-a-managed-user-account)). Your identity provider, such as Microsoft Entra ID, completes the sign-in.
-3. Enter the code and authorize the app. The sign-in then checks that the account can reach Copilot. A managed account gets Copilot only through a Copilot Business or Copilot Enterprise seat from its enterprise; without one, the sign-in reports `Copilot not ready` and the reason.
+3. Enter the code and authorize **OpenCode**, whose public OAuth app the sign-in uses (see [Quick start](#quick-start)). If your enterprise or organization restricts OAuth apps, its policy for OpenCode applies, and an owner may need to approve the app. The sign-in then checks that the account can reach Copilot. A managed account gets Copilot only through a Copilot Business or Copilot Enterprise seat from its enterprise; without one, the sign-in reports `Copilot not ready` and the reason.
 
 If your organization requires a registered device, Microsoft Entra ID may show a device registration or enrollment page instead of signing you in. Sign in from a normal browser window on a registered device; private or incognito windows usually can't pass the device check. If that browser is already signed in to GitHub with another account, sign out of GitHub or use another browser profile first.
 
@@ -200,7 +211,7 @@ Use absolute host paths for custom credential files. Compose requires both path 
 
 Inside the container the proxy listens on `0.0.0.0:18080`, but Compose publishes **only** `127.0.0.1:${COPILOT_PROXY_PORT:-18080}`. `COPILOT_PROXY_HOST` only controls direct Node mode, not container publishing. `restart: always` keeps the proxy available when Docker restarts. The container has a read-only root filesystem and `no-new-privileges`, and drops every capability except `DAC_OVERRIDE`, which lets it read the credential files that your user owns.
 
-Compose reads `.env` for explicitly mapped configuration, including provider API keys. Direct Node mode and the launcher use exported shell variables; when using the launcher, export port and credential paths there too. `.env*` and the default credential filenames are Git-ignored; keep custom credential files outside the checkout. The Docker context allowlist excludes these secrets. After changing configuration or replacing a mounted credential file, recreate **only this service** with `docker compose up -d --force-recreate --no-deps proxy`.
+Compose reads `.env` for explicitly mapped configuration, including provider API keys. Direct Node mode and the launcher use exported shell variables; when using the launcher, export port and credential paths there too. `.env*` and the default credential filenames are Git-ignored; keep custom credential files outside the checkout. The Docker context allowlist excludes these secrets. After changing configuration or replacing a mounted credential file, recreate **only this service** with `docker compose up -d --build --force-recreate --no-deps proxy`.
 
 </details>
 
@@ -272,25 +283,27 @@ The optional history synchronizer makes local **Code** sessions available in bot
 
 ##### One-time setup
 
-Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing. From this checkout:
+Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing:
 
 ```bash
-python3 scripts/desktop-history-sync.py --dry-run  # preview
-python3 scripts/desktop-history-sync.py --install  # synchronize every five seconds
-python3 scripts/desktop-history-sync.py --status
+npx github:andyzengmath/claude-code-on-copilot history-sync --dry-run  # preview
+npx github:andyzengmath/claude-code-on-copilot history-sync --install  # synchronize every five seconds
+npx github:andyzengmath/claude-code-on-copilot history-sync --status
 ```
 
-The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent. It does not depend on keeping the checkout in place.
+From a clone, use `python3 scripts/desktop-history-sync.py` in place of `npx github:andyzengmath/claude-code-on-copilot history-sync`, here and below.
+
+The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent, which runs it with the Python that ran `--install`, by that Python's unresolved path, so patch upgrades of that Python don't stop it. If that Python is removed, `--status` reports `stale`. It depends on neither the npx cache nor a clone.
 
 Setup pins one subscription account/org namespace and one Gateway namespace. It refuses to guess when identities are ambiguous. To select the pair explicitly, replace the UUID placeholders with the actual metadata directory names:
 
 ```bash
-python3 scripts/desktop-history-sync.py --install \
+npx github:andyzengmath/claude-code-on-copilot history-sync --install \
   --left "$HOME/Library/Application Support/Claude/claude-code-sessions/<account-UUID>/<org-UUID>" \
   --right "$HOME/Library/Application Support/Claude-3p/claude-code-sessions/<gateway-account-UUID>/<gateway-org-UUID>"
 ```
 
-It does not automatically merge other accounts. After updating this checkout, rerun `--install` to update the standalone copy without resetting its baseline or backups.
+It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups.
 
 ##### Switching with CC Switch
 
@@ -314,12 +327,12 @@ Session identities, parent/task links, fork relationships, and recorded inter-se
 python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-history-sync.py" --status
 ```
 
-`last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory.
+`last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory. While the service is installed, `stale` is `true` when it hasn't finished a run for over a minute, for example because the Python it runs was removed: check `sync.err.log` (it stays empty if launchd couldn't start Python), then rerun `--install`.
 
 Overwritten metadata is backed up privately under the installation's `backups/` directory, retaining the latest 20 ordinary backups per session. Conflicting edits are backed up without automatic deletion and neither side is overwritten. Snapshots labeled `left-conflict` and `right-conflict` sit under a `local_<session-UUID>` folder identifying the affected Desktop record. With Desktop closed, choose that record's metadata explicitly:
 
 ```bash
-python3 scripts/desktop-history-sync.py --resolve 'local_<session-UUID>=left'
+npx github:andyzengmath/claude-code-on-copilot history-sync --resolve 'local_<session-UUID>=left'
 # left = subscription metadata; right = Gateway metadata
 ```
 
@@ -332,7 +345,7 @@ This never deletes either conversation transcript. Deletions are not propagated,
 To stop automatic synchronization without deleting history or backups:
 
 ```bash
-python3 scripts/desktop-history-sync.py --uninstall
+npx github:andyzengmath/claude-code-on-copilot history-sync --uninstall
 ```
 
 ## Choosing a model
@@ -397,6 +410,7 @@ Measured on 2026-11-26 with Claude Opus 5.5, the proxy adds no measurable latenc
 
 - The proxy listens on `127.0.0.1` by default, and also holds `[::1]` on the same port. Every route except the health check requires the local API key.
 - Your GitHub sign-in and the local key are kept in private files on your disk.
+- Signing in authorizes OpenCode's public GitHub OAuth app, because this project has none of its own; [Quick start](#quick-start) explains what that means and how to revoke it.
 - Prompts go to GitHub Copilot, and searches go to Copilot or the search providers. A local proxy doesn't mean your data stays on your machine.
 
 <details>
@@ -408,9 +422,9 @@ Every non-health route requires the persistent local key in `x-api-key` or `Auth
 {"status":"ok","provider":"github-copilot","api_key_required":true}
 ```
 
-With `?nonce=` followed by 32 to 128 lowercase hex characters, the response also includes `key_proof`: an HMAC-SHA256 of the nonce under the local key. The launcher checks it before it sends the key, so a process that occupies the port cannot collect the key or Claude Code's prompts. The proof is not bound to the address, though: a program listening on the probed port could relay the nonce to another proxy that holds the same key. Run one proxy per key, and use the same `COPILOT_PROXY_PORT` for that proxy and every launch.
+With `?nonce=` followed by 32 to 128 lowercase hex characters, the response also includes `key_proof`: an HMAC-SHA256 of the nonce under the local key. The launcher checks it before it sends the key, so a process that occupies the port cannot collect the key or Claude Code's prompts. The proof is not bound to the address, though: a program listening on the probed port could relay the nonce to another proxy that holds the same key. Run one proxy per key, and use the same `COPILOT_PROXY_PORT` for that proxy and every launch. This response also includes the proxy's `version` and `build`, which the launcher compares with its own.
 
-OAuth credentials and the local API key are persisted privately on disk. On POSIX, a credential file that other users can read, such as one written by an older version, is restricted to its owner when read; with Docker, where the files are mounted read-only, the launcher restricts the auth file before it starts the container. On Windows, credential files, including their temporary copies, grant access only to you from the moment they are created. Still keep custom credential paths in a folder only you can write to, not one created directly under `C:\`: there every signed-in user can create files, so another user could place a key file before the proxy creates its own. Model metadata and query results are cached in memory; query logging is disabled by default, but operational/error logs can still be emitted. Prompts go to GitHub Copilot. Hosted search sends the search request, including Claude Code's search prompt, to Copilot's `/responses` endpoint, where the search model runs OpenAI's web search. Provider search sends queries to GitHub's search first and then to configured or fallback providers, unless `WEB_SEARCH_THIRD_PARTY=0` limits it to GitHub's search. Their data handling policies apply. Do not put secrets in queries, publish credential files, or assume that a local proxy means data stays on your machine.
+OAuth credentials and the local API key are persisted privately on disk. On Windows, credential files, including their temporary copies, grant access only to you from the moment they are created. A credential file that other users can read or change, such as one written by an older version, is restricted to you when it is read, with a warning; on macOS and Linux with Docker, where the files are mounted read-only, the launcher restricts the auth file before it starts the container. On macOS and Linux, a credential file owned by a user other than you or root is refused, unless the proxy runs as root, as in the Docker container, which reads your files. On Windows the check covers who a file grants access to, not who owns it: a file that another user created and restricted to you passes without a warning, and that user can change its permissions later, so delete any credential file you didn't create. Still keep custom credential paths in a folder only you can write to, not one created directly under `C:\`: there every signed-in user can create files, so another user could place a key file before the proxy creates its own, and would still know the key after it is restricted. If a warning says that other users could change a credential file, delete it unless you are sure of its contents: the proxy then creates a new key, and signing in again creates a new auth file. Model metadata and query results are cached in memory; query logging is disabled by default, but operational/error logs can still be emitted. Prompts go to GitHub Copilot. Hosted search sends the search request, including Claude Code's search prompt, to Copilot's `/responses` endpoint, where the search model runs OpenAI's web search. Provider search sends queries to GitHub's search first and then to configured or fallback providers, unless `WEB_SEARCH_THIRD_PARTY=0` limits it to GitHub's search. Their data handling policies apply. Do not put secrets in queries, publish credential files, or assume that a local proxy means data stays on your machine.
 
 </details>
 
@@ -494,16 +508,38 @@ Inspect authenticated `/v1/models`, select an available identifier, and check th
 
 Inspect the returned error and `Retry-After`, reduce parallelism, or adjust documented bounds. Raising retries cannot safely repair ambiguous network failures. "Copilot is cooling down" means Copilot recently answered another request with a 429 or 503 and a `Retry-After`; the proxy holds requests back for that time, at most a minute.
 
-A 504 "Copilot request timed out after 120000ms" means Copilot did not answer within `COPILOT_REQUEST_TIMEOUT_MS`. The proxy then sends later requests over a new connection, so Claude Code's retry normally succeeds. On Node 26, earlier versions kept using a connection that had stopped answering, and every request timed out until the proxy was restarted.
+A 504 "Copilot request timed out after 120000ms" means Copilot did not answer within `COPILOT_REQUEST_TIMEOUT_MS`. The proxy then logs `Copilot did not answer in time; new requests use a new connection` and sends later requests over a new connection, so Claude Code's retry normally succeeds. On Node 26, earlier versions kept using a connection that had stopped answering, and every request timed out until the proxy was restarted. When Node.js reaches Copilot through an HTTP proxy (`NODE_USE_ENV_PROXY=1` with `HTTPS_PROXY`), or through another global dispatcher with settings of its own, the proxy keeps that dispatcher and cannot open new connections. It then logs, once, `Copilot did not answer in time; the configured dispatcher (EnvHttpProxyAgent) is kept, so restart the proxy if requests keep timing out` instead.
 
 </details>
 
 <details>
 <summary><b>Claude Code reports "Connection lost mid-response"</b></summary>
 
-The connection to the proxy closed while a reply was streaming. The proxy log's line for that request says why: `<- client stopped reading` means Claude Code read nothing for `COPILOT_CLIENT_DRAIN_TIMEOUT_MS`, and `<- client disconnected` means the client side closed the connection. A Copilot failure instead logs `Proxy request failed`, and Claude Code reports it as a server error. Earlier versions closed a stream after Claude Code had read nothing for two minutes, logging only `<- failed`.
+The connection to the proxy closed while a reply was streaming. The proxy log's outcome line for that request says why: `<- client stopped reading` means Claude Code read nothing for `COPILOT_CLIENT_DRAIN_TIMEOUT_MS`, and `<- client disconnected` means the client side closed the connection. A Copilot or proxy failure instead logs a `Proxy request failed` line with its cause, and Claude Code reports it as a server error. Earlier versions closed a stream after Claude Code had read nothing for two minutes, logging only `<- failed`.
 
 </details>
+
+<details>
+<summary><b>Finding why a request failed in the proxy log</b></summary>
+
+Each request has an ID, such as `#k3x9qa`, on all of its log lines. The request line shows the model and transport, and the outcome line, such as `<- complete (#k3x9qa, 41213ms)`, the result and duration. A failure adds a line between them that names the status, the error type and where the failure comes from:
+
+- `Proxy request failed (#k3x9qa): 400 invalid_request_error from Copilot (code model_max_prompt_tokens_exceeded, request-id …)`: Copilot rejected the request. The log names Copilot's error code and request ID, but never its message, which can quote your prompt; Claude Code shows the message.
+- `… from the proxy: Copilot request timed out after 120000ms`: the proxy ended the request, for the reason shown.
+- `… from the model catalog: Copilot reports model claude-opus-5.5 as disabled`: the account can't use the model, it isn't in the catalog, or the catalog is unavailable. These requests never reach a model, so they have no request line, and their failure line starts with the time.
+- `… from the client's request: …`: the request can't be sent to Copilot as it is.
+
+A Copilot error in the middle of a reply ends with an outcome such as `<- upstream error: overloaded_error, request-id …`. Other lines written while a request runs also name its ID, such as `search (#k3x9qa): providers …` or a retry warning. Mistakes in a request that the proxy finds before it resolves the model, such as an invalid body, aren't logged; the client gets the error.
+
+</details>
+
+### Updating
+
+A running proxy keeps the code it started with, and the launcher reuses it, so restart the proxy after an update. The proxy prints its version and build when it starts, and the launcher warns when a proxy it reuses runs another build, with the commands to restart it.
+
+- From a clone: run `git pull`, stop the proxy, for example with the `kill` command the launcher printed when it started it, and run `./scripts/launch.sh` again.
+- With npx: `npx github:andyzengmath/claude-code-on-copilot` installs the latest main branch when it has changed, but a proxy that an earlier run started keeps running. Stop it, then launch again.
+- With Docker: rebuild the image and recreate the container with `docker compose up -d --build --force-recreate --no-deps proxy`, from the checkout and with the variables from [Docker](#docker). Without `--build`, Compose recreates the container from the old image, and `restart: always` keeps an old container running across reboots.
 
 ### Upgrading from earlier versions
 
@@ -536,7 +572,7 @@ Earlier versions of this README used `ANTHROPIC_API_KEY` (set to `copilot-proxy`
 
 </details>
 
-Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request.
+Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request, which share its ID, and the version and build that the proxy prints when it starts. With Docker, run `docker compose logs proxy` from the checkout to see that line.
 
 ## Documentation
 
@@ -549,15 +585,21 @@ Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copi
 
 Issues and pull requests are welcome.
 
-Run all suites using Node's built-in test runner on Node.js 22+:
+Run the main suites with Node's built-in test runner on Node.js 22+:
 
 ```bash
 npm test
 ```
 
-No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows without installing Claude Code, plus an isolated Ubuntu Docker smoke test with fixture credentials.
+The macOS history sync has its own tests. They need Python 3.9 or later and Unix file locks (`fcntl`), so they run on macOS and Linux but not on Windows:
 
-To release, run `npm publish` from a clone, logged in to npm with `npm login --registry https://registry.npmjs.org/`; for each release after the first, raise `version` in `package.json` first. `npm publish` runs `npm test` before uploading, and `publishConfig` sends the package to registry.npmjs.org even when your npm uses another registry.
+```bash
+npm run test:desktop-history
+```
+
+No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. On a Mac with Homebrew's bash, set `COPILOT_TEST_BASH=/bin/bash` to test Apple's bash 3.2, as CI does. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows, and on Node.js 22 on macOS, without installing Claude Code. It also runs the history-sync tests on macOS with the runner's Python 3 and Apple's `/usr/bin/python3`, and on Linux with Python 3.9. An isolated Docker smoke test with fixture credentials runs on Ubuntu.
+
+**Releasing.** Pushing a tag such as `v1.1.0` starts the [release workflow](.github/workflows/release.yml). It first checks that the tag matches `version` in `package.json` and names a commit that `main` pointed to, then runs the full test workflow, and then waits for the maintainer to approve the `npm` deployment before it publishes to npm with [provenance](https://docs.npmjs.com/generating-provenance-statements) through [trusted publishing](https://docs.npmjs.com/trusted-publishers), so GitHub stores no npm token. Trusted publishing can only be set up for a package that exists, so the first release is manual: from a machine that can reach registry.npmjs.org, run `npm login --registry https://registry.npmjs.org/` and `npm publish --access public`, then, in the package's settings on npmjs.com, add a trusted publisher with the repository `andyzengmath/claude-code-on-copilot`, the workflow `release.yml` and the environment `npm`. For later releases, raise the version in a pull request with `npm version <version> --no-git-tag-version`, since `main` takes changes only through pull requests; once it is merged, tag `main` and push only the tag: `git switch main && git pull && git tag v<version> && git push origin v<version>`. Only repository admins can create release tags, and tags can't be moved or deleted, so check the version first. A local `npm publish` runs `npm test` first, through `prepublishOnly`; the workflow skips that, because its test job has already run the suite. `publishConfig` sends the package to registry.npmjs.org even when your npm uses another registry.
 
 <details>
 <summary>Optional tests against an installed Claude Code</summary>

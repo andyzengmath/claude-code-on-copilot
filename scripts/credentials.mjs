@@ -1,4 +1,4 @@
-import { chmod, open, readFile, rename, link, unlink, stat, mkdir, rmdir } from "node:fs/promises"
+import { chmod, open, rename, link, unlink, stat, mkdir, rmdir } from "node:fs/promises"
 import { randomBytes, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
@@ -38,28 +38,102 @@ function storageError(message, code) {
   return error
 }
 
-// Older versions wrote the token with default permissions (often 0644).
-// Restrict such a file to its owner once per process, or say how to.
-const modeChecked = new Set()
-async function restrictLegacyMode(target) {
-  if (process.platform === "win32" || modeChecked.has(target)) return
-  modeChecked.add(target)
-  let mode
-  try { mode = (await stat(target)).mode } catch { return }
+// A credential file that another user owns may hold their key or sign-in, so
+// it is refused. As in OpenSSH, files root owns are trusted, since root can
+// change any file; root itself is exempt too: in Docker it reads the host
+// user's files.
+function checkOwner(target, info, label) {
+  const uid = process.getuid?.()
+  if (uid === undefined || uid === 0 || info.uid === uid || info.uid === 0) return
+  const remedy = label === "proxy API key" ? "Delete it; the proxy creates a new key when it next starts." : "Delete it and sign in again."
+  throw storageError(`Refusing the ${label} file ${target}: another user owns it and could have chosen its contents. ${remedy} Keep credential files in a folder only you can write to.`, "ERR_CREDENTIAL_OWNER")
+}
+
+// Older versions wrote the token with default permissions (often 0644), and
+// other users may be able to read or change a file at a custom path. Restrict
+// such a file to the current user once per process, or say how to.
+const accessChecked = new Map()
+function restrictAccess(target, info, data) {
+  if (!accessChecked.has(target)) {
+    accessChecked.set(target, process.platform === "win32" ? restrictWindowsAccess(target, info, data) : restrictMode(target, info.mode))
+  }
+  return accessChecked.get(target)
+}
+
+async function restrictMode(target, mode) {
   if ((mode & 0o077) === 0) return
+  const writable = (mode & 0o022) !== 0
   try {
     await chmod(target, 0o600)
-    console.warn(`Restricted ${target} to owner-only access; other users could read it.`)
+    console.warn(`Restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
   } catch (error) {
-    console.warn(`Warning: other users can read ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
+    console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
   }
 }
 
-async function readPrivateString(filePath, field, label) {
-  const target = checkedPath(filePath)
-  let text
+// On Windows the file should allow no one but the current user, as new
+// credential files do. cacls /S prints the DACL as SDDL, which names SIDs
+// rather than localized account names.
+async function restrictWindowsAccess(target, info, data) {
+  let dacl
+  let sid
   try {
-    text = await readFile(target, "utf8")
+    const [{ stdout }, currentSid] = await Promise.all([
+      execFileAsync(join(windowsSystem32(), "cacls.exe"), [target, "/S"], { windowsHide: true, timeout: 5000 }),
+      currentWindowsSid(),
+    ])
+    dacl = stdout.match(/"(D:[^"]*)"\s*$/m)?.[1]
+    sid = currentSid
+  } catch (error) {
+    console.warn(`Warning: cannot check who can access ${target} (${error.code || "error"}).`)
+    return
+  }
+  if (dacl && onlyAllows(dacl, sid)) return
+  try {
+    // Changing the ACL in place would briefly give the file its folder's
+    // inherited access, so the contents move to a file private from creation.
+    if (await replacePrivately(target, data, info)) {
+      console.warn(`Rewrote ${target} so that only you can access it; until now, other users could read or change it.`)
+    }
+  } catch (error) {
+    console.warn(`Warning: other users can access ${target}, and it could not be restricted (${error.code || "error"}). Remove their access in the file's Security properties.`)
+  }
+}
+
+// cacls /S names some accounts by SDDL alias instead of SID: LocalSystem,
+// LocalService and NetworkService, and this computer's Administrator and
+// Guest accounts (RIDs 500 and 501).
+function sddlAlias(sid) {
+  const rid = /^S-1-5-21-\d+-\d+-\d+-(\d+)$/.exec(sid)?.[1]
+  return { "S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS" }[sid] ?? { 500: "LA", 501: "LG" }[rid]
+}
+
+// Whether an SDDL DACL allows access to no one but `sid`. A null DACL
+// (NO_ACCESS_CONTROL) allows everyone, and deny entries never widen access.
+export function onlyAllows(dacl, sid) {
+  const [, flags, entries] = /^D:([A-Z_]*)(.*)$/.exec(dacl) ?? []
+  if (flags === undefined || flags.includes("NO_ACCESS_CONTROL")) return false
+  const names = [sid, sddlAlias(sid)].filter(Boolean)
+  return [...entries.matchAll(/\(([^)]*)\)/g)].every(([, entry]) => {
+    const fields = entry.split(";")
+    return /^[OX]?D$/.test(fields[0]) || names.includes(fields[5])
+  })
+}
+
+// Reads a private JSON file and checks that `field` holds a safe string.
+async function readPrivateJson(filePath, field, label) {
+  const target = checkedPath(filePath)
+  let data
+  let info
+  try {
+    // Check the file that was read, even if something replaces it meanwhile.
+    const handle = await open(target, "r")
+    try {
+      info = await handle.stat()
+      data = await handle.readFile()
+    } finally {
+      await handle.close()
+    }
   } catch (error) {
     throw storageError(
       error.code === "ENOENT"
@@ -68,10 +142,11 @@ async function readPrivateString(filePath, field, label) {
       error.code,
     )
   }
-  await restrictLegacyMode(target)
+  checkOwner(target, info, label)
+  await restrictAccess(target, info, data)
   let value
   try {
-    value = JSON.parse(text)
+    value = JSON.parse(data.toString("utf8"))
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error
     // SyntaxError messages can contain excerpts of the credential: never forward them.
@@ -81,26 +156,45 @@ async function readPrivateString(filePath, field, label) {
       value[field] !== value[field].trim() || /[^\x20-\x7e]/.test(value[field])) {
     throw storageError(`Invalid ${label} file: ${target}; ${field} must be a nonempty printable ASCII string without surrounding whitespace.`, "ERR_CREDENTIAL_FORMAT")
   }
-  return value[field]
+  return value
+}
+
+async function readPrivateString(filePath, field, label) {
+  return (await readPrivateJson(filePath, field, label))[field]
 }
 
 export async function readAuthToken(filePath = authFilePath()) {
   return readPrivateString(filePath, "access_token", "authentication credential")
 }
 
+/** The saved sign-in's token, and the client ID of the OAuth app that issued it if the file records one. */
+export async function readAuthCredential(filePath = authFilePath()) {
+  const value = await readPrivateJson(filePath, "access_token", "authentication credential")
+  return { accessToken: value.access_token, clientId: typeof value.client_id === "string" ? value.client_id : undefined }
+}
+
+function windowsSystem32() {
+  return join(process.env.SystemRoot || "C:\\Windows", "System32")
+}
+
+// The current user's SID, from whoami, looked up once per process.
 let windowsSid
-// `permissions` is "(F)" for a file, or "(OI)(CI)(F)" for a directory whose new entries inherit it.
-async function protectWindowsPath(path, permissions) {
-  const system32 = join(process.env.SystemRoot || "C:\\Windows", "System32")
-  windowsSid ??= execFileAsync(join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+function currentWindowsSid() {
+  windowsSid ??= execFileAsync(join(windowsSystem32(), "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
     windowsHide: true, timeout: 5000,
   }).then(({ stdout }) => {
     const sid = stdout.match(/"(S-\d+(?:-\d+)+)"\s*$/m)?.[1]
     if (!sid) throw new Error("Cannot determine the current Windows SID for private credential storage.")
     return sid
   })
+  return windowsSid
+}
+
+// `permissions` is "(F)" for a file, or "(OI)(CI)(F)" for a directory whose new entries inherit it.
+async function protectWindowsPath(path, permissions) {
+  const system32 = windowsSystem32()
   try {
-    const sid = await windowsSid
+    const sid = await currentWindowsSid()
     // Nothing secret has been written yet. Reset explicit default-token grants
     // before removing inherited access and granting only the current user.
     // execFile arguments (not shell interpolation) safely handle spaces/metacharacters.
@@ -202,10 +296,15 @@ async function isDirectory(target) {
   }
 }
 
-/** Atomic complete-JSON replacement; never changes parent directory permissions. */
-export async function savePrivateJson(filePath, value) {
-  const target = checkedPath(filePath)
-  const temporary = await privateTemp(target, jsonText(value))
+/**
+ * Atomically replaces `target` with a new private file holding `data`; never
+ * changes parent directory permissions. Given the stats of `target` as it was
+ * read, it leaves a file that has changed since alone and returns false, so it
+ * doesn't undo a save made meanwhile, short of one landing between its last
+ * check and the rename.
+ */
+async function replacePrivately(target, data, readInfo) {
+  const temporary = await privateTemp(target, data)
   try {
     // Windows can temporarily deny replacement while readers/antivirus hold a
     // handle. Retry only sharing/access errors, bounded in time; never unlink
@@ -214,9 +313,15 @@ export async function savePrivateJson(filePath, value) {
     // failed about one write in eight. 10s still fails fast on a real lock.
     const retryDeadline = Date.now() + 10000
     for (;;) {
+      // Before every attempt: a save can land while a rename is retried.
+      if (readInfo) {
+        const current = await stat(target).catch(() => null)
+        if (!current || current.ino !== readInfo.ino || current.size !== readInfo.size ||
+            current.mtimeMs !== readInfo.mtimeMs) return false
+      }
       try {
         await rename(temporary.path, target)
-        break
+        return true
       } catch (error) {
         if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error.code) ||
             Date.now() >= retryDeadline || await isDirectory(target)) throw error
@@ -226,6 +331,11 @@ export async function savePrivateJson(filePath, value) {
   } finally {
     await temporary.cleanup()
   }
+}
+
+/** Atomic complete-JSON replacement; never changes parent directory permissions. */
+export async function savePrivateJson(filePath, value) {
+  await replacePrivately(checkedPath(filePath), jsonText(value))
 }
 
 export async function getProxyKey({ filePath = proxyKeyFilePath(), create = true } = {}) {

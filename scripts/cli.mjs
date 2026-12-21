@@ -35,6 +35,7 @@ Commands:
   auth --switch     Sign in again, for example with another GitHub account
   launch [args...]  Start the proxy if needed, then Claude Code with these arguments
                     (needs Bash; Git Bash on Windows)
+  history-sync ...  Share local Code history between Claude Desktop's modes (macOS)
   --print-api-key   Print the local API key, which Claude Code needs as ANTHROPIC_AUTH_TOKEN
   --help            Show this help
   --version         Show the version
@@ -106,6 +107,18 @@ if (command === "--help" || command === "-h") {
   })
 } else if (command === "launch") {
   await run("Launch failed", () => launch(rest))
+} else if (command === "history-sync") {
+  if (process.platform === "darwin") {
+    await run("History sync failed", async () => {
+      const script = fileURLToPath(new URL("./desktop-history-sync.py", import.meta.url))
+      const child = spawn("python3", ["-B", script, ...rest], { stdio: "inherit" })
+      const [code, signal] = await once(child, "exit")
+      process.exitCode = code ?? 128 + (constants.signals[signal] ?? 0)
+    })
+  } else {
+    console.error("The history sync runs only on macOS.")
+    process.exitCode = 1
+  }
 } else {
   console.error(usage)
   process.exitCode = 1

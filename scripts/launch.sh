@@ -82,6 +82,8 @@ DOCKER_BASE_URL="http://127.0.0.1:$PORT"
 BASE_URL="$DIRECT_BASE_URL"
 
 LEGACY_PROXY=false
+# The build that the last proxy proven healthy reports, if any.
+PROXY_BUILD=""
 
 # The proxy proves that it holds our key by answering a fresh nonce with an
 # HMAC under the key, so the key is never sent to, and Claude Code is never
@@ -89,7 +91,7 @@ LEGACY_PROXY=false
 # through its environment: other local users can read command lines, not it.
 healthy() {
     local status=0
-    PROBE_URL="$1" PROXY_API_KEY="$API_KEY" node -e '
+    PROXY_BUILD="$(PROBE_URL="$1" PROXY_API_KEY="$API_KEY" node -e '
         const { createHmac, randomBytes, timingSafeEqual } = require("node:crypto");
         const http = require("node:http");
         setTimeout(() => process.exit(1), 4500).unref();
@@ -116,11 +118,48 @@ healthy() {
             if (body.api_key_required !== true) process.exit(2);
             const expected = createHmac("sha256", process.env.PROXY_API_KEY).update(`claude-code-copilot health ${nonce}`).digest();
             const proof = Buffer.from(typeof body.key_proof === "string" ? body.key_proof : "", "hex");
-            process.exit(proof.length === expected.length && timingSafeEqual(proof, expected) ? 0 : 1);
+            if (proof.length !== expected.length || !timingSafeEqual(proof, expected)) process.exit(1);
+            // Print the build the proxy reports, if any, for warn_if_other_build.
+            if (typeof body.build !== "string") process.exit(0);
+            process.stdout.write(/^[0-9a-f]{12}$/.test(body.build) ? body.build : "unknown", () => process.exit(0));
         })();
-    ' 2>/dev/null || status=$?
+    ' 2>/dev/null)" || status=$?
     if [ "$status" = 2 ]; then LEGACY_PROXY=true; fi
     return "$status"
+}
+
+# A build ID is 12 hex digits; "unknown" comes from a scripts directory that
+# could not be read, and cannot be compared.
+is_build_id() {
+    case "$1" in
+        *[!0123456789abcdef]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 12 ]
+}
+
+# A reused proxy keeps running the code it started with, for example from
+# before a git pull or a newer npx install. Say so, and how to restart it:
+# the launcher never stops a proxy that other sessions may be using.
+warn_if_other_build() {
+    local build
+    build="$(node --input-type=module -e '
+        import { pathToFileURL } from "node:url";
+        const { BUILD } = await import(pathToFileURL(process.argv[1]));
+        process.stdout.write(BUILD);
+    ' "$SCRIPT_DIR/version.mjs" 2>/dev/null)" || return 0
+    # A proxy from before build IDs reports none at all.
+    if ! is_build_id "$build" || [ "$PROXY_BUILD" = "$build" ]; then return 0; fi
+    if [ -n "$PROXY_BUILD" ] && ! is_build_id "$PROXY_BUILD"; then return 0; fi
+    if [ -n "$PROXY_BUILD" ]; then
+        echo "Warning: the proxy on port $PORT runs build $PROXY_BUILD, not this launcher's build $build." >&2
+    else
+        echo "Warning: the proxy on port $PORT reports no build, so it is older than this launcher (build $build)." >&2
+    fi
+    echo "  A proxy keeps running the code it started with. To use this version, restart it:" >&2
+    printf '    Docker:  COPILOT_AUTH_FILE=%q COPILOT_PROXY_KEY_FILE=%q COPILOT_PROXY_PORT=%q \\\n' \
+        "$COPILOT_AUTH_FILE" "$COPILOT_PROXY_KEY_FILE" "$PORT" >&2
+    printf '               docker compose -f %q up -d --build --force-recreate --no-deps proxy\n' "$PROJECT_DIR/docker-compose.yml" >&2
+    echo "    Node:    stop the node process that serves port $PORT, then run this launcher again" >&2
 }
 
 # Detect an occupied port even when HTTP health is broken, old, or not HTTP at all.
@@ -177,6 +216,7 @@ trap 'exit 143' TERM
 
 if healthy "$BASE_URL"; then
     echo "✓ Reusing compatible proxy on port $PORT"
+    warn_if_other_build
 elif port_open "$CLIENT_HOST"; then
     incompatible_service
     exit 1
@@ -188,10 +228,18 @@ else
         if healthy "$BASE_URL"; then
             DOCKER_READY=true
             echo "✓ Reusing compatible proxy on port $PORT"
+            warn_if_other_build
         elif port_open 127.0.0.1; then
             incompatible_service
             exit 1
         else
+            # Compose passes the container only the variables it maps, so the
+            # proxy there never sees a misspelled setting: warn about it here.
+            node --input-type=module -e '
+                import { pathToFileURL } from "node:url";
+                const { misspelledSettings } = await import(pathToFileURL(process.argv[1]));
+                for (const warning of misspelledSettings()) console.error(warning);
+            ' "$SCRIPT_DIR/config.mjs" || true
             echo "Starting proxy via Docker..."
             if (cd "$PROJECT_DIR" && docker compose up -d --build --no-deps proxy); then
                 if wait_ready; then

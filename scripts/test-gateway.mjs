@@ -10,6 +10,7 @@ import test from "node:test"
 import { readAuthToken } from "./credentials.mjs"
 import * as proxy from "./proxy.mjs"
 import { NativeMessageState } from "./sse.mjs"
+import { BUILD, VERSION } from "./version.mjs"
 import { fixture, event, message, nativeFrames, streamResponse, key, token, models } from "./test-helpers/gateway.mjs"
 
 const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) => JSON.parse(match[1]))
@@ -259,6 +260,7 @@ test("native forwarding preserves semantic body fields and Anthropic headers", a
   assert.equal(new Headers(seen.headers).get("anthropic-beta"), "fixture-beta-1,fixture-beta-2")
   assert.equal(new Headers(seen.headers).get("anthropic-version"), "2023-06-01")
   assert.equal(new Headers(seen.headers).get("authorization"), `Bearer ${token}`)
+  assert.equal(new Headers(seen.headers).get("user-agent"), `claude-code-copilot-provider/${VERSION}`)
   assert.equal(new Headers(seen.headers).get("copilot-vision-request"), "true")
   assert.equal(new Headers(seen.headers).has("x-api-key"), false)
 })
@@ -293,8 +295,11 @@ test("Copilot rejecting the GitHub sign-in is a final 502 naming the fix, so onl
     assert.deepEqual(await response.json(), { type: "error", error: {
       type: "api_error", message: "Copilot rejected the saved GitHub sign-in (HTTP 401). Run node scripts/auth.mjs to sign in again.",
     } }, name)
-    // The operator is told too, including before inference starts.
-    assert.deepEqual(errors, ["Copilot rejected the saved GitHub sign-in (HTTP 401); run node scripts/auth.mjs"], name)
+    // The operator is told too, including before inference starts, on a line with the request's ID.
+    // Without a request line, that line gives the time.
+    assert.equal(errors.length, 1, name)
+    assert.match(errors[0], new RegExp(`^${options.catalog ? "\\[\\d{4}-[^\\]]+\\] " : ""}Proxy request failed \\(#[0-9a-z]{6}\\): ` +
+      "Copilot rejected the saved GitHub sign-in \\(HTTP 401\\); run node scripts/auth\\.mjs$"), name)
   }
 })
 
@@ -306,7 +311,198 @@ test("failures before inference are logged, but the client's own mistakes are no
   })
   assert.equal((await f.request()).status, 503)
   assert.equal((await f.request({ max_tokens: -1 })).status, 400)
-  assert.deepEqual(errors, ["Proxy request failed: 503 ProxyError"])
+  assert.equal(errors.length, 1, errors.join("\n"))
+  assert.match(errors[0], /^\[\d{4}-\d\d-\d\dT[\d:.]+Z\] Proxy request failed \(#[0-9a-z]{6}\): 503 [a-z_]+ from the model catalog: Copilot model discovery /)
+  assert.equal(errors[0].includes("private upstream detail"), false)
+})
+
+// Each failure is logged with its request ID and cause. Copilot's own message
+// can quote the prompt, so it never reaches the log: the planted secret shows it.
+test("failure log lines name the request and the cause, but never Copilot's text", async (t) => {
+  const secret = "planted-secret-7f3e9a"
+  const started = event("message_start", { type: "message_start", message: { ...message(), content: [], stop_reason: null } })
+  const document = { type: "document", source: { type: "base64", media_type: "application/pdf", data: Buffer.from(secret).toString("base64") } }
+  for (const scenario of [{
+    name: "a prompt that is too long",
+    upstream: () => Response.json({ error: { message: `prompt token count is too large: ${secret}`, code: "model_max_prompt_tokens_exceeded" } }, {
+      status: 400, headers: { "x-request-id": "req_fixture-2" },
+    }),
+    failure: "400 invalid_request_error from Copilot (code model_max_prompt_tokens_exceeded, request-id req_fixture-2)",
+  }, {
+    name: "an unsupported tool choice",
+    upstream: () => Response.json({ type: "error", error: { type: "invalid_request_error", message: `tool_choice ${secret}` } }, {
+      status: 400, headers: { "request-id": "req_fixture-1" },
+    }),
+    failure: "400 invalid_request_error from Copilot (request-id req_fixture-1)",
+  }, {
+    name: "a gateway's HTML error page",
+    upstream: () => new Response(`<html><body>${secret}</body></html>`, {
+      status: 500, headers: { "content-type": "text/html", "x-github-request-id": "ABCD:12EF:3456:7890" },
+    }),
+    failure: "500 api_error from Copilot (request-id ABCD:12EF:3456:7890)",
+  }, {
+    name: "a response that never starts",
+    upstream: (call) => new Promise((resolve, reject) => call.signal.addEventListener("abort", () => reject(call.signal.reason))),
+    options: { config: { nonStreamingTimeoutMs: 50 } },
+    failure: "504 api_error from the proxy: Copilot request timed out after 50ms",
+  }, {
+    name: "a stream cut short",
+    upstream: () => streamResponse(started),
+    body: { stream: true },
+    failure: "502 api_error from the proxy: Copilot stream ended before a complete message_stop",
+  }, {
+    name: "a Copilot error in the stream",
+    upstream: () => new Response(started + event("error", { type: "error", error: { type: "overloaded_error", message: `Overloaded ${secret}` } }), {
+      headers: { "content-type": "text/event-stream", "request-id": "req_stream-1" },
+    }),
+    body: { stream: true },
+    outcome: "upstream error: overloaded_error, request-id req_stream-1",
+  }, {
+    name: "a request that legacy Chat cannot carry",
+    options: { config: { transport: "chat" } },
+    body: { messages: [{ role: "user", content: [document] }] },
+    failure: /^400 invalid_request_error from the client's request: This content block type \(documents, /,
+  }, {
+    // Its message can also hold lines that look like stack frames.
+    name: "an unexpected exception, whose message can quote its input",
+    upstream: () => new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError(`Unexpected ${secret}\n    at ${secret} (planted.mjs:1:1)`)) },
+    })),
+    failure: /^500 TypeError in the proxy at [^/\\]+$/,
+  }, {
+    name: "an account without Copilot",
+    options: { catalog: () => new Response(secret, { status: 403 }) },
+    failure: /^403 permission_error from the model catalog: Copilot model discovery /, level: "warn", inference: false,
+  }, {
+    name: "a model that policy disables",
+    body: { model: "claude-opus-disabled" },
+    failure: "403 permission_error from the model catalog: Copilot reports model claude-opus-disabled as disabled", level: "warn", inference: false,
+  }, {
+    name: "a model missing from the catalog",
+    body: { model: "claude-sonnet-404" },
+    failure: /^400 invalid_request_error from the model catalog: Model claude-sonnet-404 is not in the current Copilot catalog\./, level: "warn", inference: false,
+  }]) {
+    const { name, upstream = () => Response.json(message()), options = {}, body = {}, failure, level = "error", inference = true } = scenario
+    const logged = []
+    const record = (kind) => (line) => logged.push({ kind, line })
+    const f = await fixture(t, upstream, { ...options, logger: { log: record("log"), warn: record("warn"), error: record("error") } })
+    await (await f.request(body)).arrayBuffer().catch(() => {})
+    await until(() => !inference || logged.some(({ line }) => line.startsWith("  <- ")))
+    const lines = logged.map(({ line }) => line)
+    assert.equal(lines.some((line) => line.includes(secret)), false, `${name}:\n${lines.join("\n")}`)
+    const requests = lines.filter((line) => / POST \/v1\/messages \| model: /.test(line))
+    // A failure before inference has no request line, so its line gives the time.
+    const failures = logged.map(({ kind, line }) => ({ kind, parts: /^(\[\d{4}-\d\d-\d\dT[\d:.]+Z\] )?Proxy request failed \(#([0-9a-z]{6})\): (.*)$/.exec(line) }))
+      .filter(({ parts }) => parts)
+    assert.equal(requests.length, inference ? 1 : 0, name)
+    const id = inference ? /\] #([0-9a-z]{6}) POST /.exec(requests[0])?.[1] : failures[0]?.parts[2]
+    assert.ok(id, `${name}:\n${lines.join("\n")}`)
+    if (failure) {
+      assert.deepEqual(failures.map(({ kind }) => kind), [level], `${name}:\n${lines.join("\n")}`)
+      const [, time, failureId, cause] = failures[0].parts
+      assert.equal(failureId, id, name)
+      assert.equal(Boolean(time), !inference, name)
+      if (typeof failure === "string") assert.equal(cause, failure, name)
+      else assert.match(cause, failure, name)
+    } else assert.equal(failures.length, 0, name)
+    const outcome = lines.filter((line) => line.startsWith("  <- "))
+    if (inference) {
+      assert.equal(outcome.length, 1, name)
+      assert.match(outcome[0], new RegExp(`^  <- ${scenario.outcome ?? "failed"} \\(#${id}, \\d+ms\\)$`), name)
+    } else assert.deepEqual(outcome, [], name)
+  }
+})
+
+// Provider search reads Copilot's stream through nativeMessage(). An error
+// event there need not be an Anthropic envelope, and its message is still Copilot's.
+test("a Copilot stream error without an Anthropic envelope is logged as Copilot's, without its message", async (t) => {
+  const secret = "planted-secret-c41d"
+  const lines = []
+  const f = await fixture(t, () => streamResponse(event("message_start", {
+    type: "message_start", message: { ...message(), content: [], stop_reason: null },
+  }) + event("error", { error: { type: "overloaded_error", message: `Overloaded ${secret}` } })), {
+    config: { webSearchMode: "providers" }, searchProvider: async () => [], logger: linesTo(lines),
+  })
+  await (await f.request({ tools: [{ name: "web_search", type: "web_search_20250305", max_uses: 1 }] })).arrayBuffer()
+  await until(() => outcomes(lines).length > 0)
+  assert.equal(lines.some((line) => line.includes(secret)), false, lines.join("\n"))
+  const id = lines.find((line) => line.endsWith("| transport: messages + search"))?.match(/\] #([0-9a-z]{6}) /)?.[1]
+  assert.ok(id, lines.join("\n"))
+  const failures = lines.filter((line) => line.startsWith("Proxy request failed"))
+  assert.equal(failures.length, 1, lines.join("\n"))
+  assert.match(failures[0], new RegExp(`^Proxy request failed \\(#${id}\\): \\d{3} overloaded_error from Copilot$`))
+})
+
+test("concurrent failures can each be traced from their request line to their outcome", async (t) => {
+  const lines = []
+  let release
+  const bothSent = new Promise((resolve) => { release = resolve })
+  const f = await fixture(t, async (call) => {
+    const { model } = JSON.parse(call.body)
+    await bothSent
+    return model === "claude-sonnet-5"
+      ? Response.json({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }, { status: 529 })
+      : Response.json({ type: "error", error: { type: "invalid_request_error", message: "Invalid" } }, { status: 400 })
+  }, { logger: linesTo(lines) })
+  const responses = Promise.all([f.request({ model: "claude-sonnet-5" }), f.request({ model: "claude-haiku-4-5" })])
+  await until(() => f.calls.filter((call) => call.url.pathname === "/v1/messages").length === 2)
+  release()
+  for (const response of await responses) await response.arrayBuffer()
+  await until(() => outcomes(lines).length === 2)
+  const ids = new Set()
+  for (const [model, failure] of [["claude-sonnet-5", "529 overloaded_error"], ["claude-haiku-4.5", "400 invalid_request_error"]]) {
+    const id = lines.find((line) => line.includes(`| model: "${model}" |`))?.match(/\] #([0-9a-z]{6}) /)?.[1]
+    assert.ok(id, lines.join("\n"))
+    ids.add(id)
+    assert.ok(lines.includes(`Proxy request failed (#${id}): ${failure} from Copilot`), lines.join("\n"))
+    assert.ok(lines.some((line) => line.startsWith(`  <- failed (#${id}, `)), lines.join("\n"))
+  }
+  assert.equal(ids.size, 2)
+})
+
+// Lines that the proxy's components write while a request runs, such as its
+// search line or a retry, name the request too, as do sign-in failures.
+test("lines logged while a request runs carry its ID, also for overlapping searches, retries and sign-in failures", async (t) => {
+  const idOf = (lines, model = "claude-sonnet-5") => lines.find((line) => line.includes(`| model: "${model}" |`))?.match(/\] #([0-9a-z]{6}) /)?.[1]
+  const searchLines = []
+  let release
+  const bothSent = new Promise((resolve) => { release = resolve })
+  const searches = await fixture(t, async () => {
+    await bothSent
+    return streamResponse(nativeFrames(message()))
+  }, { searchProvider: async () => [], logger: linesTo(searchLines) })
+  const webSearch = { name: "web_search", type: "web_search_20250305", max_uses: 1 }
+  // Each request is ineligible for hosted search for its own reason, which its search line names.
+  const responses = Promise.all([
+    searches.request({ model: "claude-sonnet-5", tools: [webSearch, { name: "read_file", input_schema: { type: "object" } }] }),
+    searches.request({ model: "claude-haiku-4-5", max_tokens: 8, tools: [webSearch] }),
+  ])
+  await until(() => searches.calls.filter((call) => call.url.pathname === "/v1/messages").length === 2)
+  release()
+  for (const response of await responses) assert.equal(response.status, 200, await response.text())
+  await until(() => outcomes(searchLines).length === 2)
+  assert.deepEqual(searchLines.filter((line) => line.startsWith("  search")).sort(), [
+    `  search (#${idOf(searchLines)}): providers (the request also declares client tools)`,
+    `  search (#${idOf(searchLines, "claude-haiku-4.5")}): providers (max_tokens is below the hosted search minimum)`,
+  ].sort(), searchLines.join("\n"))
+
+  const retryLines = []
+  let attempts = 0
+  const retried = await fixture(t, () => ++attempts === 1
+    ? Response.json({ type: "error", error: { type: "rate_limit_error", message: "Slow down" } }, { status: 429, headers: { "retry-after": "0" } })
+    : Response.json(message()), { config: { maxRetries: 1 }, logger: linesTo(retryLines) })
+  assert.equal((await retried.request()).status, 200)
+  await until(() => outcomes(retryLines).length === 1)
+  assert.ok(retryLines.some((line) => line.startsWith("Copilot HTTP 429") && line.endsWith(` (#${idOf(retryLines)})`)), retryLines.join("\n"))
+
+  const signInLines = []
+  const rejected = await fixture(t, () => Response.json({ type: "error", error: { type: "authentication_error", message: "Bad credentials" } }, { status: 401 }), {
+    logger: linesTo(signInLines),
+  })
+  assert.equal((await rejected.request()).status, 502)
+  await until(() => outcomes(signInLines).length === 1)
+  assert.ok(signInLines.includes(`Proxy request failed (#${idOf(signInLines)}): Copilot rejected the saved GitHub sign-in (HTTP 401); run node scripts/auth.mjs`),
+    signInLines.join("\n"))
 })
 
 test("health proves possession of the local key only for a well-formed nonce", async (t) => {
@@ -314,6 +510,9 @@ test("health proves possession of the local key only for a well-formed nonce", a
   const nonce = "0123456789abcdef0123456789abcdef"
   const proven = await (await fetch(`${f.base}/health?nonce=${nonce}`)).json()
   assert.equal(proven.key_proof, createHmac("sha256", f.key).update(`claude-code-copilot health ${nonce}`).digest("hex"))
+  // With the proof, the proxy names the code it runs, which the launcher compares with its own.
+  assert.equal(proven.version, VERSION)
+  assert.equal(proven.build, BUILD)
   for (const query of ["", "?nonce=short", `?nonce=${nonce.toUpperCase()}`]) {
     assert.deepEqual(await (await fetch(`${f.base}/health${query}`)).json(), { status: "ok", provider: "github-copilot", api_key_required: true })
   }
@@ -395,6 +594,36 @@ test("a native upstream error that is not an Anthropic envelope gets a JSON enve
     assert.equal(envelope.type, "error")
     assert.equal(envelope.error.type, type)
   }
+})
+
+test("an upstream error body that cannot be read still keeps Copilot's status and retry headers", async (t) => {
+  for (const [name, body, reason] of [
+    ["in UTF-16", Buffer.from("\ufeffRate limited", "utf16le"), "Copilot returned invalid UTF-8"],
+    ["over the byte limit", JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "x".repeat(8192) } }),
+      "Copilot response exceeds the configured byte limit"],
+  ]) {
+    const f = await fixture(t, () => new Response(body, {
+      status: 429, headers: { "content-type": "application/json", "retry-after": "90", "x-should-retry": "false", "request-id": "req_unreadable" },
+    }), { config: { maxResponseBytes: 4096 } })
+    const response = await f.request()
+    assert.equal(response.status, 429, name)
+    assert.equal(response.headers.get("retry-after"), "90", name)
+    assert.equal(response.headers.get("x-should-retry"), "false", name)
+    assert.equal(response.headers.get("request-id"), "req_unreadable", name)
+    assert.deepEqual(await response.json(), { type: "error", error: {
+      type: "rate_limit_error", message: `Copilot returned HTTP 429 with an error body that could not be read (${reason})`,
+    } }, name)
+  }
+})
+
+// An abort, such as this proxy's own timeout, is not an unreadable body.
+test("an upstream error body that never ends still times out with a 504", async (t) => {
+  const f = await fixture(t, () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode("{")) },
+  }), { status: 429, headers: { "content-type": "application/json", "retry-after": "90" } }), { config: { requestTimeoutMs: 100 } })
+  const response = await f.request()
+  assert.equal(response.status, 504)
+  assert.equal((await response.json()).error.message, "Copilot body read timed out after 100ms")
 })
 
 test("an inference 404 is never replayed against a second transport", async (t) => {
@@ -640,7 +869,8 @@ test("downstream disconnect aborts and cancels the upstream body", { timeout: 25
 })
 
 const linesTo = (lines) => ({ log: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) })
-const outcomes = (lines) => lines.filter((line) => line.startsWith("  <- "))
+// Outcome lines, without the request ID and duration that end them.
+const outcomes = (lines) => lines.filter((line) => line.startsWith("  <- ")).map((line) => line.replace(/ \(#[0-9a-z]{6}, \d+ms\)$/, ""))
 
 // Makes the proxy's response report backpressure until release(), like a
 // client that has stopped reading, while the bytes still reach the socket.
@@ -856,7 +1086,9 @@ test("a sign-in that cannot be read at request time is a final 503 naming the fi
     assert.equal(response.headers.get("x-should-retry"), "false")
     assert.match((await response.json()).error.message, /Run node scripts\/auth\.mjs/)
   }
-  assert.deepEqual(errors.map((line) => /\((\w+)\)/.exec(line)?.[1]), ["ENOENT", "ENOENT", "SyntaxError"])
+  // The ID follows the label, so the command at the end can be copied as it is.
+  assert.deepEqual(errors.map((line) => /^Cannot read the saved GitHub sign-in \(#[0-9a-z]{6}\): (\w+); run node scripts\/auth\.mjs$/.exec(line)?.[1]),
+    ["ENOENT", "ENOENT", "SyntaxError"], errors.join("\n"))
   assert.equal(errors.some((line) => line.includes("gho_fixture_secret") || line.includes(directory)), false)
   assert.equal(f.calls.length, 0)
 })
@@ -876,6 +1108,87 @@ test("a temporary catalog outage permits bounded stale data but never indefinite
   now += 20
   assert.equal((await f.request()).status, 503)
   assert.equal((await fetch(`${f.base}/health`)).status, 200)
+})
+
+// Model listing, inference and token counting all need the catalog first.
+test("a catalog failure with nothing cached reaches every route with Copilot's retry headers and the error type for its status", async (t) => {
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  for (const [status, type, headers] of [
+    [429, "rate_limit_error", { "retry-after": "20", "x-should-retry": "false" }],
+    [503, "overloaded_error", { "retry-after": "3600" }],
+    [529, "overloaded_error", {}],
+  ]) {
+    let discoveries = 0
+    const f = await fixture(t, () => assert.fail("no inference without a catalog"), {
+      catalog: () => {
+        discoveries++
+        return Response.json({ message: "busy" }, { status, headers: { ...headers, "request-id": "req_catalog" } })
+      },
+    })
+    for (const [route, send] of [
+      ["model listing", () => fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })],
+      ["inference", () => f.request()],
+      ["token counting", () => f.request({}, "/v1/messages/count_tokens")],
+    ]) {
+      // A minute later, the failure before is no longer reused.
+      now += 60000
+      const name = `${status} for ${route}`
+      const response = await send()
+      assert.equal(response.status, status, name)
+      assert.equal(response.headers.get("retry-after"), headers["retry-after"] ?? null, name)
+      assert.equal(response.headers.get("x-should-retry"), headers["x-should-retry"] ?? null, name)
+      assert.equal(response.headers.get("request-id"), "req_catalog", name)
+      assert.deepEqual(await response.json(), { type: "error", error: { type, message: `Copilot model discovery returned HTTP ${status}` } }, name)
+    }
+    assert.equal(discoveries, 3, `${status}: one catalog request per route`)
+  }
+})
+
+// The failure is reused until its Retry-After has passed, but for at least a second
+// and at most a minute. Only the request that received it gets Copilot's Retry-After.
+test("a reused catalog failure says how long until the proxy asks Copilot again", async (t) => {
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const past = "Wed, 21 Oct 2015 07:28:00 GMT"
+  for (const [headers, steps] of [
+    // [ms after the failure, the retry-after a request gets, catalog requests so far]
+    [{ "retry-after": "20" }, [[0, "20", 1], [0, "20", 1], [19000, "1", 1], [19999, "1", 1], [20000, "20", 2]]],
+    [{ "retry-after": "3600" }, [[0, "3600", 1], [0, "60", 1], [30000, "30", 1], [59999, "1", 1], [60000, "3600", 2]]],
+    [{ "retry-after": "0" }, [[0, "0", 1], [0, "1", 1], [999, "1", 1], [1000, "0", 2]]],
+    [{ "retry-after": past }, [[0, past, 1], [999, "1", 1], [1000, past, 2]]],
+    [{}, [[0, null, 1], [999, null, 1], [1000, null, 2]]],
+  ]) {
+    let discoveries = 0
+    const f = await fixture(t, () => assert.fail("no inference without a catalog"), {
+      catalog: () => {
+        discoveries++
+        return Response.json({ message: "busy" }, { status: 429, headers: { ...headers, "x-should-retry": "false", "request-id": "req_catalog" } })
+      },
+    })
+    const failedAt = now
+    for (const [elapsed, retryAfter, requests] of steps) {
+      now = failedAt + elapsed
+      const name = `Retry-After ${headers["retry-after"] ?? "none"}, ${elapsed} ms later`
+      const response = await f.request()
+      assert.equal(response.status, 429, name)
+      assert.equal(response.headers.get("retry-after"), retryAfter, name)
+      assert.equal(response.headers.get("x-should-retry"), "false", name)
+      assert.equal(response.headers.get("request-id"), "req_catalog", name)
+      assert.equal(discoveries, requests, name)
+    }
+  }
+})
+
+// With COPILOT_TRANSPORT set, inference does not need the catalog; a rejected sign-in still stops it.
+test("with an explicit transport, a catalog failure fails only model listing, unless Copilot answered 401 or 403", async (t) => {
+  for (const [status, inference, listing] of [[429, 200, 429], [503, 200, 503], [401, 502, 502], [403, 403, 403]]) {
+    const f = await fixture(t, () => Response.json(message()), {
+      config: { transport: "messages" }, catalog: () => Response.json({ message: "refused" }, { status }),
+    })
+    assert.equal((await f.request()).status, inference, `${status}: inference`)
+    assert.equal((await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })).status, listing, `${status}: model listing`)
+  }
 })
 
 test("explicit HTTP retries use separate attempt signals and release cancelled bodies", async (t) => {
@@ -960,6 +1273,42 @@ test("persisted proxy search history remains usable after the search tool is rem
   assert.equal(forwarded.messages[2].content[0].tool_use_id, "srvtoolu_prior")
   assert.match(forwarded.messages[2].content[0].content, /Saved public snippet/)
   assert.equal(forwarded.messages[3].content[0].text, "The earlier answer")
+})
+
+test("persisted proxy search history remains usable on the Chat transport", async (t) => {
+  let forwarded
+  const f = await fixture(t, (call) => {
+    assert.equal(call.url.pathname, "/chat/completions")
+    forwarded = JSON.parse(call.body)
+    return Response.json({ choices: [{ message: { role: "assistant", content: "The summary" }, finish_reason: "stop" }] })
+  }, { config: { transport: "chat" } })
+  // Results as provider search (with a saved snippet) and hosted search (title and URL only) return them.
+  const response = await f.request({ messages: [
+    { role: "user", content: "Look it up" },
+    { role: "assistant", content: [
+      { type: "server_tool_use", id: "srvtoolu_prior", name: "web_search", input: { query: "fixture" } },
+      { type: "web_search_tool_result", tool_use_id: "srvtoolu_prior", content: [
+        { type: "web_search_result", url: "https://example.com/a", title: "Fixture", page_age: null,
+          encrypted_content: Buffer.from("Saved public snippet").toString("base64") },
+        { type: "web_search_result", url: "https://example.org/b", title: "Cited", encrypted_content: "", page_age: null },
+      ] },
+      { type: "text", text: "The earlier answer" },
+    ] },
+    { role: "user", content: "Summarize that answer" },
+  ] })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).content[0].text, "The summary")
+  assert.equal(forwarded.tools, undefined)
+  assert.deepEqual(forwarded.messages[1].tool_calls, [
+    { id: "srvtoolu_prior", type: "function", function: { name: "web_search", arguments: '{"query":"fixture"}' } },
+  ])
+  assert.equal(forwarded.messages[2].role, "tool")
+  assert.equal(forwarded.messages[2].tool_call_id, "srvtoolu_prior")
+  assert.match(forwarded.messages[2].content, /\(https:\/\/example\.com\/a\)\nSaved public snippet/)
+  assert.match(forwarded.messages[2].content, /\(https:\/\/example\.org\/b\)/)
+  assert.deepEqual(forwarded.messages.slice(3), [
+    { role: "assistant", content: "The earlier answer" }, { role: "user", content: "Summarize that answer" },
+  ])
 })
 
 test("contradictory zero-use forced search is rejected before starting SSE or contacting Copilot", async (t) => {
@@ -1210,7 +1559,8 @@ const emulationRound = (body, rounds) => {
     ? message([{ type: "tool_use", id: "toolu_s", name: "web_search", input: { query: "node lts" } }], "tool_use")
     : message([{ type: "text", text: "Emulated answer" }])))
 }
-const warningsTo = (warnings) => ({ log() {}, error() {}, warn: (line) => warnings.push(line) })
+// Warnings, without the ID of the request that logged them.
+const warningsTo = (warnings) => ({ log() {}, error() {}, warn: (line) => warnings.push(line.replace(/ \(#[0-9a-z]{6}\)/, "")) })
 async function until(ready, ms = 2000) {
   for (const end = performance.now() + ms; !ready();) {
     if (performance.now() > end) throw new Error("condition not reached")
@@ -1367,6 +1717,52 @@ test("a rate-limited hosted search falls back at once, pauses hosted search and 
   assert.equal(parsedEvents(await second.text()).at(-1).type, "message_stop")
   assert.deepEqual(paths, ["/v1/messages", "/v1/messages"], "hosted search stays paused for the Retry-After period")
 })
+
+// The first search gets its 429 once the second is waiting, or reaches its search deadline.
+for (const [name, answered, config, warning] of [
+  ["got a 429", true, {}, "Hosted web search failed (429); using provider search for the next 60s"],
+  ["timed out", false, { searchTimeoutMs: 500 }, "Hosted web search timed out after 500ms; using provider search for the next 60s"],
+]) {
+  test(`a hosted search that waited for admission while another ${name} is not sent, and both fall back`, { timeout: 5000 }, async (t) => {
+    const paths = []
+    const logged = []
+    const warnings = []
+    const rateLimited = () => Response.json({ error: { message: "rate limited" } }, { status: 429, headers: { "retry-after": "60" } })
+    let answer
+    const f = await fixture(t, (call) => {
+      paths.push(call.url.pathname)
+      if (call.url.pathname === "/responses") {
+        if (answer) return rateLimited()
+        return new Promise((resolve) => { answer = () => resolve(rateLimited()) })
+      }
+      // Each search's first round searches, and its second answers.
+      return streamResponse(nativeFrames(JSON.parse(call.body).messages.length === 1
+        ? message([{ type: "tool_use", id: "toolu_s", name: "web_search", input: { query: "node lts" } }], "tool_use")
+        : message([{ type: "text", text: "Emulated answer" }])))
+    }, {
+      ...withLuna, config: { maxConcurrentRequests: 1, ...config }, searchProvider: async () => [providerResult],
+      // Without the request IDs, which the logging tests check.
+      logger: {
+        log: (line) => logged.push(line.replace(/ \(#[0-9a-z]{6}\)/, "")),
+        warn: (line) => warnings.push(line.replace(/ \(#[0-9a-z]{6}\)/, "")),
+        error() {},
+      },
+    })
+    const first = f.request(nestedWebSearch({ stream: false }))
+    await until(() => answer)
+    const second = f.request(nestedWebSearch({ stream: false }))
+    // Once its request is logged, the second search is waiting for the only admission slot.
+    await until(() => logged.filter((line) => line.includes("/v1/messages")).length === 2)
+    if (answered) answer()
+    for (const response of [await first, await second]) {
+      assert.equal(response.status, 200, name)
+      assert.equal((await response.json()).content.at(-1).text, "Emulated answer", name)
+    }
+    assert.equal(paths.filter((path) => path === "/responses").length, 1, name)
+    assert.deepEqual(warnings, [warning], name)
+    assert.ok(logged.includes("  search: providers (hosted search paused for 60s)"), name)
+  })
+}
 
 test("hosted search is attempted once even when Copilot retries are enabled", async (t) => {
   const paths = []
@@ -1758,7 +2154,7 @@ test("unknown search tool fields and an unused user_location are reported once, 
   const rounds = []
   const f = await fixture(t, (call) => emulationRound(JSON.parse(call.body), rounds), {
     config: { webSearchMode: "providers" }, searchProvider: async () => [providerResult],
-    logger: { log() {}, error() {}, warn: (line) => warnings.push(line) },
+    logger: warningsTo(warnings),
   })
   const fields = Object.fromEntries(["a\n[2026-11-18] POST /v1/messages", "b", "c", "d", "e", "f", "g"].map((name) => [name, true]))
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -1856,6 +2252,28 @@ for (const [name, frames] of [
     if (name === "sends an error event") assert.equal(events.at(-1).error.type, "overloaded_error")
   })
 }
+
+// Search emulation streams its generations even for a client that is not streaming.
+test("an error event in a search generation gives a JSON client the status of its type", async (t) => {
+  for (const [type, status] of [
+    ["overloaded_error", 529], ["rate_limit_error", 429], ["invalid_request_error", 400], ["api_error", 500],
+    ["unlisted_error", 502],
+    // Not a rejected sign-in, which a 401 would report: Copilot accepted it when it answered 200.
+    ["authentication_error", 502],
+  ]) {
+    const envelope = { type: "error", error: { type, message: "Fixture failure" }, request_id: "req_inner" }
+    const frames = event("message_start", { type: "message_start", message: { ...message(), content: [], stop_reason: null } }) + event("error", envelope)
+    const f = await fixture(t, () => streamResponse(frames), {
+      config: { webSearchMode: "providers" }, searchProvider: async () => assert.fail("no search without a complete generation"),
+    })
+    const response = await f.request(nestedWebSearch({ stream: false }))
+    assert.equal(response.status, status, type)
+    assert.deepEqual(await response.json(), envelope, type)
+    // A streaming client gets the event itself, whatever its type.
+    const events = parsedEvents(await (await f.request(nestedWebSearch())).text())
+    assert.deepEqual(events.at(-1), envelope, `${type} streamed`)
+  }
+})
 
 test("a chat stream that ends without finishing reports an error, never a finished message", async (t) => {
   const frames = `data: ${JSON.stringify({ choices: [{ delta: { content: "partial" } }] })}\n\n`
