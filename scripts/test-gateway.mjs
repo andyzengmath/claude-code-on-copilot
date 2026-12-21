@@ -296,8 +296,10 @@ test("Copilot rejecting the GitHub sign-in is a final 502 naming the fix, so onl
       type: "api_error", message: "Copilot rejected the saved GitHub sign-in (HTTP 401). Run node scripts/auth.mjs to sign in again.",
     } }, name)
     // The operator is told too, including before inference starts, on a line with the request's ID.
+    // Without a request line, that line gives the time.
     assert.equal(errors.length, 1, name)
-    assert.match(errors[0], /^Proxy request failed \(#[0-9a-z]{6}\): Copilot rejected the saved GitHub sign-in \(HTTP 401\); run node scripts\/auth\.mjs$/, name)
+    assert.match(errors[0], new RegExp(`^${options.catalog ? "\\[\\d{4}-[^\\]]+\\] " : ""}Proxy request failed \\(#[0-9a-z]{6}\\): ` +
+      "Copilot rejected the saved GitHub sign-in \\(HTTP 401\\); run node scripts/auth\\.mjs$"), name)
   }
 })
 
@@ -310,7 +312,7 @@ test("failures before inference are logged, but the client's own mistakes are no
   assert.equal((await f.request()).status, 503)
   assert.equal((await f.request({ max_tokens: -1 })).status, 400)
   assert.equal(errors.length, 1, errors.join("\n"))
-  assert.match(errors[0], /^Proxy request failed \(#[0-9a-z]{6}\): 503 [a-z_]+ from the model catalog: Copilot model discovery /)
+  assert.match(errors[0], /^\[\d{4}-\d\d-\d\dT[\d:.]+Z\] Proxy request failed \(#[0-9a-z]{6}\): 503 [a-z_]+ from the model catalog: Copilot model discovery /)
   assert.equal(errors[0].includes("private upstream detail"), false)
 })
 
@@ -350,17 +352,22 @@ test("failure log lines name the request and the cause, but never Copilot's text
     failure: "502 api_error from the proxy: Copilot stream ended before a complete message_stop",
   }, {
     name: "a Copilot error in the stream",
-    upstream: () => streamResponse(started + event("error", { type: "error", error: { type: "overloaded_error", message: `Overloaded ${secret}` } })),
+    upstream: () => new Response(started + event("error", { type: "error", error: { type: "overloaded_error", message: `Overloaded ${secret}` } }), {
+      headers: { "content-type": "text/event-stream", "request-id": "req_stream-1" },
+    }),
     body: { stream: true },
-    outcome: "upstream error: overloaded_error",
+    outcome: "upstream error: overloaded_error, request-id req_stream-1",
   }, {
     name: "a request that legacy Chat cannot carry",
     options: { config: { transport: "chat" } },
     body: { messages: [{ role: "user", content: [document] }] },
     failure: /^400 invalid_request_error from the client's request: This content block type \(documents, /,
   }, {
+    // Its message can also hold lines that look like stack frames.
     name: "an unexpected exception, whose message can quote its input",
-    upstream: () => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError(`Unexpected ${secret}`)) } })),
+    upstream: () => new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError(`Unexpected ${secret}\n    at ${secret} (planted.mjs:1:1)`)) },
+    })),
     failure: /^500 TypeError in the proxy at [^/\\]+$/,
   }, {
     name: "an account without Copilot",
@@ -384,14 +391,17 @@ test("failure log lines name the request and the cause, but never Copilot's text
     const lines = logged.map(({ line }) => line)
     assert.equal(lines.some((line) => line.includes(secret)), false, `${name}:\n${lines.join("\n")}`)
     const requests = lines.filter((line) => / POST \/v1\/messages \| model: /.test(line))
-    const failures = logged.filter(({ line }) => line.startsWith("Proxy request failed"))
+    // A failure before inference has no request line, so its line gives the time.
+    const failures = logged.map(({ kind, line }) => ({ kind, parts: /^(\[\d{4}-\d\d-\d\dT[\d:.]+Z\] )?Proxy request failed \(#([0-9a-z]{6})\): (.*)$/.exec(line) }))
+      .filter(({ parts }) => parts)
     assert.equal(requests.length, inference ? 1 : 0, name)
-    const id = inference ? /\] #([0-9a-z]{6}) POST /.exec(requests[0])?.[1] : /^Proxy request failed \(#([0-9a-z]{6})\)/.exec(failures[0]?.line)?.[1]
+    const id = inference ? /\] #([0-9a-z]{6}) POST /.exec(requests[0])?.[1] : failures[0]?.parts[2]
     assert.ok(id, `${name}:\n${lines.join("\n")}`)
     if (failure) {
       assert.deepEqual(failures.map(({ kind }) => kind), [level], `${name}:\n${lines.join("\n")}`)
-      const cause = failures[0].line.slice(`Proxy request failed (#${id}): `.length)
-      assert.ok(failures[0].line.startsWith(`Proxy request failed (#${id}): `), name)
+      const [, time, failureId, cause] = failures[0].parts
+      assert.equal(failureId, id, name)
+      assert.equal(Boolean(time), !inference, name)
       if (typeof failure === "string") assert.equal(cause, failure, name)
       else assert.match(cause, failure, name)
     } else assert.equal(failures.length, 0, name)
@@ -1046,7 +1056,9 @@ test("a sign-in that cannot be read at request time is a final 503 naming the fi
     assert.equal(response.headers.get("x-should-retry"), "false")
     assert.match((await response.json()).error.message, /Run node scripts\/auth\.mjs/)
   }
-  assert.deepEqual(errors.map((line) => /\((\w+)\)/.exec(line)?.[1]), ["ENOENT", "ENOENT", "SyntaxError"])
+  // The ID follows the label, so the command at the end can be copied as it is.
+  assert.deepEqual(errors.map((line) => /^Cannot read the saved GitHub sign-in \(#[0-9a-z]{6}\): (\w+); run node scripts\/auth\.mjs$/.exec(line)?.[1]),
+    ["ENOENT", "ENOENT", "SyntaxError"], errors.join("\n"))
   assert.equal(errors.some((line) => line.includes("gho_fixture_secret") || line.includes(directory)), false)
   assert.equal(f.calls.length, 0)
 })

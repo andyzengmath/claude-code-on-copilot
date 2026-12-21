@@ -82,11 +82,19 @@ function failureOrigin(ctx, error) {
   return error?.status >= 400 && error.status < 500 && error.status !== 429 ? "client" : "proxy"
 }
 
-// The first stack frames, without directories, which can name the user.
+// The first stack frames, without directories, which can name the user. The
+// stack starts with the message, whose lines could look like frames.
 function stackFrames(error) {
-  const frames = typeof error?.stack === "string" ? error.stack.split("\n").filter((line) => /^\s+at /.test(line)).slice(0, 3)
-    .map((line) => printable(line.trim().slice(3).replace(/[^\s()]*[\\/]/g, ""))) : []
+  const lines = typeof error?.stack === "string" ? error.stack.split("\n").slice(String(error.message).split("\n").length) : []
+  const frames = lines.filter((line) => /^\s+at /.test(line)).slice(0, 3)
+    .map((line) => printable(line.trim().slice(3).replace(/[^\s()]*[\\/]/g, "")))
   return frames.length ? ` at ${frames.join(", ")}` : ""
+}
+
+// Copilot's request ID, from a response header or an error body.
+function copilotRequestId(header, body) {
+  return [header("request-id"), header("x-request-id"), header("x-github-request-id"), body?.request_id]
+    .map((value) => identifier(value)).find(Boolean)
 }
 
 // A failure's cause for the log. Copilot's message can quote the prompt, so
@@ -97,8 +105,7 @@ function failureCause(error, origin) {
   const type = errorTypeName(error?.type) ?? errorType(status)
   if (origin === "copilot") {
     const headers = error.headers ?? {}
-    const requestId = [headers["request-id"], headers["x-request-id"], headers["x-github-request-id"], error.envelope?.request_id]
-      .map((value) => identifier(value)).find(Boolean)
+    const requestId = copilotRequestId((name) => headers[name], error.envelope)
     const code = identifier(error.envelope?.error?.code)
     const details = [code && `code ${code}`, requestId && `request-id ${requestId}`].filter(Boolean)
     return `${status} ${type} from Copilot${details.length ? ` (${details.join(", ")})` : ""}`
@@ -258,7 +265,7 @@ export function createProxyServer({
     try {
       return await readToken()
     } catch (error) {
-      logger.error(`Cannot read the saved GitHub sign-in (${typeof error?.code === "string" ? error.code : error?.name ?? "error"}); run ${signInCommand}`)
+      logger.error(`Cannot read the saved GitHub sign-in: ${typeof error?.code === "string" ? error.code : error?.name ?? "error"}; run ${signInCommand}`)
       const failure = new ProxyError(503, `The proxy cannot read the saved GitHub sign-in. Run ${signInCommand} to sign in again.`,
         "api_error", { "x-should-retry": "false" })
       failure.logged = true
@@ -449,9 +456,11 @@ export function createProxyServer({
         return done
       }, config.maxEventBytes)
       if (!terminal) throw new ProxyError(502, "Copilot stream ended before a complete message_stop")
-      // A Copilot error event reaches the client as sent; the log names its type.
+      // A Copilot error event reaches the client as sent; the log names its
+      // type and Copilot's request ID.
       const type = errorTypeName(state.error?.error?.type)
-      ctx.outcome = state.error ? `upstream error${type ? `: ${type}` : ""}` : "complete"
+      const requestId = copilotRequestId((name) => upstream.response.headers.get(name))
+      ctx.outcome = state.error ? `upstream error${type ? `: ${type}` : ""}${requestId ? `, request-id ${requestId}` : ""}` : "complete"
     } else {
       const frames = []
       const translator = createStreamTranslator(body.model, { write(frame) { frames.push(frame); return true } })
@@ -515,9 +524,11 @@ export function createProxyServer({
       // such as a catalog outage or a model that policy disables, but not the
       // client's own mistakes found before inference, or an unreadable
       // sign-in, which getToken already logged.
-      if (signIn) output.error(`Proxy request failed (#${ctx.id}): Copilot rejected the saved GitHub sign-in (HTTP 401); run ${signInCommand}`)
+      // A failure before inference has no request line, so it gives the time itself.
+      const failed = `${ctx.inference ? "" : `[${new Date().toISOString()}] `}Proxy request failed (#${ctx.id}): `
+      if (signIn) output.error(`${failed}Copilot rejected the saved GitHub sign-in (HTTP 401); run ${signInCommand}`)
       else if (ctx.authorized && !error.logged && (ctx.inference || origin !== "client")) {
-        const line = `Proxy request failed (#${ctx.id}): ${failureCause(error, origin)}`
+        const line = `${failed}${failureCause(error, origin)}`
         if (origin === "catalog" && error.status < 500) output.warn(line)
         else output.error(line)
       }

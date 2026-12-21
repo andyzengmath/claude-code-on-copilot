@@ -496,10 +496,10 @@ Each request has an ID, such as `#k3x9qa`, on all of its log lines. The request 
 
 - `Proxy request failed (#k3x9qa): 400 invalid_request_error from Copilot (code model_max_prompt_tokens_exceeded, request-id …)`: Copilot rejected the request. The log names Copilot's error code and request ID, but never its message, which can quote your prompt; Claude Code shows the message.
 - `… from the proxy: Copilot request timed out after 120000ms`: the proxy ended the request, for the reason shown.
-- `… from the model catalog: Copilot reports model claude-opus-5.5 as disabled`: the account can't use the model, it isn't in the catalog, or the catalog is unavailable. These requests never reach a model, so they have no request line.
+- `… from the model catalog: Copilot reports model claude-opus-5.5 as disabled`: the account can't use the model, it isn't in the catalog, or the catalog is unavailable. These requests never reach a model, so they have no request line, and their failure line starts with the time.
 - `… from the client's request: …`: the request can't be sent to Copilot as it is.
 
-A Copilot error in the middle of a reply ends with an outcome such as `<- upstream error: overloaded_error`. Other lines written while a request runs also name its ID, such as `search (#k3x9qa): providers …` or a retry warning. Mistakes in a request that the proxy finds before it reaches Copilot, such as an invalid body, aren't logged; the client gets the error.
+A Copilot error in the middle of a reply ends with an outcome such as `<- upstream error: overloaded_error, request-id …`. Other lines written while a request runs also name its ID, such as `search (#k3x9qa): providers …` or a retry warning. Mistakes in a request that the proxy finds before it resolves the model, such as an invalid body, aren't logged; the client gets the error.
 
 </details>
 
@@ -542,7 +542,7 @@ Earlier versions of this README and of the `/setup-copilot` command used `ANTHRO
 
 </details>
 
-Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request, which share its ID, and the version and build that the proxy prints when it starts.
+Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request, which share its ID, and the version and build that the proxy prints when it starts. With Docker, run `docker compose logs proxy` from the checkout to see that line.
 
 ## Documentation
 
