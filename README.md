@@ -40,6 +40,7 @@ You need:
 - a GitHub account with Copilot access to the requested model; organization policy may restrict access;
 - [Node.js](https://nodejs.org/) 22 or later, also with Docker, because signing in and creating the local key run on your machine;
 - [Claude Code](https://code.claude.com/docs/en/setup);
+- [Git](https://git-scm.com/downloads): until the package is on npm, `npx` gets it from GitHub with Git. Without Git, [download the code as a ZIP file](https://github.com/andyzengmath/claude-code-on-copilot/archive/refs/heads/main.zip), extract it, and run the commands for a clone from that folder;
 - Bash for the launcher: on macOS and Linux, or Git for Windows, whose Bash the `npx` launcher also finds from PowerShell. Without it, follow [Windows (PowerShell)](#windows-powershell) instead;
 - optionally, [Docker](https://www.docker.com/) with the `docker compose` plugin.
 
