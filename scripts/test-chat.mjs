@@ -140,18 +140,27 @@ test("assistant history preserves custom calls without inventing missing inputs"
 
 test("request maps sampling, preserves max_tokens zero, and never normalizes models", () => {
   const body = build(request({
-    max_tokens: 0, temperature: 0, top_p: 0, stop_sequences: ["end"],
+    max_tokens: 0, temperature: 0, top_p: 0,
   }))
   assert.equal(body.model, "claude-sonnet-4-5")
   assert.equal(body.max_tokens, 0)
   assert.equal(body.temperature, 0)
   assert.equal(body.top_p, 0)
-  assert.deepEqual(body.stop, ["end"])
   assert.equal(body.stream, false)
   assert.equal(Object.hasOwn(body, "stream_options"), false)
   assert.equal(build(request({ max_tokens: undefined })).max_tokens, 4096)
   assert.equal(build(request(), { model: "resolved" }).model, "resolved")
   assert.deepEqual(build(request({ stream: true })).stream_options, { include_usage: true })
+})
+
+// Clients read stop_reason "stop_sequence" and the matched sequence, which a
+// Chat completion cannot report: its "stop" finish also means a natural end.
+test("custom stop sequences are rejected because Chat cannot report which one matched", () => {
+  for (const stream of [false, true]) {
+    assert.throws(() => build(request({ stream, stop_sequences: ["END"] })), (error) => error.status === 400 &&
+      error.type === "invalid_request_error" && /which stop sequence matched.*use native Messages/.test(error.message))
+    assert.equal(Object.hasOwn(build(request({ stream, stop_sequences: [] })), "stop"), false)
+  }
 })
 
 test("tool choice mappings and parallel control preserve caller intent", () => {

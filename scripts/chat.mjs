@@ -201,10 +201,11 @@ export function buildChatRequest(request, { model = request?.model, modelInfo = 
       result[key] = request[key]
     }
   }
+  // A Chat "stop" finish does not say whether a stop sequence matched, so a
+  // reply could never report Anthropic's stop_reason "stop_sequence".
   if (request.stop_sequences !== undefined) {
-    if (!Array.isArray(request.stop_sequences) || request.stop_sequences.length > 4 ||
-        request.stop_sequences.some((stop) => !present(stop))) failRequest("Legacy Chat supports at most four nonempty stop sequences")
-    result.stop = request.stop_sequences
+    if (!Array.isArray(request.stop_sequences)) failRequest("stop_sequences must be an array")
+    if (request.stop_sequences.length) failRequest("Legacy Chat cannot report which stop sequence matched")
   }
   if (request.tools !== undefined) result.tools = translateTools(request.tools)
   if (request.tool_choice !== undefined) {
