@@ -70,7 +70,7 @@ The sign-in uses the device flow of [OpenCode](https://github.com/anomalyco/open
 
 To revoke access, open GitHub's **Settings > Applications > Authorized OAuth Apps**, choose **OpenCode** ([direct link](https://github.com/settings/connections/applications/Ov23li8tweQw6odWQebz)) and click **Revoke**, then delete the auth file. Revoking also signs out OpenCode itself if you use it with the same GitHub account.
 
-To sign in through an OAuth app that you or your organization registered instead, enable device flow in the app's settings and set `COPILOT_OAUTH_CLIENT_ID` to its client ID when you sign in. The auth file records which app issued the sign-in. When that isn't the configured app, which is OpenCode's while the variable is unset, signing in asks you to authorize the configured app and replaces the saved sign-in only after you do; the proxy uses whichever sign-in is saved. Copilot doesn't necessarily accept tokens from every app; if it doesn't, the sign-in reports `Copilot not ready`.
+To sign in through an OAuth app that you or your organization registered instead, enable device flow in the app's settings and set `COPILOT_OAUTH_CLIENT_ID` to its client ID when you sign in. The auth file records which app issued the sign-in. When that isn't the configured app, which is OpenCode's while the variable is unset, signing in asks you to authorize the configured app and replaces the saved sign-in only after you do; the proxy uses whichever sign-in is saved. To go back, unset `COPILOT_OAUTH_CLIENT_ID` and sign in again. Copilot doesn't necessarily accept tokens from every app; if it doesn't, the sign-in reports `Copilot not ready`.
 
 </details>
 
