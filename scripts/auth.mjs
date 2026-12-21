@@ -252,6 +252,9 @@ export async function main({ proxyCommand = "node scripts/proxy.mjs" } = {}) {
     onDeviceCode: ({ user_code, verification_uri }) => {
       console.log(`Open this URL in your browser: ${verification_uri}`)
       console.log(`Enter the device code: ${user_code}`)
+      if (oauthClientId() === OPENCODE_CLIENT_ID) {
+        console.log("GitHub will ask you to authorize OpenCode: this project signs in through OpenCode's public OAuth app.")
+      }
       console.log("Waiting for authorization...")
     },
   })

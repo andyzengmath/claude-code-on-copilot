@@ -718,23 +718,38 @@ function oauthClientIdSetter(t) {
   return set
 }
 
-test("device sign-in uses OpenCode's OAuth app, which the README names, unless COPILOT_OAUTH_CLIENT_ID sets another", async (t) => {
-  const { authenticate } = await authentication()
+test("device sign-in uses and names OpenCode's OAuth app, as the README does, unless COPILOT_OAUTH_CLIENT_ID sets another", async (t) => {
+  const { main } = await authentication()
   const setClientId = oauthClientIdSetter(t)
+  // main() is the CLI: it uses global fetch, the real clock and COPILOT_AUTH_FILE.
+  const authFile = process.env.COPILOT_AUTH_FILE
+  t.after(() => {
+    if (authFile === undefined) delete process.env.COPILOT_AUTH_FILE
+    else process.env.COPILOT_AUTH_FILE = authFile
+  })
+  let fetchImpl
+  t.mock.method(globalThis, "fetch", (url, init) => fetchImpl(url, init))
+  const log = t.mock.method(console, "log", () => {})
+  const notice = "GitHub will ask you to authorize OpenCode: this project signs in through OpenCode's public OAuth app."
   for (const [setting, expected] of [[undefined, "Ov23li8tweQw6odWQebz"], ["", "Ov23li8tweQw6odWQebz"],
     ["Iv1.fixture_app-01", "Iv1.fixture_app-01"]]) {
     setClientId(setting)
     const { filePath } = await fixture(t)
-    const run = scenario()
+    process.env.COPILOT_AUTH_FILE = filePath
+    const run = scenario({ deviceData: device({ interval: 0.001 }) })
     const clientIds = []
-    await authenticate({
-      filePath, ...run.options,
-      fetchImpl: (url, init) => {
-        if (init.body) clientIds.push(JSON.parse(init.body).client_id)
-        return run.options.fetchImpl(url, init)
-      },
-    })
+    fetchImpl = (url, init) => {
+      if (init.body) clientIds.push(JSON.parse(init.body).client_id)
+      return run.options.fetchImpl(url, init)
+    }
+    log.mock.resetCalls()
+    await main()
     assert.deepEqual(clientIds, [expected, expected], "the device code request and the poll must both use the chosen app")
+    const lines = log.mock.calls.map(({ arguments: [line] }) => line)
+    const code = lines.indexOf("Enter the device code: FIXTURE")
+    assert.ok(code >= 0, "sign-in must print the device code")
+    assert.equal(lines.indexOf(notice), expected === "Ov23li8tweQw6odWQebz" ? code + 1 : -1,
+      "the OpenCode notice must follow the device code, and only when the sign-in uses OpenCode's app")
   }
   const readme = await readFile(new URL("../README.md", import.meta.url), "utf8")
   assert.ok(readme.includes("https://github.com/settings/connections/applications/Ov23li8tweQw6odWQebz"),
