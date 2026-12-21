@@ -306,7 +306,125 @@ test("failures before inference are logged, but the client's own mistakes are no
   })
   assert.equal((await f.request()).status, 503)
   assert.equal((await f.request({ max_tokens: -1 })).status, 400)
-  assert.deepEqual(errors, ["Proxy request failed: 503 ProxyError"])
+  assert.equal(errors.length, 1, errors.join("\n"))
+  assert.match(errors[0], /^Proxy request failed \(#[0-9a-z]{6}\): 503 [a-z_]+ from the model catalog: Copilot model discovery /)
+  assert.equal(errors[0].includes("private upstream detail"), false)
+})
+
+// Each failure is logged with its request ID and cause. Copilot's own message
+// can quote the prompt, so it never reaches the log: the planted secret shows it.
+test("failure log lines name the request and the cause, but never Copilot's text", async (t) => {
+  const secret = "planted-secret-7f3e9a"
+  const started = event("message_start", { type: "message_start", message: { ...message(), content: [], stop_reason: null } })
+  const document = { type: "document", source: { type: "base64", media_type: "application/pdf", data: Buffer.from(secret).toString("base64") } }
+  for (const scenario of [{
+    name: "a prompt that is too long",
+    upstream: () => Response.json({ error: { message: `prompt token count is too large: ${secret}`, code: "model_max_prompt_tokens_exceeded" } }, {
+      status: 400, headers: { "x-request-id": "req_fixture-2" },
+    }),
+    failure: "400 invalid_request_error from Copilot (code model_max_prompt_tokens_exceeded, request-id req_fixture-2)",
+  }, {
+    name: "an unsupported tool choice",
+    upstream: () => Response.json({ type: "error", error: { type: "invalid_request_error", message: `tool_choice ${secret}` } }, {
+      status: 400, headers: { "request-id": "req_fixture-1" },
+    }),
+    failure: "400 invalid_request_error from Copilot (request-id req_fixture-1)",
+  }, {
+    name: "a gateway's HTML error page",
+    upstream: () => new Response(`<html><body>${secret}</body></html>`, {
+      status: 500, headers: { "content-type": "text/html", "x-github-request-id": "ABCD:12EF:3456:7890" },
+    }),
+    failure: "500 api_error from Copilot (request-id ABCD:12EF:3456:7890)",
+  }, {
+    name: "a response that never starts",
+    upstream: (call) => new Promise((resolve, reject) => call.signal.addEventListener("abort", () => reject(call.signal.reason))),
+    options: { config: { nonStreamingTimeoutMs: 50 } },
+    failure: "504 api_error from the proxy: Copilot request timed out after 50ms",
+  }, {
+    name: "a stream cut short",
+    upstream: () => streamResponse(started),
+    body: { stream: true },
+    failure: "502 api_error from the proxy: Copilot stream ended before a complete message_stop",
+  }, {
+    name: "a Copilot error in the stream",
+    upstream: () => streamResponse(started + event("error", { type: "error", error: { type: "overloaded_error", message: `Overloaded ${secret}` } })),
+    body: { stream: true },
+    outcome: "upstream error: overloaded_error",
+  }, {
+    name: "a request that legacy Chat cannot carry",
+    options: { config: { transport: "chat" } },
+    body: { messages: [{ role: "user", content: [document] }] },
+    failure: /^400 invalid_request_error from the client's request: This content block type \(documents, /,
+  }, {
+    name: "an unexpected exception, whose message can quote its input",
+    upstream: () => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError(`Unexpected ${secret}`)) } })),
+    failure: /^500 TypeError in the proxy at [^/\\]+$/,
+  }, {
+    name: "an account without Copilot",
+    options: { catalog: () => new Response(secret, { status: 403 }) },
+    failure: /^403 permission_error from the model catalog: Copilot model discovery /, level: "warn", inference: false,
+  }, {
+    name: "a model that policy disables",
+    body: { model: "claude-opus-disabled" },
+    failure: "403 permission_error from the model catalog: Copilot reports model claude-opus-disabled as disabled", level: "warn", inference: false,
+  }, {
+    name: "a model missing from the catalog",
+    body: { model: "claude-sonnet-404" },
+    failure: /^400 invalid_request_error from the model catalog: Model claude-sonnet-404 is not in the current Copilot catalog\./, level: "warn", inference: false,
+  }]) {
+    const { name, upstream = () => Response.json(message()), options = {}, body = {}, failure, level = "error", inference = true } = scenario
+    const logged = []
+    const record = (kind) => (line) => logged.push({ kind, line })
+    const f = await fixture(t, upstream, { ...options, logger: { log: record("log"), warn: record("warn"), error: record("error") } })
+    await (await f.request(body)).arrayBuffer().catch(() => {})
+    await until(() => !inference || logged.some(({ line }) => line.startsWith("  <- ")))
+    const lines = logged.map(({ line }) => line)
+    assert.equal(lines.some((line) => line.includes(secret)), false, `${name}:\n${lines.join("\n")}`)
+    const requests = lines.filter((line) => / POST \/v1\/messages \| model: /.test(line))
+    const failures = logged.filter(({ line }) => line.startsWith("Proxy request failed"))
+    assert.equal(requests.length, inference ? 1 : 0, name)
+    const id = inference ? /\] #([0-9a-z]{6}) POST /.exec(requests[0])?.[1] : /^Proxy request failed \(#([0-9a-z]{6})\)/.exec(failures[0]?.line)?.[1]
+    assert.ok(id, `${name}:\n${lines.join("\n")}`)
+    if (failure) {
+      assert.deepEqual(failures.map(({ kind }) => kind), [level], `${name}:\n${lines.join("\n")}`)
+      const cause = failures[0].line.slice(`Proxy request failed (#${id}): `.length)
+      assert.ok(failures[0].line.startsWith(`Proxy request failed (#${id}): `), name)
+      if (typeof failure === "string") assert.equal(cause, failure, name)
+      else assert.match(cause, failure, name)
+    } else assert.equal(failures.length, 0, name)
+    const outcome = lines.filter((line) => line.startsWith("  <- "))
+    if (inference) {
+      assert.equal(outcome.length, 1, name)
+      assert.match(outcome[0], new RegExp(`^  <- ${scenario.outcome ?? "failed"} \\(#${id}, \\d+ms\\)$`), name)
+    } else assert.deepEqual(outcome, [], name)
+  }
+})
+
+test("concurrent failures can each be traced from their request line to their outcome", async (t) => {
+  const lines = []
+  let release
+  const bothSent = new Promise((resolve) => { release = resolve })
+  const f = await fixture(t, async (call) => {
+    const { model } = JSON.parse(call.body)
+    await bothSent
+    return model === "claude-sonnet-5"
+      ? Response.json({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }, { status: 529 })
+      : Response.json({ type: "error", error: { type: "invalid_request_error", message: "Invalid" } }, { status: 400 })
+  }, { logger: linesTo(lines) })
+  const responses = Promise.all([f.request({ model: "claude-sonnet-5" }), f.request({ model: "claude-haiku-4-5" })])
+  await until(() => f.calls.filter((call) => call.url.pathname === "/v1/messages").length === 2)
+  release()
+  for (const response of await responses) await response.arrayBuffer()
+  await until(() => outcomes(lines).length === 2)
+  const ids = new Set()
+  for (const [model, failure] of [["claude-sonnet-5", "529 overloaded_error"], ["claude-haiku-4.5", "400 invalid_request_error"]]) {
+    const id = lines.find((line) => line.includes(`| model: "${model}" |`))?.match(/\] #([0-9a-z]{6}) /)?.[1]
+    assert.ok(id, lines.join("\n"))
+    ids.add(id)
+    assert.ok(lines.includes(`Proxy request failed (#${id}): ${failure} from Copilot`), lines.join("\n"))
+    assert.ok(lines.some((line) => line.startsWith(`  <- failed (#${id}, `)), lines.join("\n"))
+  }
+  assert.equal(ids.size, 2)
 })
 
 test("health proves possession of the local key only for a well-formed nonce", async (t) => {
@@ -640,7 +758,8 @@ test("downstream disconnect aborts and cancels the upstream body", { timeout: 25
 })
 
 const linesTo = (lines) => ({ log: (line) => lines.push(line), warn: (line) => lines.push(line), error: (line) => lines.push(line) })
-const outcomes = (lines) => lines.filter((line) => line.startsWith("  <- "))
+// Outcome lines, without the request ID and duration that end them.
+const outcomes = (lines) => lines.filter((line) => line.startsWith("  <- ")).map((line) => line.replace(/ \(#[0-9a-z]{6}, \d+ms\)$/, ""))
 
 // Makes the proxy's response report backpressure until release(), like a
 // client that has stopped reading, while the bytes still reach the socket.

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { timingSafeEqual, createHmac } from "node:crypto"
+import { timingSafeEqual, createHmac, randomInt } from "node:crypto"
 import { once } from "node:events"
 import { createServer } from "node:http"
 import { createServer as createTcpServer } from "node:net"
@@ -49,6 +49,53 @@ function signInRejected(error, signInCommand) {
 function fieldList(names) {
   const shown = names.slice(0, 5).map((name) => JSON.stringify(name.slice(0, 64))).join(", ")
   return names.length > 5 ? `${shown} and ${names.length - 5} more` : shown
+}
+
+// Values from Copilot are logged only when they look like identifiers.
+const identifier = (value, pattern = /^[A-Za-z0-9._:-]{1,80}$/) => typeof value === "string" && pattern.test(value) ? value : undefined
+const errorTypeName = (value) => identifier(value, /^[a-z_]{1,40}$/)
+// The proxy's own messages can include a model name, from the request or the catalog.
+const printable = (text) => String(text).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").slice(0, 300)
+
+// An error built from Copilot's error response, whose text is never logged.
+function copilotError(error) {
+  error.origin = "copilot"
+  return error
+}
+
+// Where a failure comes from: Copilot's own error response, the model catalog
+// (including policy), the client's request, or the proxy. nativeMessage()
+// keeps the envelope of a Copilot error event.
+function failureOrigin(ctx, error) {
+  if (error?.origin === "copilot" || error?.envelope) return "copilot"
+  if (ctx.catalogFailed) return "catalog"
+  return error?.status >= 400 && error.status < 500 && error.status !== 429 ? "client" : "proxy"
+}
+
+// The first stack frames, without directories, which can name the user.
+function stackFrames(error) {
+  const frames = typeof error?.stack === "string" ? error.stack.split("\n").filter((line) => /^\s+at /.test(line)).slice(0, 3)
+    .map((line) => printable(line.trim().slice(3).replace(/[^\s()]*[\\/]/g, ""))) : []
+  return frames.length ? ` at ${frames.join(", ")}` : ""
+}
+
+// A failure's cause for the log. Copilot's message can quote the prompt, so
+// only its status, error type, code and request ID are logged. An unexpected
+// exception's message can quote its input, so only its name and frames are.
+function failureCause(error, origin) {
+  const status = Number.isInteger(error?.status) ? error.status : 500
+  const type = errorTypeName(error?.type) ?? errorType(status)
+  if (origin === "copilot") {
+    const headers = error.headers ?? {}
+    const requestId = [headers["request-id"], headers["x-request-id"], headers["x-github-request-id"], error.envelope?.request_id]
+      .map((value) => identifier(value)).find(Boolean)
+    const code = identifier(error.envelope?.error?.code)
+    const details = [code && `code ${code}`, requestId && `request-id ${requestId}`].filter(Boolean)
+    return `${status} ${type} from Copilot${details.length ? ` (${details.join(", ")})` : ""}`
+  }
+  if (!Number.isInteger(error?.status)) return `500 ${identifier(error?.name, /^[A-Za-z_$][\w$]{0,40}$/) ?? "Error"} in the proxy${stackFrames(error)}`
+  const source = { catalog: "the model catalog", client: "the client's request" }[origin] ?? "the proxy"
+  return `${status} ${type} from ${source}: ${printable(error.message)}`
 }
 
 function readRequestBody(req, { signal, maxBytes, timeoutMs }) {
@@ -220,8 +267,17 @@ export function createProxyServer({
   // handle() disposes the response, including after an error.
   async function send(ctx, path, payload, token) {
     ctx.upstream = await copilot.request(path, payload, { token, headers: ctx.req.headers, signal: ctx.signal })
-    if (!ctx.upstream.response.ok) throw await upstreamError(ctx.upstream)
+    if (!ctx.upstream.response.ok) throw copilotError(await upstreamError(ctx.upstream))
     return ctx.upstream
+  }
+
+  // A catalog or policy failure is not the client's mistake, so it is logged
+  // even before inference starts.
+  function catalogLookup(ctx, lookup) {
+    return lookup.catch((error) => {
+      ctx.catalogFailed = true
+      throw error
+    })
   }
 
   function healthCheck({ req, res }, url) {
@@ -240,8 +296,9 @@ export function createProxyServer({
   // Chat is selected explicitly. Unlisted models still route when named.
   const listedEndpoint = config.transport === "chat" ? "/chat/completions" : "/v1/messages"
 
-  async function listModels({ res, signal }) {
-    const models = await catalog.get(await getToken(), signal)
+  async function listModels(ctx) {
+    const { res, signal } = ctx
+    const models = await catalogLookup(ctx, catalog.get(await getToken(), signal))
     const visible = models.filter((model) => isRoutable(model) && model.model_picker_enabled !== false &&
       model.supported_endpoints?.includes(listedEndpoint))
     const data = visible.map((model) => {
@@ -259,7 +316,7 @@ export function createProxyServer({
     const searchSettings = extractWebSearchConfig(body.tools, config)
     let preparedSearch = searchSettings ? prepareSearchRequest(body, config, searchSettings) : null
     const token = await getToken()
-    const { model, modelInfo, transport } = await catalog.resolve(body.model, token, signal)
+    const { model, modelInfo, transport } = await catalogLookup(ctx, catalog.resolve(body.model, token, signal))
     ctx.nativeTransport = transport === "messages"
     // Validate the client's request as sent, then fit the upstream payload to
     // what this model and Copilot accept.
@@ -268,7 +325,7 @@ export function createProxyServer({
     let request = { ...upstreamBody(body), model }
     if (ctx.nativeTransport && !searchSettings) request = prepareSearchRequest(request, config, null)
     ctx.inference = true
-    logger.log(`[${new Date().toISOString()}] ${req.method} ${url.pathname} | model: ${JSON.stringify(model)} | transport: ${transport}${searchSettings ? " + search" : ""}`)
+    logger.log(`[${new Date().toISOString()}] #${ctx.id} ${req.method} ${url.pathname} | model: ${JSON.stringify(model)} | transport: ${transport}${searchSettings ? " + search" : ""}`)
     if (countOnly) {
       if (!ctx.nativeTransport) {
         throw new ProxyError(501, "Authoritative token counting requires native Messages transport", "api_error")
@@ -326,7 +383,7 @@ export function createProxyServer({
       generate: async (payload, onEvent) => {
         const generation = await copilot.request(`/v1/messages${queryString}`, payload, { token, headers: ctx.req.headers, signal: ctx.signal })
         try {
-          if (!generation.response.ok) throw await upstreamError(generation)
+          if (!generation.response.ok) throw copilotError(await upstreamError(generation))
           return await nativeMessage(generation, onEvent, config)
         } finally { generation.dispose() }
       },
@@ -371,7 +428,9 @@ export function createProxyServer({
         return done
       }, config.maxEventBytes)
       if (!terminal) throw new ProxyError(502, "Copilot stream ended before a complete message_stop")
-      ctx.outcome = state.error ? "upstream error" : "complete"
+      // A Copilot error event reaches the client as sent; the log names its type.
+      const type = errorTypeName(state.error?.error?.type)
+      ctx.outcome = state.error ? `upstream error${type ? `: ${type}` : ""}` : "complete"
     } else {
       const frames = []
       const translator = createStreamTranslator(body.model, { write(frame) { frames.push(frame); return true } })
@@ -398,6 +457,8 @@ export function createProxyServer({
     const ctx = {
       req, res, signal, controller, writer: null, upstream: null,
       authorized: false, nativeTransport: false, inference: false, outcome: "failed",
+      // Ties the request's log lines together, including with concurrent requests.
+      id: randomInt(36 ** 6).toString(36).padStart(6, "0"), started: Date.now(), catalogFailed: false,
     }
     try {
       signal.throwIfAborted()
@@ -429,12 +490,16 @@ export function createProxyServer({
       // Once the local key is accepted, a 401 can only come from Copilot.
       const signIn = ctx.authorized && caught.status === 401
       const error = signIn ? signInRejected(caught, signInCommand) : caught
+      const origin = failureOrigin(ctx, error)
       // Log what the operator must fix, including failures before inference
-      // such as a catalog outage, but not the client's own mistakes (4xx) or
-      // an unreadable sign-in, which getToken already logged.
+      // such as a catalog outage or a model that policy disables, but not the
+      // client's own mistakes found before inference, or an unreadable
+      // sign-in, which getToken already logged.
       if (signIn) logger.error(`Copilot rejected the saved GitHub sign-in (HTTP 401); run ${signInCommand}`)
-      else if (ctx.inference || (ctx.authorized && !error.logged && !(error.status < 500))) {
-        logger.error(`Proxy request failed: ${error.status ?? 500} ${error.name}`)
+      else if (ctx.authorized && !error.logged && (ctx.inference || origin !== "client")) {
+        const line = `Proxy request failed (#${ctx.id}): ${failureCause(error, origin)}`
+        if (origin === "catalog" && error.status < 500) logger.warn(line)
+        else logger.error(line)
       }
       if (ctx.writer && res.headersSent) {
         ctx.writer.stopPings()
@@ -459,7 +524,7 @@ export function createProxyServer({
       if (ctx.writer?.failure && ctx.outcome === "complete") ctx.outcome = interruption(ctx.writer.failure)
       if (!res.destroyed && !res.writableEnded) res.end()
       controller.abort(abortError("Request finished"))
-      if (ctx.inference) logger.log(`  <- ${ctx.outcome}`)
+      if (ctx.inference) logger.log(`  <- ${ctx.outcome} (#${ctx.id}, ${Date.now() - ctx.started}ms)`)
     }
   }
 

@@ -485,7 +485,21 @@ A 504 "Copilot request timed out after 120000ms" means Copilot did not answer wi
 <details>
 <summary><b>Claude Code reports "Connection lost mid-response"</b></summary>
 
-The connection to the proxy closed while a reply was streaming. The proxy log's line for that request says why: `<- client stopped reading` means Claude Code read nothing for `COPILOT_CLIENT_DRAIN_TIMEOUT_MS`, and `<- client disconnected` means the client side closed the connection. A Copilot failure instead logs `Proxy request failed`, and Claude Code reports it as a server error. Earlier versions closed a stream after Claude Code had read nothing for two minutes, logging only `<- failed`.
+The connection to the proxy closed while a reply was streaming. The proxy log's outcome line for that request says why: `<- client stopped reading` means Claude Code read nothing for `COPILOT_CLIENT_DRAIN_TIMEOUT_MS`, and `<- client disconnected` means the client side closed the connection. A Copilot or proxy failure instead logs a `Proxy request failed` line with its cause, and Claude Code reports it as a server error. Earlier versions closed a stream after Claude Code had read nothing for two minutes, logging only `<- failed`.
+
+</details>
+
+<details>
+<summary><b>Finding why a request failed in the proxy log</b></summary>
+
+Each request has an ID, such as `#k3x9qa`, on all of its log lines. The request line shows the model and transport, and the outcome line, such as `<- complete (#k3x9qa, 41213ms)`, the result and duration. A failure adds a line between them that names the status, the error type and where the failure comes from:
+
+- `Proxy request failed (#k3x9qa): 400 invalid_request_error from Copilot (code model_max_prompt_tokens_exceeded, request-id …)`: Copilot rejected the request. The log names Copilot's error code and request ID, but never its message, which can quote your prompt; Claude Code shows the message.
+- `… from the proxy: Copilot request timed out after 120000ms`: the proxy ended the request, for the reason shown.
+- `… from the model catalog: Copilot reports model claude-opus-5.5 as disabled`: the account can't use the model, it isn't in the catalog, or the catalog is unavailable. These requests never reach a model, so they have no request line.
+- `… from the client's request: …`: the request can't be sent to Copilot as it is.
+
+A Copilot error in the middle of a reply ends with an outcome such as `<- upstream error: overloaded_error`. Mistakes in a request that the proxy finds before it reaches Copilot, such as an invalid body, aren't logged; the client gets the error.
 
 </details>
 
@@ -520,7 +534,7 @@ Earlier versions of this README and of the `/setup-copilot` command used `ANTHRO
 
 </details>
 
-Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request.
+Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copilot/issues) and include the proxy's log lines for the failing request, which share its ID.
 
 ## Documentation
 
