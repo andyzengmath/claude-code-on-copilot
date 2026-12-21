@@ -4,10 +4,18 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # Propose only releases at least a week old, so a broken or compromised release is likely caught first.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 7
     ignore:
       # Refresh the Node 22 base image only; moving to a newer Node release is a deliberate change.
       - dependency-name: node
