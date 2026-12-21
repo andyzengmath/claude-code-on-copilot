@@ -102,6 +102,9 @@ test("the SSE event size limit counts UTF-8 bytes across lines and chunks", () =
     assert.deepEqual(event.flatMap((byte) => decoder.push(byte)).map((frame) => frame.data), ["☺☺☺☺"])
   }
   assert.throws(() => decodeSSE(["data: ☺☺☺☺", "x\n", "\n"], { maxEventBytes: 20 }), (error) => error.status === 502)
+  // A CR held at the end of a chunk, until the next chunk shows whether LF
+  // follows, counts too: 20 bytes of line and the CR.
+  assert.throws(() => new SSEDecoder({ maxEventBytes: 20 }).push(encoder.encode("data: ☺☺☺☺xy\r")), (error) => error.status === 502)
 })
 
 // Rescanning or recounting the pending text for every chunk took minutes for

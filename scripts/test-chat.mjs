@@ -14,7 +14,8 @@ const build = (...args) => {
 }
 const invalid = (fn) => assert.throws(fn, (error) =>
   error.status === 400 && error.type === "invalid_request_error" && /use native Messages/i.test(error.message))
-const upstreamError = (fn) => assert.throws(fn, (error) => error.status === 502 && error.type === "api_error")
+const upstreamError = (fn, message) => assert.throws(fn, (error) =>
+  error.status === 502 && error.type === "api_error" && (message === undefined || error.message === message))
 const chunk = (delta = {}, finish_reason = null) => ({ choices: [{ index: 0, delta, finish_reason }] })
 const call = (index, id, name, args = "") => ({
   index, id, type: "function", function: { name, arguments: args },
@@ -275,7 +276,8 @@ test("a non-streaming tool call with empty arguments completes with an empty inp
   // After a length cut an empty string is a truncated call, and a call that
   // has no arguments field at all is malformed.
   upstreamError(() => translateResponseToAnthropic(response({ tool_calls: [listFiles({ arguments: "" })] }, "length"), "model"))
-  upstreamError(() => translateResponseToAnthropic(response({ tool_calls: [listFiles({})] }, "tool_calls"), "model"))
+  upstreamError(() => translateResponseToAnthropic(response({ tool_calls: [listFiles({})] }, "tool_calls"), "model"),
+    "Chat tool call ended without sending its arguments")
 })
 
 test("usage preserves prompt/cache accounting and rejects impossible counters", () => {
@@ -379,7 +381,7 @@ test("a streamed tool header that never sends arguments is an error, not a call 
     const translator = createStreamTranslator("model", res)
     translator.processChunk(chunk({ content: null, tool_calls: calls }))
     translator.processChunk(chunk({ content: null }, "tool_calls"))
-    upstreamError(() => translator.processChunk("[DONE]"))
+    upstreamError(() => translator.processChunk("[DONE]"), "Chat tool call ended without sending its arguments")
     assert.equal(eventsOf(res, "content_block_start").length, calls.length)
     assert.equal(eventsOf(res, "content_block_stop").length, 0)
     assert.equal(eventsOf(res, "message_stop").length, 0)

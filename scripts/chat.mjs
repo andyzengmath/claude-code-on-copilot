@@ -272,6 +272,7 @@ function validateFinish(reason, toolCount) {
 
 function toolInput(args, { complete = false } = {}) {
   // A call that never sent arguments is malformed, not a call without them.
+  if (args === undefined) failUpstream("Chat tool call ended without sending its arguments")
   if (typeof args !== "string") failUpstream("Chat tool arguments must be a JSON object string")
   // Copilot streams one empty argument fragment for a tool called without
   // arguments. An empty string is a complete call only when the turn finished
