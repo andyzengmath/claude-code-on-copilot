@@ -7,6 +7,7 @@ import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { authFilePath, getProxyKey, readAuthToken } from "./credentials.mjs"
 import { readConfig } from "./config.mjs"
+import { BUILD, VERSION } from "./version.mjs"
 import { adaptToModel, claudeApiId, createModelCatalog, isRoutable, withoutSafeguards } from "./models.mjs"
 import { buildChatRequest, createStreamTranslator, translateResponseToAnthropic } from "./chat.mjs"
 import { abortError, createUpstreamConnections, ProxyError } from "./runtime.mjs"
@@ -284,9 +285,11 @@ export function createProxyServer({
     if (!["GET", "HEAD"].includes(req.method)) throw new ProxyError(405, "Method not allowed", "invalid_request_error", { allow: "GET, HEAD" })
     // With a nonce, prove possession of the local key without revealing it,
     // so the launcher never sends its key to a server that does not hold it.
+    // The launcher also compares the build with its own, to find a proxy that
+    // still runs the code it started with after an update.
     const nonce = url.searchParams.get("nonce")
     const proof = nonce && /^[0-9a-f]{32,128}$/.test(nonce)
-      ? { key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex") } : {}
+      ? { key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"), version: VERSION, build: BUILD } : {}
     jsonResponse(res, 200, { status: "ok", provider: "github-copilot", api_key_required: true, ...proof })
   }
 
@@ -606,7 +609,7 @@ export async function startServer({
   }
   const port = server.address().port
   const loopback = config.host === "127.0.0.1" ? await holdIPv6Loopback(server, port) : null
-  console.log(`Claude Code / GitHub Copilot proxy listening on ${config.host}:${port}`)
+  console.log(`Claude Code / GitHub Copilot proxy ${VERSION} (build ${BUILD}) listening on ${config.host}:${port}`)
   console.log(`Transport: ${config.transport}; local API key required (retrieve with --print-api-key)`)
   const stop = () => {
     shutdown.abort(abortError("Proxy is shutting down"))

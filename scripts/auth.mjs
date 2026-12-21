@@ -7,12 +7,12 @@
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { authFilePath, readAuthToken, savePrivateJson } from "./credentials.mjs"
+import { USER_AGENT } from "./version.mjs"
 import { parseRetryAfterMs } from "./runtime.mjs"
 
 const CLIENT_ID = "Ov23li8tweQw6odWQebz"
 const DEVICE_CODE_URL = "https://github.com/login/device/code"
 const ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token"
-const USER_AGENT = "claude-code-copilot-provider/1.0.0"
 
 class RequestError extends Error {
   constructor(message, code, httpStatus, retryAfterMs) {

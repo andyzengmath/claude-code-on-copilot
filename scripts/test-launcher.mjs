@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { createHmac, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
@@ -156,7 +156,39 @@ test("launcher hands the configured key to Claude as its auth token and unsets a
   assert.equal(client.autoModeServer, "0")
   assert.equal(client.base, f.base)
   assert.deepEqual(client.args, ["-p", "fixture with spaces"])
+  // The reused proxy runs this checkout's code, so there is nothing to restart.
+  assert.doesNotMatch(result.stderr, /Warning: the proxy/)
 })
+
+// A proxy that holds the key but runs other code, such as one started before
+// an update, is still used, with a warning that says how to restart it.
+for (const build of ["0123456789ab", undefined]) {
+  test(`launcher warns that a reused proxy ${build ? "runs another build" : "reports no build"}, and says how to restart it`, options, async (t) => {
+    const key = "launcher-fixture-key"
+    const server = createServer((req, res) => {
+      const nonce = new URL(req.url, "http://localhost").searchParams.get("nonce")
+      res.writeHead(nonce ? 200 : 400, { "content-type": "application/json" })
+      res.end(JSON.stringify(nonce ? {
+        status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build,
+        key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+      } : { type: "error", error: { type: "invalid_request_error", message: "fixture" } }))
+    })
+    server.listen(0, "127.0.0.1")
+    await once(server, "listening")
+    t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) })
+    const port = server.address().port
+    const { env } = await setup(t, port, key)
+    const result = await launch(t, env)
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+    assert.match(result.stderr, build
+      ? new RegExp(`Warning: the proxy on port ${port} runs build ${build}, not this launcher's build [0-9a-f]{12}\\.`)
+      : new RegExp(`Warning: the proxy on port ${port} reports no build, so it is older than this launcher \\(build [0-9a-f]{12}\\)\\.`))
+    assert.match(result.stderr, /docker compose -f \S*docker-compose\.yml up -d --build --force-recreate --no-deps proxy/)
+    assert.match(result.stderr, new RegExp(`stop the node process that serves port ${port}, then run this launcher again`))
+    assert.equal(result.stderr.includes(key), false)
+  })
+}
 
 test("the package command's launch passes Claude Code's arguments through the launcher", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))

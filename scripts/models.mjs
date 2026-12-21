@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { USER_AGENT } from "./version.mjs"
 import { createSharedTasks, openResponse, ProxyError } from "./runtime.mjs"
 
 export function mapModel(model) {
@@ -19,7 +20,7 @@ export function copilotHeaders(token, config, incoming = {}) {
   const headers = {
     authorization: `Bearer ${token}`,
     "content-type": "application/json",
-    "user-agent": "claude-code-copilot-provider/1.0.0",
+    "user-agent": USER_AGENT,
     "editor-version": config.editorVersion,
     "copilot-integration-id": config.integrationId,
     "openai-intent": "conversation-edits",

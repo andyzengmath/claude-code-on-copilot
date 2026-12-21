@@ -10,6 +10,7 @@ import test from "node:test"
 import { readAuthToken } from "./credentials.mjs"
 import * as proxy from "./proxy.mjs"
 import { NativeMessageState } from "./sse.mjs"
+import { BUILD, VERSION } from "./version.mjs"
 import { fixture, event, message, nativeFrames, streamResponse, key, token, models } from "./test-helpers/gateway.mjs"
 
 const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) => JSON.parse(match[1]))
@@ -259,6 +260,7 @@ test("native forwarding preserves semantic body fields and Anthropic headers", a
   assert.equal(new Headers(seen.headers).get("anthropic-beta"), "fixture-beta-1,fixture-beta-2")
   assert.equal(new Headers(seen.headers).get("anthropic-version"), "2023-06-01")
   assert.equal(new Headers(seen.headers).get("authorization"), `Bearer ${token}`)
+  assert.equal(new Headers(seen.headers).get("user-agent"), `claude-code-copilot-provider/${VERSION}`)
   assert.equal(new Headers(seen.headers).get("copilot-vision-request"), "true")
   assert.equal(new Headers(seen.headers).has("x-api-key"), false)
 })
@@ -432,6 +434,9 @@ test("health proves possession of the local key only for a well-formed nonce", a
   const nonce = "0123456789abcdef0123456789abcdef"
   const proven = await (await fetch(`${f.base}/health?nonce=${nonce}`)).json()
   assert.equal(proven.key_proof, createHmac("sha256", f.key).update(`claude-code-copilot health ${nonce}`).digest("hex"))
+  // With the proof, the proxy names the code it runs, which the launcher compares with its own.
+  assert.equal(proven.version, VERSION)
+  assert.equal(proven.build, BUILD)
   for (const query of ["", "?nonce=short", `?nonce=${nonce.toUpperCase()}`]) {
     assert.deepEqual(await (await fetch(`${f.base}/health${query}`)).json(), { status: "ok", provider: "github-copilot", api_key_required: true })
   }
