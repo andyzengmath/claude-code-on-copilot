@@ -161,9 +161,21 @@ test("the npm package contains the command and every runtime script, and no test
   // npm test sets npm_execpath to npm's own script.
   const npm = process.env.npm_execpath
   if (!npm?.endsWith(".js")) { t.skip("run through npm test to check the package contents"); return }
-  // npm can take a minute to start where antivirus scans each file it loads.
-  const { stdout } = await exec(process.execPath, [npm, "pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root, timeout: 170000 })
-  const packed = JSON.parse(stdout)[0].files.map((file) => file.path)
+  // npm pack chooses its files with npm-packlist, which answers in under a second. Starting npm itself takes
+  // up to a minute where antivirus scans each file it loads, so npm pack is only the fallback.
+  let packed
+  try {
+    const { createRequire } = await import("node:module")
+    const packlist = createRequire(npm)("npm-packlist")
+    const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8"))
+    // The parts of npm's project tree that npm-packlist reads; this package bundles no dependencies.
+    packed = await packlist({ path: root, package: pkg, isProjectRoot: true, edgesOut: new Map() }, { path: root })
+    if (!Array.isArray(packed)) throw new TypeError("it returned no file list")
+  } catch (error) {
+    t.diagnostic(`npm-packlist failed (${error.message}); listing the package with npm pack instead`)
+    const { stdout } = await exec(process.execPath, [npm, "pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root, timeout: 170000 })
+    packed = JSON.parse(stdout)[0].files.map((file) => file.path)
+  }
   const { bin } = JSON.parse(await readFile(join(root, "package.json"), "utf8"))
   const scripts = (await readdir(join(root, "scripts"))).filter((name) => /\.(?:mjs|sh)$/.test(name) && !name.startsWith("test-"))
   for (const path of [bin["claude-code-on-copilot"], ...scripts.map((name) => `scripts/${name}`)]) {
