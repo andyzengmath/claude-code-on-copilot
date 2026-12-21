@@ -14,7 +14,8 @@ const build = (...args) => {
 }
 const invalid = (fn) => assert.throws(fn, (error) =>
   error.status === 400 && error.type === "invalid_request_error" && /use native Messages/i.test(error.message))
-const upstreamError = (fn) => assert.throws(fn, (error) => error.status === 502 && error.type === "api_error")
+const upstreamError = (fn, message) => assert.throws(fn, (error) =>
+  error.status === 502 && error.type === "api_error" && (message === undefined || error.message === message))
 const chunk = (delta = {}, finish_reason = null) => ({ choices: [{ index: 0, delta, finish_reason }] })
 const call = (index, id, name, args = "") => ({
   index, id, type: "function", function: { name, arguments: args },
@@ -140,18 +141,27 @@ test("assistant history preserves custom calls without inventing missing inputs"
 
 test("request maps sampling, preserves max_tokens zero, and never normalizes models", () => {
   const body = build(request({
-    max_tokens: 0, temperature: 0, top_p: 0, stop_sequences: ["end"],
+    max_tokens: 0, temperature: 0, top_p: 0,
   }))
   assert.equal(body.model, "claude-sonnet-4-5")
   assert.equal(body.max_tokens, 0)
   assert.equal(body.temperature, 0)
   assert.equal(body.top_p, 0)
-  assert.deepEqual(body.stop, ["end"])
   assert.equal(body.stream, false)
   assert.equal(Object.hasOwn(body, "stream_options"), false)
   assert.equal(build(request({ max_tokens: undefined })).max_tokens, 4096)
   assert.equal(build(request(), { model: "resolved" }).model, "resolved")
   assert.deepEqual(build(request({ stream: true })).stream_options, { include_usage: true })
+})
+
+// Clients read stop_reason "stop_sequence" and the matched sequence, which a
+// Chat completion cannot report: its "stop" finish also means a natural end.
+test("custom stop sequences are rejected because Chat cannot report which one matched", () => {
+  for (const stream of [false, true]) {
+    assert.throws(() => build(request({ stream, stop_sequences: ["END"] })), (error) => error.status === 400 &&
+      error.type === "invalid_request_error" && /which stop sequence matched.*use native Messages/.test(error.message))
+    assert.equal(Object.hasOwn(build(request({ stream, stop_sequences: [] })), "stop"), false)
+  }
 })
 
 test("tool choice mappings and parallel control preserve caller intent", () => {
@@ -247,7 +257,6 @@ test("malformed nonstream envelopes and unsupported finishes cannot fabricate su
 test("malformed tool JSON and headers are never repaired into executable calls", () => {
   for (const tool of [
     { id: "call_1", function: { name: "read", arguments: "{broken" } },
-    { id: "call_1", function: { name: "read", arguments: "" } },
     { id: "call_1", function: { name: "read", arguments: "[]" } },
     { id: "call_1", function: { name: "read", arguments: "null" } },
     { id: "call_1", function: { name: "read", arguments: "7" } },
@@ -255,6 +264,20 @@ test("malformed tool JSON and headers are never repaired into executable calls",
     { id: "call_1", function: { arguments: "{}" } },
     { id: "call_1", type: "custom", function: { name: "read", arguments: "{}" } },
   ]) upstreamError(() => translateResponseToAnthropic(response({ tool_calls: [tool] }, "tool_calls"), "model"))
+})
+
+// Copilot's non-streaming replies send "{}" for a tool called without
+// arguments, but its streams send an empty string; both mean the same call.
+test("a non-streaming tool call with empty arguments completes with an empty input", () => {
+  const listFiles = (fields) => ({ id: "call_1", type: "function", function: { name: "list_files", ...fields } })
+  const out = translateResponseToAnthropic(response({ tool_calls: [listFiles({ arguments: "" })] }, "tool_calls"), "model")
+  assert.equal(out.stop_reason, "tool_use")
+  assert.deepEqual(out.content, [{ type: "tool_use", id: "call_1", name: "list_files", input: {} }])
+  // After a length cut an empty string is a truncated call, and a call that
+  // has no arguments field at all is malformed.
+  upstreamError(() => translateResponseToAnthropic(response({ tool_calls: [listFiles({ arguments: "" })] }, "length"), "model"))
+  upstreamError(() => translateResponseToAnthropic(response({ tool_calls: [listFiles({})] }, "tool_calls"), "model"),
+    "Chat tool call ended without sending its arguments")
 })
 
 test("usage preserves prompt/cache accounting and rejects impossible counters", () => {
@@ -347,6 +370,22 @@ test("a streamed tool call without arguments completes with an empty input", () 
   assert.equal(eventsOf(res, "content_block_stop").length, 1)
   assert.equal(eventsOf(res, "message_delta")[0].delta.stop_reason, "tool_use")
   assert.equal(eventsOf(res, "message_stop").length, 1)
+})
+
+// Unlike the call above, this header never sends an arguments field, so the
+// call is incomplete, and no tool block is closed, not even a valid one.
+test("a streamed tool header that never sends arguments is an error, not a call without arguments", () => {
+  const headerOnly = { index: 1, id: "toolu_list", type: "function", function: { name: "list_open_tasks" } }
+  for (const calls of [[{ ...headerOnly, index: 0 }], [call(0, "toolu_read", "read", '{"path":"a"}'), headerOnly]]) {
+    const res = sink()
+    const translator = createStreamTranslator("model", res)
+    translator.processChunk(chunk({ content: null, tool_calls: calls }))
+    translator.processChunk(chunk({ content: null }, "tool_calls"))
+    upstreamError(() => translator.processChunk("[DONE]"), "Chat tool call ended without sending its arguments")
+    assert.equal(eventsOf(res, "content_block_start").length, calls.length)
+    assert.equal(eventsOf(res, "content_block_stop").length, 0)
+    assert.equal(eventsOf(res, "message_stop").length, 0)
+  }
 })
 
 test("fragmented tool headers and orphan argument deltas cannot name an executable call", () => {

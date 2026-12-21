@@ -267,25 +267,27 @@ The optional history synchronizer makes local **Code** sessions available in bot
 
 ##### One-time setup
 
-Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing. From this checkout:
+Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing:
 
 ```bash
-python3 scripts/desktop-history-sync.py --dry-run  # preview
-python3 scripts/desktop-history-sync.py --install  # synchronize every five seconds
-python3 scripts/desktop-history-sync.py --status
+npx github:andyzengmath/claude-code-on-copilot history-sync --dry-run  # preview
+npx github:andyzengmath/claude-code-on-copilot history-sync --install  # synchronize every five seconds
+npx github:andyzengmath/claude-code-on-copilot history-sync --status
 ```
 
-The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent. It does not depend on keeping the checkout in place.
+From a clone, use `python3 scripts/desktop-history-sync.py` in place of `npx github:andyzengmath/claude-code-on-copilot history-sync`, here and below.
+
+The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent, which runs it with the Python that ran `--install`, by that Python's unresolved path, so patch upgrades of that Python don't stop it. If that Python is removed, `--status` reports `stale`. It depends on neither the npx cache nor a clone.
 
 Setup pins one subscription account/org namespace and one Gateway namespace. It refuses to guess when identities are ambiguous. To select the pair explicitly, replace the UUID placeholders with the actual metadata directory names:
 
 ```bash
-python3 scripts/desktop-history-sync.py --install \
+npx github:andyzengmath/claude-code-on-copilot history-sync --install \
   --left "$HOME/Library/Application Support/Claude/claude-code-sessions/<account-UUID>/<org-UUID>" \
   --right "$HOME/Library/Application Support/Claude-3p/claude-code-sessions/<gateway-account-UUID>/<gateway-org-UUID>"
 ```
 
-It does not automatically merge other accounts. After updating this checkout, rerun `--install` to update the standalone copy without resetting its baseline or backups.
+It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups.
 
 ##### Switching with CC Switch
 
@@ -309,12 +311,12 @@ Session identities, parent/task links, fork relationships, and recorded inter-se
 python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-history-sync.py" --status
 ```
 
-`last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory.
+`last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory. While the service is installed, `stale` is `true` when it hasn't finished a run for over a minute, for example because the Python it runs was removed: check `sync.err.log` (it stays empty if launchd couldn't start Python), then rerun `--install`.
 
 Overwritten metadata is backed up privately under the installation's `backups/` directory, retaining the latest 20 ordinary backups per session. Conflicting edits are backed up without automatic deletion and neither side is overwritten. Snapshots labeled `left-conflict` and `right-conflict` sit under a `local_<session-UUID>` folder identifying the affected Desktop record. With Desktop closed, choose that record's metadata explicitly:
 
 ```bash
-python3 scripts/desktop-history-sync.py --resolve 'local_<session-UUID>=left'
+npx github:andyzengmath/claude-code-on-copilot history-sync --resolve 'local_<session-UUID>=left'
 # left = subscription metadata; right = Gateway metadata
 ```
 
@@ -327,7 +329,7 @@ This never deletes either conversation transcript. Deletions are not propagated,
 To stop automatic synchronization without deleting history or backups:
 
 ```bash
-python3 scripts/desktop-history-sync.py --uninstall
+npx github:andyzengmath/claude-code-on-copilot history-sync --uninstall
 ```
 
 ## Choosing a model
@@ -490,7 +492,7 @@ Inspect authenticated `/v1/models`, select an available identifier, and check th
 
 Inspect the returned error and `Retry-After`, reduce parallelism, or adjust documented bounds. Raising retries cannot safely repair ambiguous network failures. "Copilot is cooling down" means Copilot recently answered another request with a 429 or 503 and a `Retry-After`; the proxy holds requests back for that time, at most a minute.
 
-A 504 "Copilot request timed out after 120000ms" means Copilot did not answer within `COPILOT_REQUEST_TIMEOUT_MS`. The proxy then sends later requests over a new connection, so Claude Code's retry normally succeeds. On Node 26, earlier versions kept using a connection that had stopped answering, and every request timed out until the proxy was restarted.
+A 504 "Copilot request timed out after 120000ms" means Copilot did not answer within `COPILOT_REQUEST_TIMEOUT_MS`. The proxy then logs `Copilot did not answer in time; new requests use a new connection` and sends later requests over a new connection, so Claude Code's retry normally succeeds. On Node 26, earlier versions kept using a connection that had stopped answering, and every request timed out until the proxy was restarted. When Node.js reaches Copilot through an HTTP proxy (`NODE_USE_ENV_PROXY=1` with `HTTPS_PROXY`), or through another global dispatcher with settings of its own, the proxy keeps that dispatcher and cannot open new connections. It then logs, once, `Copilot did not answer in time; the configured dispatcher (EnvHttpProxyAgent) is kept, so restart the proxy if requests keep timing out` instead.
 
 </details>
 
@@ -545,13 +547,19 @@ Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copi
 
 Issues and pull requests are welcome.
 
-Run all suites using Node's built-in test runner on Node.js 22+:
+Run the main suites with Node's built-in test runner on Node.js 22+:
 
 ```bash
 npm test
 ```
 
-No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows without installing Claude Code, plus an isolated Ubuntu Docker smoke test with fixture credentials.
+The macOS history sync has its own tests. They need Python 3.9 or later and Unix file locks (`fcntl`), so they run on macOS and Linux but not on Windows:
+
+```bash
+npm run test:desktop-history
+```
+
+No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. On a Mac with Homebrew's bash, set `COPILOT_TEST_BASH=/bin/bash` to test Apple's bash 3.2, as CI does. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows, and on Node.js 22 on macOS, without installing Claude Code. It also runs the history-sync tests on macOS with the runner's Python 3 and Apple's `/usr/bin/python3`, and on Linux with Python 3.9. An isolated Docker smoke test with fixture credentials runs on Ubuntu.
 
 **Releasing.** Pushing a tag such as `v1.1.0` starts the [release workflow](.github/workflows/release.yml). It first checks that the tag matches `version` in `package.json` and names a commit that `main` pointed to, then runs the full test workflow, and then waits for the maintainer to approve the `npm` deployment before it publishes to npm with [provenance](https://docs.npmjs.com/generating-provenance-statements) through [trusted publishing](https://docs.npmjs.com/trusted-publishers), so GitHub stores no npm token. Trusted publishing can only be set up for a package that exists, so the first release is manual: from a machine that can reach registry.npmjs.org, run `npm login --registry https://registry.npmjs.org/` and `npm publish --access public`, then, in the package's settings on npmjs.com, add a trusted publisher with the repository `andyzengmath/claude-code-on-copilot`, the workflow `release.yml` and the environment `npm`. For later releases, raise the version in a pull request with `npm version <version> --no-git-tag-version`, since `main` takes changes only through pull requests; once it is merged, tag `main` and push only the tag: `git switch main && git pull && git tag v<version> && git push origin v<version>`. Only repository admins can create release tags, and tags can't be moved or deleted, so check the version first. A local `npm publish` runs `npm test` first, through `prepublishOnly`; the workflow skips that, because its test job has already run the suite. `publishConfig` sends the package to registry.npmjs.org even when your npm uses another registry.
 
