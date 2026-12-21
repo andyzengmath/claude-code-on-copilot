@@ -7,7 +7,7 @@ const retryable = new Set([429, 500, 502, 503, 504])
 // briefly: a longer wait, such as one until a monthly quota resets, can cover
 // only some requests, and must not stop all of them for days. The request that
 // received it still gets Copilot's full Retry-After.
-const maxSharedCooldownMs = 60_000
+export const maxSharedCooldownMs = 60_000
 const hopByHop = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
   "te", "trailer", "transfer-encoding", "upgrade",
@@ -38,7 +38,20 @@ export function errorEnvelope(error) {
 
 export async function upstreamError(upstream) {
   const { response } = upstream
-  const rawBody = await upstream.text()
+  const headers = responseHeaders(response.headers)
+  let rawBody
+  try {
+    rawBody = await upstream.text()
+  } catch (error) {
+    // An error body that cannot be read, such as one that is not UTF-8 or is
+    // over the byte limit, leaves Copilot's status and retry instructions.
+    // An abort, the caller's or a timeout, still ends the request. Only a
+    // reason the proxy wrote is added, never text from elsewhere.
+    if (error === upstream.signal?.reason) throw error
+    const reason = error instanceof ProxyError ? ` (${error.message})` : ""
+    return new ProxyError(response.status, `Copilot returned HTTP ${response.status} with an error body that could not be read${reason}`,
+      errorType(response.status), headers)
+  }
   let source
   try { source = JSON.parse(rawBody) } catch { source = null }
   const anthropic = source?.type === "error" && typeof source.error?.type === "string"
@@ -46,7 +59,7 @@ export async function upstreamError(upstream) {
   const message = typeof source?.error?.message === "string" ? source.error.message
     : typeof source?.message === "string" ? source.message
     : rawBody.trim() || `Copilot returned HTTP ${response.status}`
-  const error = new ProxyError(response.status, message, type, responseHeaders(response.headers))
+  const error = new ProxyError(response.status, message, type, headers)
   // The native transport relays an Anthropic error envelope as sent; any
   // other body, such as a gateway's HTML page, gets a JSON envelope.
   if (anthropic) error.rawBody = rawBody
@@ -102,6 +115,7 @@ export function createUpstreamClient({ fetchImpl, baseUrl, config, logger, gate:
         try {
           const dispatch = (url, init) => {
             if (attempt > 0 && performance.now() >= deadline) throw budgetError()
+            // Runs right before fetch; a throw cancels the attempt, releases the permit and propagates a ProxyError unchanged.
             onDispatch?.()
             return fetchImpl(url, init)
           }
