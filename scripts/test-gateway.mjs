@@ -1427,6 +1427,41 @@ test("a rate-limited hosted search falls back at once, pauses hosted search and 
   assert.deepEqual(paths, ["/v1/messages", "/v1/messages"], "hosted search stays paused for the Retry-After period")
 })
 
+test("a hosted search that waited for admission while another got a 429 is not sent, and both fall back", { timeout: 5000 }, async (t) => {
+  const paths = []
+  const logged = []
+  const warnings = []
+  const rateLimited = () => Response.json({ error: { message: "rate limited" } }, { status: 429, headers: { "retry-after": "60" } })
+  let answer
+  const f = await fixture(t, (call) => {
+    paths.push(call.url.pathname)
+    if (call.url.pathname === "/responses") {
+      if (answer) return rateLimited()
+      return new Promise((resolve) => { answer = () => resolve(rateLimited()) })
+    }
+    // Each search's first round searches, and its second answers.
+    return streamResponse(nativeFrames(JSON.parse(call.body).messages.length === 1
+      ? message([{ type: "tool_use", id: "toolu_s", name: "web_search", input: { query: "node lts" } }], "tool_use")
+      : message([{ type: "text", text: "Emulated answer" }])))
+  }, {
+    ...withLuna, config: { maxConcurrentRequests: 1 }, searchProvider: async () => [providerResult],
+    logger: { log: (line) => logged.push(line), warn: (line) => warnings.push(line), error() {} },
+  })
+  const first = f.request(nestedWebSearch({ stream: false }))
+  await until(() => answer)
+  const second = f.request(nestedWebSearch({ stream: false }))
+  // Once its request is logged, the second search is waiting for the only admission slot.
+  await until(() => logged.filter((line) => line.includes("/v1/messages")).length === 2)
+  answer()
+  for (const response of [await first, await second]) {
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).content.at(-1).text, "Emulated answer")
+  }
+  assert.equal(paths.filter((path) => path === "/responses").length, 1)
+  assert.deepEqual(warnings, ["Hosted web search failed (429); using provider search for the next 60s"])
+  assert.ok(logged.includes("  search: providers (hosted search paused for 60s)"))
+})
+
 test("hosted search is attempted once even when Copilot retries are enabled", async (t) => {
   const paths = []
   const rounds = []
