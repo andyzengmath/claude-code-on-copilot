@@ -295,8 +295,9 @@ test("Copilot rejecting the GitHub sign-in is a final 502 naming the fix, so onl
     assert.deepEqual(await response.json(), { type: "error", error: {
       type: "api_error", message: "Copilot rejected the saved GitHub sign-in (HTTP 401). Run node scripts/auth.mjs to sign in again.",
     } }, name)
-    // The operator is told too, including before inference starts.
-    assert.deepEqual(errors, ["Copilot rejected the saved GitHub sign-in (HTTP 401); run node scripts/auth.mjs"], name)
+    // The operator is told too, including before inference starts, on a line with the request's ID.
+    assert.equal(errors.length, 1, name)
+    assert.match(errors[0], /^Proxy request failed \(#[0-9a-z]{6}\): Copilot rejected the saved GitHub sign-in \(HTTP 401\); run node scripts\/auth\.mjs$/, name)
   }
 })
 
@@ -447,6 +448,51 @@ test("concurrent failures can each be traced from their request line to their ou
     assert.ok(lines.some((line) => line.startsWith(`  <- failed (#${id}, `)), lines.join("\n"))
   }
   assert.equal(ids.size, 2)
+})
+
+// Lines that the proxy's components write while a request runs, such as its
+// search line or a retry, name the request too, as do sign-in failures.
+test("lines logged while a request runs carry its ID, also for overlapping searches, retries and sign-in failures", async (t) => {
+  const idOf = (lines, model = "claude-sonnet-5") => lines.find((line) => line.includes(`| model: "${model}" |`))?.match(/\] #([0-9a-z]{6}) /)?.[1]
+  const searchLines = []
+  let release
+  const bothSent = new Promise((resolve) => { release = resolve })
+  const searches = await fixture(t, async () => {
+    await bothSent
+    return streamResponse(nativeFrames(message()))
+  }, { searchProvider: async () => [], logger: linesTo(searchLines) })
+  const webSearch = { name: "web_search", type: "web_search_20250305", max_uses: 1 }
+  // Each request is ineligible for hosted search for its own reason, which its search line names.
+  const responses = Promise.all([
+    searches.request({ model: "claude-sonnet-5", tools: [webSearch, { name: "read_file", input_schema: { type: "object" } }] }),
+    searches.request({ model: "claude-haiku-4-5", max_tokens: 8, tools: [webSearch] }),
+  ])
+  await until(() => searches.calls.filter((call) => call.url.pathname === "/v1/messages").length === 2)
+  release()
+  for (const response of await responses) assert.equal(response.status, 200, await response.text())
+  await until(() => outcomes(searchLines).length === 2)
+  assert.deepEqual(searchLines.filter((line) => line.startsWith("  search")).sort(), [
+    `  search (#${idOf(searchLines)}): providers (the request also declares client tools)`,
+    `  search (#${idOf(searchLines, "claude-haiku-4.5")}): providers (max_tokens is below the hosted search minimum)`,
+  ].sort(), searchLines.join("\n"))
+
+  const retryLines = []
+  let attempts = 0
+  const retried = await fixture(t, () => ++attempts === 1
+    ? Response.json({ type: "error", error: { type: "rate_limit_error", message: "Slow down" } }, { status: 429, headers: { "retry-after": "0" } })
+    : Response.json(message()), { config: { maxRetries: 1 }, logger: linesTo(retryLines) })
+  assert.equal((await retried.request()).status, 200)
+  await until(() => outcomes(retryLines).length === 1)
+  assert.ok(retryLines.some((line) => line.startsWith("Copilot HTTP 429") && line.endsWith(` (#${idOf(retryLines)})`)), retryLines.join("\n"))
+
+  const signInLines = []
+  const rejected = await fixture(t, () => Response.json({ type: "error", error: { type: "authentication_error", message: "Bad credentials" } }, { status: 401 }), {
+    logger: linesTo(signInLines),
+  })
+  assert.equal((await rejected.request()).status, 502)
+  await until(() => outcomes(signInLines).length === 1)
+  assert.ok(signInLines.includes(`Proxy request failed (#${idOf(signInLines)}): Copilot rejected the saved GitHub sign-in (HTTP 401); run node scripts/auth.mjs`),
+    signInLines.join("\n"))
 })
 
 test("health proves possession of the local key only for a well-formed nonce", async (t) => {
@@ -1354,7 +1400,8 @@ const emulationRound = (body, rounds) => {
     ? message([{ type: "tool_use", id: "toolu_s", name: "web_search", input: { query: "node lts" } }], "tool_use")
     : message([{ type: "text", text: "Emulated answer" }])))
 }
-const warningsTo = (warnings) => ({ log() {}, error() {}, warn: (line) => warnings.push(line) })
+// Warnings, without the ID of the request that logged them.
+const warningsTo = (warnings) => ({ log() {}, error() {}, warn: (line) => warnings.push(line.replace(/ \(#[0-9a-z]{6}\)/, "")) })
 async function until(ready, ms = 2000) {
   for (const end = performance.now() + ms; !ready();) {
     if (performance.now() > end) throw new Error("condition not reached")
@@ -1902,7 +1949,7 @@ test("unknown search tool fields and an unused user_location are reported once, 
   const rounds = []
   const f = await fixture(t, (call) => emulationRound(JSON.parse(call.body), rounds), {
     config: { webSearchMode: "providers" }, searchProvider: async () => [providerResult],
-    logger: { log() {}, error() {}, warn: (line) => warnings.push(line) },
+    logger: warningsTo(warnings),
   })
   const fields = Object.fromEntries(["a\n[2026-11-18] POST /v1/messages", "b", "c", "d", "e", "f", "g"].map((name) => [name, true]))
   for (let attempt = 0; attempt < 2; attempt++) {

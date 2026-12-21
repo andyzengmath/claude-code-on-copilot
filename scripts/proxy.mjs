@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { AsyncLocalStorage } from "node:async_hooks"
 import { timingSafeEqual, createHmac, randomInt } from "node:crypto"
 import { once } from "node:events"
 import { createServer } from "node:http"
@@ -57,6 +58,14 @@ const identifier = (value, pattern = /^[A-Za-z0-9._:-]{1,80}$/) => typeof value 
 const errorTypeName = (value) => identifier(value, /^[a-z_]{1,40}$/)
 // The proxy's own messages can include a model name, from the request or the catalog.
 const printable = (text) => String(text).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").slice(0, 300)
+
+// A line written while a request runs names the request: after a leading
+// label, as in "  search (#id): providers …", or else at the end, so that
+// quoted log text stays intact.
+function withRequestId(line, id) {
+  const label = /^(\s*[^\s:;()](?:[^:;()]|\([^()]*\))*): /.exec(line)
+  return label ? `${label[1]} (#${id}): ${line.slice(label[0].length)}` : `${line} (#${id})`
+}
 
 // An error built from Copilot's error response, whose text is never logged.
 function copilotError(error) {
@@ -201,7 +210,7 @@ async function nativeMessage(upstream, onEvent, config) {
 
 export function createProxyServer({
   token, tokenProvider, proxyKey, fetchImpl: upstreamFetch = globalThis.fetch, searchProvider,
-  config: overrides = {}, logger = console, upstreamBaseUrl = "https://api.githubcopilot.com",
+  config: overrides = {}, logger: output = console, upstreamBaseUrl = "https://api.githubcopilot.com",
   signal: shutdownSignal, signInCommand = "node scripts/auth.mjs",
 } = {}) {
   if (typeof proxyKey !== "string" || !proxyKey) throw new TypeError("A local proxy API key is required")
@@ -211,6 +220,14 @@ export function createProxyServer({
   const readToken = tokenProvider ?? (token ? async () => token : readAuthToken)
   const shutdown = new AbortController()
   const lifecycle = shutdownSignal ? AbortSignal.any([shutdownSignal, shutdown.signal]) : shutdown.signal
+  // Every line logged while a request runs carries its ID, including the
+  // lines of the components below. The lines that name the request
+  // themselves (request, failure, outcome) write to `output` directly.
+  const requestIds = new AsyncLocalStorage()
+  const logger = Object.fromEntries(["log", "warn", "error"].map((level) => [level, (line, ...rest) => {
+    const id = requestIds.getStore()
+    output[level](id && typeof line === "string" ? withRequestId(line, id) : line, ...rest)
+  }]))
   const connections = createUpstreamConnections(upstreamFetch, { logger })
   const fetchImpl = connections.fetch
   const catalog = createModelCatalog({ fetchImpl, baseUrl, config, logger })
@@ -329,7 +346,7 @@ export function createProxyServer({
     let request = { ...upstreamBody(body), model }
     if (ctx.nativeTransport && !searchSettings) request = prepareSearchRequest(request, config, null)
     ctx.inference = true
-    logger.log(`[${new Date().toISOString()}] #${ctx.id} ${req.method} ${url.pathname} | model: ${JSON.stringify(model)} | transport: ${transport}${searchSettings ? " + search" : ""}`)
+    output.log(`[${new Date().toISOString()}] #${ctx.id} ${req.method} ${url.pathname} | model: ${JSON.stringify(model)} | transport: ${transport}${searchSettings ? " + search" : ""}`)
     if (countOnly) {
       if (!ctx.nativeTransport) {
         throw new ProxyError(501, "Authoritative token counting requires native Messages transport", "api_error")
@@ -450,7 +467,7 @@ export function createProxyServer({
     }
   }
 
-  async function handle(req, res) {
+  async function handle(req, res, id) {
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, lifecycle])
     req.once("aborted", () => controller.abort(abortError("Client aborted request upload")))
@@ -461,8 +478,7 @@ export function createProxyServer({
     const ctx = {
       req, res, signal, controller, writer: null, upstream: null,
       authorized: false, nativeTransport: false, inference: false, outcome: "failed",
-      // Ties the request's log lines together, including with concurrent requests.
-      id: randomInt(36 ** 6).toString(36).padStart(6, "0"), started: Date.now(), catalogFailed: false,
+      id, started: Date.now(), catalogFailed: false,
     }
     try {
       signal.throwIfAborted()
@@ -499,11 +515,11 @@ export function createProxyServer({
       // such as a catalog outage or a model that policy disables, but not the
       // client's own mistakes found before inference, or an unreadable
       // sign-in, which getToken already logged.
-      if (signIn) logger.error(`Copilot rejected the saved GitHub sign-in (HTTP 401); run ${signInCommand}`)
+      if (signIn) output.error(`Proxy request failed (#${ctx.id}): Copilot rejected the saved GitHub sign-in (HTTP 401); run ${signInCommand}`)
       else if (ctx.authorized && !error.logged && (ctx.inference || origin !== "client")) {
         const line = `Proxy request failed (#${ctx.id}): ${failureCause(error, origin)}`
-        if (origin === "catalog" && error.status < 500) logger.warn(line)
-        else logger.error(line)
+        if (origin === "catalog" && error.status < 500) output.warn(line)
+        else output.error(line)
       }
       if (ctx.writer && res.headersSent) {
         ctx.writer.stopPings()
@@ -528,7 +544,7 @@ export function createProxyServer({
       if (ctx.writer?.failure && ctx.outcome === "complete") ctx.outcome = interruption(ctx.writer.failure)
       if (!res.destroyed && !res.writableEnded) res.end()
       controller.abort(abortError("Request finished"))
-      if (ctx.inference) logger.log(`  <- ${ctx.outcome} (#${ctx.id}, ${Date.now() - ctx.started}ms)`)
+      if (ctx.inference) output.log(`  <- ${ctx.outcome} (#${ctx.id}, ${Date.now() - ctx.started}ms)`)
     }
   }
 
@@ -536,12 +552,14 @@ export function createProxyServer({
     requestTimeout: config.requestTimeoutMs,
     headersTimeout: Math.min(config.requestTimeoutMs, 60000),
   }, (req, res) => {
-    handle(req, res).catch((error) => {
+    // Ties the request's log lines together, including with concurrent requests.
+    const id = randomInt(36 ** 6).toString(36).padStart(6, "0")
+    requestIds.run(id, () => handle(req, res, id).catch((error) => {
       if (res.destroyed) return
       logger.error(`Unhandled proxy request failure: ${error.name}`)
       if (!res.headersSent) jsonResponse(res, 500, { type: "error", error: { type: "api_error", message: "Internal proxy error" } })
       else res.destroy()
-    })
+    }))
   })
   server.on("clientError", (error, socket) => {
     if (error.code === "ECONNRESET" || !socket.writable) { socket.destroy(); return }
