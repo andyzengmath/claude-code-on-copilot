@@ -1,6 +1,7 @@
 FROM node:22-alpine
 
 WORKDIR /app
+COPY package.json ./
 COPY scripts/*.mjs scripts/
 
 ENV COPILOT_PROXY_HOST=0.0.0.0 \
