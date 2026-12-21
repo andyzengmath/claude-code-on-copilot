@@ -65,7 +65,9 @@ const knownNames = new Set([
   ...booleans.map(([, name]) => name), ...Object.values(aliases),
   "COPILOT_AUTH_FILE", "COPILOT_PROXY_KEY_FILE", "COPILOT_OAUTH_CLIENT_ID",
 ])
-const settingPrefixes = ["COPILOT_PROXY_", "COPILOT_MAX_", "WEB_SEARCH_", "WEBSEARCH_"]
+// Names shaped like a setting: a setting prefix, or a COPILOT_ name with the
+// _MS or _BYTES ending of the proxy's limits, which GitHub Copilot CLI's names lack.
+const settingShape = /^(?:COPILOT_PROXY_|COPILOT_MAX_|WEB_SEARCH_|WEBSEARCH_)|^COPILOT_\w+_(?:MS|BYTES)$/
 
 // Edits from one name to another, counting a swap of neighboring letters as one.
 function editDistance(a, b) {
@@ -82,10 +84,10 @@ function editDistance(a, b) {
 
 // A misspelled setting is ignored like any other variable, which can be
 // costly: WEB_SEARCH_THIRDPARTY=0 leaves third-party search on. So warn about
-// names that share a setting prefix, or are a few edits from a name that is
-// read: one edit per six letters, at most three, so that XAI_API_KEY is not
-// taken for EXA_API_KEY. Other tools' variables, such as GitHub Copilot CLI's
-// COPILOT_ ones, are not that close. Values are never shown.
+// names shaped like a setting, or a few edits from a name that is read: one
+// edit per six letters, at most three, so that XAI_API_KEY is not taken for
+// EXA_API_KEY. Other tools' variables, such as GitHub Copilot CLI's COPILOT_
+// ones, are neither. Values are never shown.
 export function misspelledSettings(env = process.env) {
   const warnings = []
   for (const name of Object.keys(env)) {
@@ -98,7 +100,7 @@ export function misspelledSettings(env = process.env) {
       const distance = editDistance(upper, known)
       if (distance <= Math.min(3, Math.floor(known.length / 6)) && (!nearest || distance < nearest.distance)) nearest = { known, distance }
     }
-    if (!nearest && !settingPrefixes.some((prefix) => upper.startsWith(prefix))) continue
+    if (!nearest && !settingShape.test(upper)) continue
     warnings.push(`Warning: the proxy does not read ${name}, so it has no effect; ${nearest
       ? `did you mean ${nearest.known}?` : "docs/configuration.md lists the settings."}`)
   }

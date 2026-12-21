@@ -347,6 +347,26 @@ exit 1
   assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200)
 })
 
+// Compose passes the container only the variables it maps, so the proxy in
+// Docker cannot see a misspelled setting; the launcher must warn about it.
+test("launcher warns about a misspelled setting before it starts Docker", options, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  env.WEB_SEARCH_THIRDPARTY = "0"
+  await writeFile(join(directory, "docker"), `#!/bin/bash
+if [[ "$1" == info || ( "$1" == compose && "$2" == version ) ]]; then exit 0; fi
+echo "fixture docker: $*" >&2
+exit 1
+`, { mode: 0o755 })
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  // The Node fallback's proxy warns too, but only after Docker has been tried.
+  const dockerStart = result.stderr.indexOf("fixture docker: compose up")
+  assert.ok(dockerStart > 0, result.stderr)
+  assert.ok(result.stderr.lastIndexOf("the proxy does not read WEB_SEARCH_THIRDPARTY, so it has no effect; did you mean WEB_SEARCH_THIRD_PARTY?",
+    dockerStart) >= 0, result.stderr)
+})
+
 test("launcher restricts an auth file other users can read before it starts Docker", {
   ...options, skip: process.platform === "win32" ? "POSIX permissions only" : options.skip,
 }, async (t) => {

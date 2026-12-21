@@ -139,11 +139,12 @@ test("startup warns about a misspelled setting and names the setting it resemble
 
 test("misspelled settings are named with the setting they resemble, unlike other tools' variables", () => {
   const warnings = misspelledSettings({
-    WEB_SEARCH_THIRDPARTY: "secret-1", COPILOT_MAX_RETRY: "secret-2", WEB_SEARCH_FOO: "secret-3", COPILOT_PROXY_PORT: "18080",
-    WEB_SEARCH_PROVIDER: "exa", COPILOT_MODEL: "x", COPILOT_GITHUB_TOKEN: "x", XAI_API_KEY: "x", E2B_API_KEY: "x",
+    WEB_SEARCH_THIRDPARTY: "secret-1", COPILOT_MAX_RETRY: "secret-2", WEB_SEARCH_FOO: "secret-3", COPILOT_TIMEOUT_MS: "secret-4",
+    COPILOT_PROXY_PORT: "18080", WEB_SEARCH_PROVIDER: "exa", COPILOT_MODEL: "x", COPILOT_GITHUB_TOKEN: "x", XAI_API_KEY: "x", E2B_API_KEY: "x",
   })
   assert.deepEqual(warnings.map((warning) => /does not read (\w+), so it has no effect; (?:did you mean (\w+)\?|docs\/configuration\.md)/.exec(warning)?.slice(1)), [
     ["WEB_SEARCH_THIRDPARTY", "WEB_SEARCH_THIRD_PARTY"], ["COPILOT_MAX_RETRY", "COPILOT_MAX_RETRIES"], ["WEB_SEARCH_FOO", undefined],
+    ["COPILOT_TIMEOUT_MS", undefined],
   ])
   assert.equal(warnings.some((warning) => warning.includes("secret-")), false)
   // Windows reads environment names regardless of case.

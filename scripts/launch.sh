@@ -227,6 +227,13 @@ else
             incompatible_service
             exit 1
         else
+            # Compose passes the container only the variables it maps, so the
+            # proxy there never sees a misspelled setting: warn about it here.
+            node --input-type=module -e '
+                import { pathToFileURL } from "node:url";
+                const { misspelledSettings } = await import(pathToFileURL(process.argv[1]));
+                for (const warning of misspelledSettings()) console.error(warning);
+            ' "$SCRIPT_DIR/config.mjs" || true
             echo "Starting proxy via Docker..."
             if (cd "$PROJECT_DIR" && docker compose up -d --build --no-deps proxy); then
                 if wait_ready; then
