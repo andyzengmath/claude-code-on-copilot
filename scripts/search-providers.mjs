@@ -71,7 +71,7 @@ function selectProvider(query, config) {
 
 // One deadline covers both headers and the entire decoded response stream.
 // Race explicitly: injected fetch/read implementations need not honor abort.
-async function requestText(fetchImpl, url, options, config, signal) {
+async function requestText(fetchImpl, url, options, config, signal, copilotHost = false) {
   signal?.throwIfAborted()
   const controller = new AbortController()
   let body
@@ -98,7 +98,11 @@ async function requestText(fetchImpl, url, options, config, signal) {
   controller.signal.addEventListener("abort", onAbort, { once: true })
   signal?.addEventListener("abort", onCallerAbort, { once: true })
   const timer = setTimeout(() => {
-    controller.abort(new ProviderFailure("request timed out"))
+    const error = new ProviderFailure("request timed out")
+    // A search on the Copilot host shares the proxy's connections to Copilot,
+    // so its timeout moves later Copilot requests to new ones.
+    if (copilotHost) error.upstreamStalled = true
+    controller.abort(error)
   }, config.searchTimeoutMs)
 
   const work = async () => {
@@ -318,7 +322,7 @@ export function createSearchProvider({ fetchImpl = globalThis.fetch, config = {}
   const settings = readConfig({}, config)
   let githubRefusalReported = false
   const maxResults = settings.searchMaxResults
-  const request = (url, options, signal) => requestText(fetchImpl, url, options, settings, signal)
+  const request = (url, options, signal) => requestText(fetchImpl, url, options, settings, signal, url === githubMcpUrl)
   const callMcp = async (url, name, args, headers, signal, parse = mcpResults) => parse(await request(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
