@@ -397,6 +397,25 @@ test("a native upstream error that is not an Anthropic envelope gets a JSON enve
   }
 })
 
+test("an upstream error body that cannot be read still keeps Copilot's status and retry headers", async (t) => {
+  for (const [name, body] of [
+    ["in UTF-16", Buffer.from("\ufeffRate limited", "utf16le")],
+    ["over the byte limit", JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "x".repeat(8192) } })],
+  ]) {
+    const f = await fixture(t, () => new Response(body, {
+      status: 429, headers: { "content-type": "application/json", "retry-after": "90", "x-should-retry": "false", "request-id": "req_unreadable" },
+    }), { config: { maxResponseBytes: 4096 } })
+    const response = await f.request()
+    assert.equal(response.status, 429, name)
+    assert.equal(response.headers.get("retry-after"), "90", name)
+    assert.equal(response.headers.get("x-should-retry"), "false", name)
+    assert.equal(response.headers.get("request-id"), "req_unreadable", name)
+    assert.deepEqual(await response.json(), { type: "error", error: {
+      type: "rate_limit_error", message: "Copilot returned HTTP 429 with an error body that could not be read",
+    } }, name)
+  }
+})
+
 test("an inference 404 is never replayed against a second transport", async (t) => {
   const dispatched = []
   const f = await fixture(t, (call) => {

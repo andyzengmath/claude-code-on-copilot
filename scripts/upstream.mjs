@@ -38,7 +38,18 @@ export function errorEnvelope(error) {
 
 export async function upstreamError(upstream) {
   const { response } = upstream
-  const rawBody = await upstream.text()
+  const headers = responseHeaders(response.headers)
+  let rawBody
+  try {
+    rawBody = await upstream.text()
+  } catch (error) {
+    // An error body that cannot be read, such as one that is not UTF-8 or is
+    // over the byte limit, leaves Copilot's status and retry instructions.
+    // An abort, the caller's or a timeout, still ends the request.
+    if (error === upstream.signal?.reason) throw error
+    return new ProxyError(response.status, `Copilot returned HTTP ${response.status} with an error body that could not be read`,
+      errorType(response.status), headers)
+  }
   let source
   try { source = JSON.parse(rawBody) } catch { source = null }
   const anthropic = source?.type === "error" && typeof source.error?.type === "string"
@@ -46,7 +57,7 @@ export async function upstreamError(upstream) {
   const message = typeof source?.error?.message === "string" ? source.error.message
     : typeof source?.message === "string" ? source.message
     : rawBody.trim() || `Copilot returned HTTP ${response.status}`
-  const error = new ProxyError(response.status, message, type, responseHeaders(response.headers))
+  const error = new ProxyError(response.status, message, type, headers)
   // The native transport relays an Anthropic error envelope as sent; any
   // other body, such as a gateway's HTML page, gets a JSON envelope.
   if (anthropic) error.rawBody = rawBody
