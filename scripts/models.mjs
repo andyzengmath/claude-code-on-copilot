@@ -154,10 +154,11 @@ export function createModelCatalog({ fetchImpl, baseUrl, config, logger }) {
           cache.delete(key)
           throw error
         }
-        // Ask again once Copilot's Retry-After has passed, but within a minute,
-        // as for the shared cooldown; without one, after a second.
+        // Reuse the failure until Copilot's Retry-After has passed, for at most
+        // a minute as for the shared cooldown, and at least the second it is
+        // reused without one.
         const hint = parseRetryAfterMs(error.headers?.["retry-after"])
-        const wait = hint === null ? 1000 : Math.min(hint, maxSharedCooldownMs)
+        const wait = hint === null ? 1000 : Math.max(1000, Math.min(hint, maxSharedCooldownMs))
         const entry = { ...cached, at: cached?.at ?? 0, error, retryAt: Date.now() + wait }
         cache.set(key, entry)
         while (cache.size > 4) cache.delete(cache.keys().next().value)

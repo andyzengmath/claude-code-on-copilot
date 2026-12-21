@@ -45,9 +45,11 @@ export async function upstreamError(upstream) {
   } catch (error) {
     // An error body that cannot be read, such as one that is not UTF-8 or is
     // over the byte limit, leaves Copilot's status and retry instructions.
-    // An abort, the caller's or a timeout, still ends the request.
+    // An abort, the caller's or a timeout, still ends the request. Only a
+    // reason the proxy wrote is added, never text from elsewhere.
     if (error === upstream.signal?.reason) throw error
-    return new ProxyError(response.status, `Copilot returned HTTP ${response.status} with an error body that could not be read`,
+    const reason = error instanceof ProxyError ? ` (${error.message})` : ""
+    return new ProxyError(response.status, `Copilot returned HTTP ${response.status} with an error body that could not be read${reason}`,
       errorType(response.status), headers)
   }
   let source

@@ -398,9 +398,10 @@ test("a native upstream error that is not an Anthropic envelope gets a JSON enve
 })
 
 test("an upstream error body that cannot be read still keeps Copilot's status and retry headers", async (t) => {
-  for (const [name, body] of [
-    ["in UTF-16", Buffer.from("\ufeffRate limited", "utf16le")],
-    ["over the byte limit", JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "x".repeat(8192) } })],
+  for (const [name, body, reason] of [
+    ["in UTF-16", Buffer.from("\ufeffRate limited", "utf16le"), "Copilot returned invalid UTF-8"],
+    ["over the byte limit", JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "x".repeat(8192) } }),
+      "Copilot response exceeds the configured byte limit"],
   ]) {
     const f = await fixture(t, () => new Response(body, {
       status: 429, headers: { "content-type": "application/json", "retry-after": "90", "x-should-retry": "false", "request-id": "req_unreadable" },
@@ -411,7 +412,7 @@ test("an upstream error body that cannot be read still keeps Copilot's status an
     assert.equal(response.headers.get("x-should-retry"), "false", name)
     assert.equal(response.headers.get("request-id"), "req_unreadable", name)
     assert.deepEqual(await response.json(), { type: "error", error: {
-      type: "rate_limit_error", message: "Copilot returned HTTP 429 with an error body that could not be read",
+      type: "rate_limit_error", message: `Copilot returned HTTP 429 with an error body that could not be read (${reason})`,
     } }, name)
   }
 })
@@ -932,15 +933,18 @@ test("a catalog failure with nothing cached reaches every route with Copilot's r
   }
 })
 
-// The failure is reused until its Retry-After has passed, for at most a minute,
-// or for a second without one. Only the request that received it gets Copilot's Retry-After.
+// The failure is reused until its Retry-After has passed, but for at least a second
+// and at most a minute. Only the request that received it gets Copilot's Retry-After.
 test("a reused catalog failure says how long until the proxy asks Copilot again", async (t) => {
   let now = Date.now()
   t.mock.method(Date, "now", () => now)
+  const past = "Wed, 21 Oct 2015 07:28:00 GMT"
   for (const [headers, steps] of [
     // [ms after the failure, the retry-after a request gets, catalog requests so far]
     [{ "retry-after": "20" }, [[0, "20", 1], [0, "20", 1], [19000, "1", 1], [19999, "1", 1], [20000, "20", 2]]],
     [{ "retry-after": "3600" }, [[0, "3600", 1], [0, "60", 1], [30000, "30", 1], [59999, "1", 1], [60000, "3600", 2]]],
+    [{ "retry-after": "0" }, [[0, "0", 1], [0, "1", 1], [999, "1", 1], [1000, "0", 2]]],
+    [{ "retry-after": past }, [[0, past, 1], [999, "1", 1], [1000, past, 2]]],
     [{}, [[0, null, 1], [999, null, 1], [1000, null, 2]]],
   ]) {
     let discoveries = 0
@@ -1982,7 +1986,9 @@ for (const [name, frames] of [
 test("an error event in a search generation gives a JSON client the status of its type", async (t) => {
   for (const [type, status] of [
     ["overloaded_error", 529], ["rate_limit_error", 429], ["invalid_request_error", 400], ["api_error", 500],
-    ["unlisted_error", 502], ["authentication_error", 401],
+    ["unlisted_error", 502],
+    // Not a rejected sign-in, which a 401 would report: Copilot accepted it when it answered 200.
+    ["authentication_error", 502],
   ]) {
     const envelope = { type: "error", error: { type, message: "Fixture failure" }, request_id: "req_inner" }
     const frames = event("message_start", { type: "message_start", message: { ...message(), content: [], stop_reason: null } }) + event("error", envelope)
@@ -1990,14 +1996,8 @@ test("an error event in a search generation gives a JSON client the status of it
       config: { webSearchMode: "providers" }, searchProvider: async () => assert.fail("no search without a complete generation"),
     })
     const response = await f.request(nestedWebSearch({ stream: false }))
-    const body = await response.json()
-    if (status === 401) {
-      // As for an HTTP 401 from Copilot: only the local key gets a 401, so this is a rejected sign-in.
-      assert.deepEqual([response.status, response.headers.get("x-should-retry")], [502, "false"])
-    } else {
-      assert.equal(response.status, status, type)
-      assert.deepEqual(body, envelope, type)
-    }
+    assert.equal(response.status, status, type)
+    assert.deepEqual(await response.json(), envelope, type)
     // A streaming client gets the event itself, whatever its type.
     const events = parsedEvents(await (await f.request(nestedWebSearch())).text())
     assert.deepEqual(events.at(-1), envelope, `${type} streamed`)
