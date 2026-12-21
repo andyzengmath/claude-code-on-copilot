@@ -143,6 +143,61 @@ test("a credential file other users can read, as older versions wrote it, is res
   assert.equal((await stat(filePath)).mode & 0o777, 0o600)
 })
 
+test("a credential file other users can change is restricted with a warning that they could have changed it", {
+  skip: process.platform === "win32" && "POSIX permissions only",
+}, async (t) => {
+  const { getProxyKey } = await credentials()
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ api_key: "fixture-key" }))
+  await chmod(filePath, 0o666)
+  const warn = t.mock.method(console, "warn", () => {})
+  assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
+  assert.equal((await stat(filePath)).mode & 0o777, 0o600)
+  assert.equal(warn.mock.callCount(), 1)
+  assert.match(warn.mock.calls[0].arguments[0], /other users could have changed it/)
+})
+
+test("a credential file another user owns is refused, unless root owns it or reads it, as in Docker", {
+  skip: process.platform === "win32" && "POSIX owners only",
+}, async (t) => {
+  const { readAuthToken, getProxyKey, savePrivateJson } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  const keyPath = join(dir, "key.json")
+  await savePrivateJson(filePath, { access_token: TOKEN })
+  const key = await getProxyKey({ filePath: keyPath })
+  // Only root can give a file away, so the test reports the owners it needs.
+  const me = 4242
+  let owner = me + 1
+  const getuid = t.mock.method(process, "getuid", () => me)
+  const originalOpen = fsPromises.open
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const handle = await originalOpen(file, ...options)
+    if (file === filePath || file === keyPath) {
+      const realStat = handle.stat.bind(handle)
+      handle.stat = async (...args) => Object.assign(await realStat(...args), { uid: owner })
+    }
+    return handle
+  })
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(readAuthToken(filePath), (error) => error.code === "ERR_CREDENTIAL_OWNER" &&
+      error.message.includes(filePath) && error.message.includes("Delete it and sign in again.") && !error.message.includes(TOKEN))
+    await assert.rejects(getProxyKey({ filePath: keyPath }), (error) =>
+      error.code === "ERR_CREDENTIAL_OWNER" && error.message.includes("the proxy creates a new key"))
+    assert.equal(JSON.parse(await readFile(keyPath, "utf8")).api_key, key, "a refused key file must not be replaced")
+    // As OpenSSH does, trust root's files: root can change any file anyway.
+    owner = 0
+    assert.equal(await readAuthToken(filePath), TOKEN)
+    owner = me + 1
+    getuid.mock.mockImplementation(() => 0)
+    assert.equal(await readAuthToken(filePath), TOKEN)
+    assert.equal(await getProxyKey({ filePath: keyPath }), key)
+  } finally {
+    interceptedOpen.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
+
 test("private JSON replacement is complete and leaves directory permissions and unrelated files intact", async (t) => {
   const { savePrivateJson, readAuthToken } = await credentials()
   const { dir, filePath } = await fixture(t)
@@ -234,6 +289,126 @@ test("Windows credential temp files never inherit access from a folder other use
   await assertPrivate(filePath)
   await assertPrivate(keyPath)
   assert.deepEqual((await readdir(dir)).sort(), ["auth fixture & private.json", "key.json"])
+})
+
+test("a Windows credential file other users can access is rewritten into a file private from creation, with a warning", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const { getProxyKey, readAuthToken, savePrivateJson } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  const original = JSON.stringify({ api_key: "fixture-key", note: "kept byte for byte" })
+  await writeFile(filePath, original)
+  // Like a key file another user placed, granting Everyone full control.
+  const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")
+  await execFileAsync(icacls, [filePath, "/grant", "*S-1-1-0:(F)"], { windowsHide: true })
+  const originalOpen = fsPromises.open
+  const atCreation = []
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const handle = await originalOpen(file, ...options)
+    if (typeof file === "string" && file.startsWith(dir) && file.endsWith(".tmp")) {
+      try {
+        atCreation.push((await windowsAcl(file)).OtherPrincipals)
+      } catch (error) {
+        await handle.close()
+        throw error
+      }
+    }
+    return handle
+  })
+  syncBuiltinESMExports()
+  const warn = t.mock.method(console, "warn", () => {})
+  try {
+    assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
+  } finally {
+    interceptedOpen.mock.restore()
+    syncBuiltinESMExports()
+  }
+  // The key moved into a new file that only the current user could ever open;
+  // changing the old file's ACL in place would briefly have widened it.
+  assert.deepEqual(atCreation, [0])
+  assert.equal(await readFile(filePath, "utf8"), original)
+  await assertPrivate(filePath)
+  assert.equal(warn.mock.callCount(), 1)
+  assert.match(warn.mock.calls[0].arguments[0], /until now, other users could read or change it/)
+  const privatePath = join(dir, "private.json")
+  await savePrivateJson(privatePath, { access_token: TOKEN })
+  assert.equal(await readAuthToken(privatePath), TOKEN)
+  assert.equal(warn.mock.callCount(), 1, "a file that only the current user can access must be read without a warning")
+  assert.deepEqual((await readdir(dir)).sort(), ["auth fixture & private.json", "private.json"])
+})
+
+test("rewriting a Windows credential file doesn't undo a save made after it was read, even while a rename is retried", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const { getProxyKey } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  const retried = join(dir, "retried.json")
+  const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")
+  for (const path of [filePath, retried]) {
+    await writeFile(path, JSON.stringify({ api_key: "fixture-key" }))
+    await execFileAsync(icacls, [path, "/grant", "*S-1-1-0:(F)"], { windowsHide: true })
+  }
+  const newer = JSON.stringify({ api_key: "newer-fixture-key" })
+  // The private copy of filePath is created in a staging folder named after it.
+  const filePathCopy = join(dir, ".auth fixture & private.json.")
+  const originalOpen = fsPromises.open
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const handle = await originalOpen(file, ...options)
+    // Another process saves while this one prepares its private copy.
+    if (typeof file === "string" && file.startsWith(filePathCopy) && file.endsWith(".tmp")) await writeFile(filePath, newer)
+    return handle
+  })
+  // Here the save lands while the first rename fails, as when a reader holds the file.
+  const originalRename = fsPromises.rename
+  let renames = 0
+  const interceptedRename = t.mock.method(fsPromises, "rename", async (from, to) => {
+    if (to === retried && !renames++) {
+      await writeFile(retried, newer)
+      throw Object.assign(new Error("Simulated sharing violation"), { code: "EPERM" })
+    }
+    return originalRename(from, to)
+  })
+  syncBuiltinESMExports()
+  t.mock.method(console, "warn", () => {})
+  try {
+    assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
+    assert.equal(await getProxyKey({ filePath: retried, create: false }), "fixture-key")
+  } finally {
+    interceptedOpen.mock.restore()
+    interceptedRename.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal(renames, 1, "a file that changed must not be renamed over on a retry")
+  assert.equal(await readFile(filePath, "utf8"), newer)
+  assert.equal(await readFile(retried, "utf8"), newer)
+  assert.deepEqual((await readdir(dir)).sort(), ["auth fixture & private.json", "retried.json"])
+})
+
+test("the Windows ACL check knows the current account by SID or SDDL alias, and counts everyone else", async () => {
+  const { onlyAllows } = await credentials()
+  const user = "S-1-5-21-1-2-3-1001"
+  for (const [dacl, sid, expected] of [
+    ["D:PAI(A;;FA;;;S-1-5-21-1-2-3-1001)", user, true],
+    ["D:AI(A;ID;FA;;;S-1-5-21-1-2-3-1001)", user, true],
+    ["D:AI(D;ID;FA;;;WD)(OD;;FA;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)", user, true],
+    ["D:P", user, true],
+    ["D:PAI(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FR;;;WD)", user, false],
+    ["D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;S-1-5-21-1-2-3-1001)", user, false],
+    ["D:NO_ACCESS_CONTROL", user, false],
+    ["D:P(A;;FA)", user, false],
+    ["not a DACL", user, false],
+    ["D:PAI(A;;FA;;;SY)", "S-1-5-18", true],
+    ["D:PAI(A;;FR;;;LS)", "S-1-5-19", true],
+    ["D:PAI(A;;FA;;;NS)", "S-1-5-20", true],
+    ["D:PAI(A;;FA;;;LA)", "S-1-5-21-1-2-3-500", true],
+    ["D:AI(A;ID;FR;;;LG)", "S-1-5-21-1-2-3-501", true],
+    ["D:PAI(A;;FA;;;LA)(A;ID;FA;;;SY)", "S-1-5-21-1-2-3-500", false],
+    ["D:PAI(A;;FA;;;LA)", user, false],
+    ["D:PAI(A;;FA;;;SY)", user, false],
+    ["D:PAI(A;;FA;;;LA)", "S-1-12-1-1-2-3-500", false],
+  ]) {
+    assert.equal(onlyAllows(dacl, sid), expected, `${dacl} for ${sid}`)
+  }
 })
 
 test("readers never observe partial JSON during replacements", async (t) => {
@@ -651,6 +826,102 @@ test("authentication requests never follow redirects with OAuth grants or author
     },
   })
   assert.equal(run.requests.length, 4)
+})
+
+// Sign-in reads COPILOT_OAUTH_CLIENT_ID from this process's environment.
+function oauthClientIdSetter(t) {
+  const original = process.env.COPILOT_OAUTH_CLIENT_ID
+  const set = (value) => {
+    if (value === undefined) delete process.env.COPILOT_OAUTH_CLIENT_ID
+    else process.env.COPILOT_OAUTH_CLIENT_ID = value
+  }
+  t.after(() => set(original))
+  return set
+}
+
+test("device sign-in uses and names OpenCode's OAuth app, as the README does, unless COPILOT_OAUTH_CLIENT_ID sets another", async (t) => {
+  const { main } = await authentication()
+  const setClientId = oauthClientIdSetter(t)
+  // main() is the CLI: it uses global fetch, the real clock and COPILOT_AUTH_FILE.
+  const authFile = process.env.COPILOT_AUTH_FILE
+  t.after(() => {
+    if (authFile === undefined) delete process.env.COPILOT_AUTH_FILE
+    else process.env.COPILOT_AUTH_FILE = authFile
+  })
+  let fetchImpl
+  t.mock.method(globalThis, "fetch", (url, init) => fetchImpl(url, init))
+  const log = t.mock.method(console, "log", () => {})
+  const notice = "GitHub will ask you to authorize OpenCode: this project signs in through OpenCode's public OAuth app."
+  for (const [setting, expected] of [[undefined, "Ov23li8tweQw6odWQebz"], ["", "Ov23li8tweQw6odWQebz"],
+    ["Iv1.fixture_app-01", "Iv1.fixture_app-01"]]) {
+    setClientId(setting)
+    const { filePath } = await fixture(t)
+    process.env.COPILOT_AUTH_FILE = filePath
+    const run = scenario({ deviceData: device({ interval: 0.001 }) })
+    const clientIds = []
+    fetchImpl = (url, init) => {
+      if (init.body) clientIds.push(JSON.parse(init.body).client_id)
+      return run.options.fetchImpl(url, init)
+    }
+    log.mock.resetCalls()
+    await main()
+    assert.deepEqual(clientIds, [expected, expected], "the device code request and the poll must both use the chosen app")
+    assert.equal(JSON.parse(await readFile(filePath, "utf8")).client_id, expected, "the auth file must record the app")
+    const lines = log.mock.calls.map(({ arguments: [line] }) => line)
+    const code = lines.indexOf("Enter the device code: FIXTURE")
+    assert.ok(code >= 0, "sign-in must print the device code")
+    assert.equal(lines.indexOf(notice), expected === "Ov23li8tweQw6odWQebz" ? code + 1 : -1,
+      "the OpenCode notice must follow the device code, and only when the sign-in uses OpenCode's app")
+  }
+  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8")
+  assert.ok(readme.includes("https://github.com/settings/connections/applications/Ov23li8tweQw6odWQebz"),
+    "the README must link to the page where users revoke the app the sign-in uses")
+})
+
+test("a saved sign-in from another app is replaced only after signing in with the configured app", async (t) => {
+  const { authenticate } = await authentication()
+  const { readAuthToken } = await credentials()
+  const setClientId = oauthClientIdSetter(t)
+  const { filePath } = await fixture(t)
+  // Saved before the auth file recorded the app, so from OpenCode's.
+  const original = JSON.stringify({ access_token: OTHER_TOKEN })
+  await writeFile(filePath, original)
+  const notices = []
+  const onNotice = (message) => notices.push(message)
+  setClientId("Iv1.fixture_app-01")
+  const denied = scenario({ polls: [{ error: "access_denied" }] })
+  await assert.rejects(authenticate({ filePath, ...denied.options, onNotice }), /denied/i)
+  assert.deepEqual(denied.requests.map(({ path }) => path), ["/login/device/code", "/login/oauth/access_token"])
+  assert.equal(await readFile(filePath, "utf8"), original)
+  assert.equal((await authenticate({ filePath, ...scenario().options, onNotice })).source, "device")
+  const saved = JSON.parse(await readFile(filePath, "utf8"))
+  assert.equal(saved.access_token, TOKEN)
+  assert.equal(saved.client_id, "Iv1.fixture_app-01")
+  assert.equal(await readAuthToken(filePath), TOKEN, "the proxy uses whichever sign-in is saved")
+  assert.equal((await authenticate({ filePath, ...scenario().options, onNotice })).source, "existing")
+  setClientId(undefined)
+  const back = scenario({ polls: [{ access_token: OTHER_TOKEN }] })
+  assert.equal((await authenticate({ filePath, ...back.options, onNotice })).source, "device")
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).client_id, "Ov23li8tweQw6odWQebz")
+  assert.deepEqual(notices, [
+    "The saved sign-in is from OpenCode; signing in with the app from COPILOT_OAUTH_CLIENT_ID.",
+    "The saved sign-in is from OpenCode; signing in with the app from COPILOT_OAUTH_CLIENT_ID.",
+    "The saved sign-in is from another app; signing in with OpenCode's app, since COPILOT_OAUTH_CLIENT_ID is unset.",
+  ])
+})
+
+test("an invalid COPILOT_OAUTH_CLIENT_ID stops sign-in with a clear message before any request", async (t) => {
+  const { authenticate } = await authentication()
+  const setClientId = oauthClientIdSetter(t)
+  const { filePath } = await fixture(t)
+  for (const value of ["fixture app", "fixture/app", "fixture\napp", "x".repeat(65)]) {
+    setClientId(value)
+    const run = scenario()
+    await assert.rejects(authenticate({ filePath, ...run.options }), (error) =>
+      /^COPILOT_OAUTH_CLIENT_ID must be a GitHub OAuth app client ID/.test(error.message) && !error.message.includes(value))
+    assert.equal(run.requests.length, 0)
+  }
+  assert.equal(existsSync(filePath), false)
 })
 
 test("stored credentials reject values that cannot safely round-trip through HTTP headers and key output", async (t) => {

@@ -2,7 +2,11 @@ name: Proxy tests
 
 on:
   push:
+    # main only: a pull request runs these tests for its branch, and
+    # release.yml runs them for a release tag.
+    branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
