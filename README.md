@@ -533,13 +533,19 @@ Still stuck? [Open an issue](https://github.com/andyzengmath/claude-code-on-copi
 
 Issues and pull requests are welcome.
 
-Run all suites using Node's built-in test runner on Node.js 22+:
+Run the main suites with Node's built-in test runner on Node.js 22+:
 
 ```bash
 npm test
 ```
 
-No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows without installing Claude Code, plus an isolated Ubuntu Docker smoke test with fixture credentials.
+The macOS history sync has its own tests. They need Python 3.9 or later and Unix file locks (`fcntl`), so they run on macOS and Linux but not on Windows:
+
+```bash
+npm run test:desktop-history
+```
+
+No dependency installation, home auth token, or real provider calls are required. Tests use injected auth, temporary credentials, local fixtures, and ephemeral ports. The aggregate command explicitly lists the suites so Windows does not depend on shell glob expansion. Proxy CLI tests cover real `--print-api-key` and startup with temporary credentials, through both `scripts/proxy.mjs` and the package command, and check the npm package's contents; launcher tests use Bash (Git Bash on Windows) and skip if Bash is unavailable. On a Mac with Homebrew's bash, set `COPILOT_TEST_BASH=/bin/bash` to test Apple's bash 3.2, as CI does. CI runs the suites on Node.js 22, 24, and 26 on Linux and Windows, and on Node.js 22 on macOS, without installing Claude Code. It also runs the history-sync tests on macOS with the runner's Python 3 and Apple's `/usr/bin/python3`, and on Linux with Python 3.9. An isolated Docker smoke test with fixture credentials runs on Ubuntu.
 
 To release, run `npm publish` from a clone, logged in to npm with `npm login --registry https://registry.npmjs.org/`; for each release after the first, raise `version` in `package.json` first. `npm publish` runs `npm test` before uploading, and `publishConfig` sends the package to registry.npmjs.org even when your npm uses another registry.
 
