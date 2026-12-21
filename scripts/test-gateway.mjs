@@ -417,6 +417,16 @@ test("an upstream error body that cannot be read still keeps Copilot's status an
   }
 })
 
+// An abort, such as this proxy's own timeout, is not an unreadable body.
+test("an upstream error body that never ends still times out with a 504", async (t) => {
+  const f = await fixture(t, () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode("{")) },
+  }), { status: 429, headers: { "content-type": "application/json", "retry-after": "90" } }), { config: { requestTimeoutMs: 100 } })
+  const response = await f.request()
+  assert.equal(response.status, 504)
+  assert.equal((await response.json()).error.message, "Copilot body read timed out after 100ms")
+})
+
 test("an inference 404 is never replayed against a second transport", async (t) => {
   const dispatched = []
   const f = await fixture(t, (call) => {
@@ -968,6 +978,17 @@ test("a reused catalog failure says how long until the proxy asks Copilot again"
   }
 })
 
+// With COPILOT_TRANSPORT set, inference does not need the catalog; a rejected sign-in still stops it.
+test("with an explicit transport, a catalog failure fails only model listing, unless Copilot answered 401 or 403", async (t) => {
+  for (const [status, inference, listing] of [[429, 200, 429], [503, 200, 503], [401, 502, 502], [403, 403, 403]]) {
+    const f = await fixture(t, () => Response.json(message()), {
+      config: { transport: "messages" }, catalog: () => Response.json({ message: "refused" }, { status }),
+    })
+    assert.equal((await f.request()).status, inference, `${status}: inference`)
+    assert.equal((await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })).status, listing, `${status}: model listing`)
+  }
+})
+
 test("explicit HTTP retries use separate attempt signals and release cancelled bodies", async (t) => {
   const signals = []
   let cancelled = false
@@ -1458,40 +1479,46 @@ test("a rate-limited hosted search falls back at once, pauses hosted search and 
   assert.deepEqual(paths, ["/v1/messages", "/v1/messages"], "hosted search stays paused for the Retry-After period")
 })
 
-test("a hosted search that waited for admission while another got a 429 is not sent, and both fall back", { timeout: 5000 }, async (t) => {
-  const paths = []
-  const logged = []
-  const warnings = []
-  const rateLimited = () => Response.json({ error: { message: "rate limited" } }, { status: 429, headers: { "retry-after": "60" } })
-  let answer
-  const f = await fixture(t, (call) => {
-    paths.push(call.url.pathname)
-    if (call.url.pathname === "/responses") {
-      if (answer) return rateLimited()
-      return new Promise((resolve) => { answer = () => resolve(rateLimited()) })
+// The first search gets its 429 once the second is waiting, or reaches its search deadline.
+for (const [name, answered, config, warning] of [
+  ["got a 429", true, {}, "Hosted web search failed (429); using provider search for the next 60s"],
+  ["timed out", false, { searchTimeoutMs: 500 }, "Hosted web search timed out after 500ms; using provider search for the next 60s"],
+]) {
+  test(`a hosted search that waited for admission while another ${name} is not sent, and both fall back`, { timeout: 5000 }, async (t) => {
+    const paths = []
+    const logged = []
+    const warnings = []
+    const rateLimited = () => Response.json({ error: { message: "rate limited" } }, { status: 429, headers: { "retry-after": "60" } })
+    let answer
+    const f = await fixture(t, (call) => {
+      paths.push(call.url.pathname)
+      if (call.url.pathname === "/responses") {
+        if (answer) return rateLimited()
+        return new Promise((resolve) => { answer = () => resolve(rateLimited()) })
+      }
+      // Each search's first round searches, and its second answers.
+      return streamResponse(nativeFrames(JSON.parse(call.body).messages.length === 1
+        ? message([{ type: "tool_use", id: "toolu_s", name: "web_search", input: { query: "node lts" } }], "tool_use")
+        : message([{ type: "text", text: "Emulated answer" }])))
+    }, {
+      ...withLuna, config: { maxConcurrentRequests: 1, ...config }, searchProvider: async () => [providerResult],
+      logger: { log: (line) => logged.push(line), warn: (line) => warnings.push(line), error() {} },
+    })
+    const first = f.request(nestedWebSearch({ stream: false }))
+    await until(() => answer)
+    const second = f.request(nestedWebSearch({ stream: false }))
+    // Once its request is logged, the second search is waiting for the only admission slot.
+    await until(() => logged.filter((line) => line.includes("/v1/messages")).length === 2)
+    if (answered) answer()
+    for (const response of [await first, await second]) {
+      assert.equal(response.status, 200, name)
+      assert.equal((await response.json()).content.at(-1).text, "Emulated answer", name)
     }
-    // Each search's first round searches, and its second answers.
-    return streamResponse(nativeFrames(JSON.parse(call.body).messages.length === 1
-      ? message([{ type: "tool_use", id: "toolu_s", name: "web_search", input: { query: "node lts" } }], "tool_use")
-      : message([{ type: "text", text: "Emulated answer" }])))
-  }, {
-    ...withLuna, config: { maxConcurrentRequests: 1 }, searchProvider: async () => [providerResult],
-    logger: { log: (line) => logged.push(line), warn: (line) => warnings.push(line), error() {} },
+    assert.equal(paths.filter((path) => path === "/responses").length, 1, name)
+    assert.deepEqual(warnings, [warning], name)
+    assert.ok(logged.includes("  search: providers (hosted search paused for 60s)"), name)
   })
-  const first = f.request(nestedWebSearch({ stream: false }))
-  await until(() => answer)
-  const second = f.request(nestedWebSearch({ stream: false }))
-  // Once its request is logged, the second search is waiting for the only admission slot.
-  await until(() => logged.filter((line) => line.includes("/v1/messages")).length === 2)
-  answer()
-  for (const response of [await first, await second]) {
-    assert.equal(response.status, 200)
-    assert.equal((await response.json()).content.at(-1).text, "Emulated answer")
-  }
-  assert.equal(paths.filter((path) => path === "/responses").length, 1)
-  assert.deepEqual(warnings, ["Hosted web search failed (429); using provider search for the next 60s"])
-  assert.ok(logged.includes("  search: providers (hosted search paused for 60s)"))
-})
+}
 
 test("hosted search is attempted once even when Copilot retries are enabled", async (t) => {
   const paths = []

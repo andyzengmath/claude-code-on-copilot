@@ -115,6 +115,7 @@ export function createUpstreamClient({ fetchImpl, baseUrl, config, logger, gate:
         try {
           const dispatch = (url, init) => {
             if (attempt > 0 && performance.now() >= deadline) throw budgetError()
+            // Runs right before fetch; a throw cancels the attempt, releases the permit and propagates a ProxyError unchanged.
             onDispatch?.()
             return fetchImpl(url, init)
           }
