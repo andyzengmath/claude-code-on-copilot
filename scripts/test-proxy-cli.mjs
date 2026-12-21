@@ -16,6 +16,9 @@ const exec = promisify(execFile)
 const proxyFile = fileURLToPath(new URL("./proxy.mjs", import.meta.url))
 const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
 const root = fileURLToPath(new URL("../", import.meta.url))
+// On Windows, the folder of Git for Windows' Bash, which the package command's launch runs.
+const gitBin = process.platform === "win32" ? [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean)
+  .map((folder) => join(folder, "Git", "bin")).find((folder) => existsSync(join(folder, "bash.exe"))) : undefined
 
 async function environment(t) {
   const directory = await mkdtemp(join(tmpdir(), "copilot-proxy-cli-"))
@@ -195,20 +198,29 @@ test("after signing in, the package command names its own launch as the next ste
   assert.ok(stdout.endsWith(`\nStart Claude Code through the proxy: npx ${typed} launch\n`), stdout)
 })
 
-test("the package command shows its usage for --help, and fails on an unknown command instead of starting", async (t) => {
+test("the package command shows its usage for --help, and fails on an unknown command or argument instead of starting", async (t) => {
   const env = await environment(t)
   assert.match((await exec(process.execPath, [cliFile, "--help"], { env, timeout: 15000 })).stdout, /^Usage: /)
-  const typo = await exec(process.execPath, [cliFile, "atuh"], { env, timeout: 15000 })
-    .then(() => assert.fail("an unknown command succeeded"), (error) => error)
-  assert.equal(typo.code, 1)
-  assert.match(typo.stderr, /^Usage: /)
+  for (const args of [["atuh"], ["auth", "extra"]]) {
+    // A sign-in that starts anyway fails on its first request instead of reaching GitHub.
+    const typo = await exec(process.execPath, ["--import", fetchFixture, cliFile, ...args], {
+      env: { ...env, TEST_FETCH_ROUTES: "{}" }, timeout: 15000,
+    }).then(() => assert.fail(`${args.join(" ")} succeeded`), (error) => error)
+    assert.equal(typo.code, 1)
+    assert.match(typo.stderr, /^Usage: /)
+  }
+})
+
+test("the package command prints its package's version", async (t) => {
+  const cli = await npxInstall(t)
+  const manifest = join(dirname(cli), "..", "package.json")
+  await writeFile(manifest, JSON.stringify({ ...JSON.parse(await readFile(manifest, "utf8")), version: "9.8.7-fixture" }))
+  assert.equal((await exec(process.execPath, [cli, "--version"], { env: await environment(t), timeout: 15000 })).stdout, "9.8.7-fixture\n")
 })
 
 test("on Windows, launch runs Git Bash by its full path, never a bash.exe from the current directory or WSL's", {
   skip: process.platform !== "win32" && "Windows only", timeout: 60000,
 }, async (t) => {
-  const gitBin = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean)
-    .map((root) => join(root, "Git", "bin")).find((directory) => existsSync(join(directory, "bash.exe")))
   if (!gitBin) { t.skip("Git Bash is not installed"); return }
   const cli = await npxInstall(t)
   await writeFile(join(dirname(cli), "launch.sh"), 'echo "launched by $OSTYPE bash"\n')
@@ -231,6 +243,23 @@ test("on Windows, launch runs Git Bash by its full path, never a bash.exe from t
     // Git for Windows' Bash reports msys or, in recent releases, cygwin; WSL's reports linux-gnu.
     assert.match(result.stdout, /^launched by (?:msys|cygwin) bash\n$/, `from ${cwd}: ${result.stderr}`)
   }
+})
+
+test("the package command's launch exits with the launcher's exit code", {
+  skip: process.platform === "win32" && !gitBin && "Git Bash is not installed", timeout: 60000,
+}, async (t) => {
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), "exit 3\n")
+  const failure = await exec(process.execPath, [cli, "launch"], { env: await environment(t), timeout: 30000 })
+    .then(() => assert.fail("launch succeeded"), (error) => error)
+  assert.equal(failure.code, 3, failure.stderr)
+})
+
+// npx runs the command through this line on macOS and Linux, and npm's Windows shim reads it.
+test("the package's command starts with #!/usr/bin/env node", async () => {
+  const { bin } = JSON.parse(await readFile(join(root, "package.json"), "utf8"))
+  const source = await readFile(join(root, bin["claude-code-on-copilot"]), "utf8")
+  assert.equal(source.slice(0, source.indexOf("\n")), "#!/usr/bin/env node")
 })
 
 test("the npm package contains the command and every runtime script, and no tests", { timeout: 180000 }, async (t) => {
