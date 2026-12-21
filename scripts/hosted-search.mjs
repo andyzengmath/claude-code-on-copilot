@@ -326,6 +326,12 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
     if (duration > 0) pausedUntil = Math.max(pausedUntil, Date.now() + duration)
     return duration
   }
+  // Whether hosted search is paused; if so, logs that provider search answers.
+  function paused() {
+    const remaining = pausedUntil - Date.now()
+    if (remaining > 0) logger.log(`  search: providers (hosted search paused for ${Math.ceil(remaining / 1000)}s)`)
+    return remaining > 0
+  }
 
   // Answer a search-only request with one Copilot /responses call using the
   // hosted web_search tool. Returns { message, searchModel } on success.
@@ -333,15 +339,14 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
   // search; `usage` holds the tokens and searches of a hosted answer that was
   // received but rejected.
   return async function hostedSearch({ body, settings, model, token, signal }) {
-    const paused = pausedUntil - Date.now()
-    if (paused > 0) {
-      logger.log(`  search: providers (hosted search paused for ${Math.ceil(paused / 1000)}s)`)
-      return { message: null }
-    }
+    if (paused()) return { message: null }
     let upstream
     let data
     let deadline
+    let timer
     let dispatched = false
+    let dispatchedAt
+    let skipped = false
     try {
       const info = (await catalog.get(token, signal)).find((entry) => entry.id === config.webSearchModel)
       if (!info || !isRoutable(info) || !info.supported_endpoints?.includes("/responses")) {
@@ -350,10 +355,30 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
       }
       // One wall-clock deadline covers admission, the response and its whole
       // body, which a response that trickles in would otherwise keep extending.
-      deadline = AbortSignal.timeout(config.searchTimeoutMs)
+      // Like the client's own timeouts, a deadline that expires after dispatch
+      // moves later Copilot requests to new connections, but only once Copilot
+      // had at least half the deadline to answer: a search that waited for
+      // admission until just before it was not slow to be answered.
+      deadline = new AbortController()
+      timer = setTimeout(() => {
+        const expired = new ProxyError(504, `Hosted web search timed out after ${config.searchTimeoutMs}ms`)
+        expired.upstreamStalled = dispatched && Date.now() - dispatchedAt >= config.searchTimeoutMs / 2
+        deadline.abort(expired)
+      }, config.searchTimeoutMs)
       // No incoming headers: anthropic-* headers do not apply to /responses.
       upstream = await client.request("/responses", buildHostedSearchRequest(body, settings, config, info), {
-        token, headers: {}, signal: AbortSignal.any([signal, deadline]), onDispatch: () => { dispatched = true },
+        token, headers: {}, signal: AbortSignal.any([signal, deadline.signal]),
+        // A search that waited for admission is not sent when another search's
+        // answer paused hosted search meanwhile: throwing here stops the fetch
+        // and releases the admission permit.
+        onDispatch: () => {
+          if (paused()) {
+            skipped = true
+            throw new ProxyError(503, "Hosted web search is paused")
+          }
+          dispatched = true
+          dispatchedAt = Date.now()
+        },
       })
       if (!upstream.response.ok) throw await upstreamError(upstream)
       // Parse errors only: a failed or timed-out read keeps its own error.
@@ -371,11 +396,13 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
       return { message, searchModel: info.id }
     } catch (error) {
       signal.throwIfAborted()
+      // Nothing was sent, so the pause stays as it is and nothing failed.
+      if (skipped) return { message: null }
       // A timeout means /responses was sent but did not answer in time: the
       // deadline expired, or the client's own 504 ended one wait. A 504 that
       // /responses returned is an answer like any other status.
       const response = upstream?.response
-      const timedOut = dispatched && (deadline.aborted || (error.status === 504 && response?.ok !== false))
+      const timedOut = dispatched && (deadline.signal.aborted || (error.status === 504 && response?.ok !== false))
       // Only /responses' answers and timeouts pause hosted search. An error
       // raised before the request was sent, such as the shared admission
       // gate's cooldown, a full queue, or a queue wait past the deadline, says
@@ -383,9 +410,9 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
       const duration = pause(Math.max(timedOut ? 60000 : 0, response?.ok === false ? refusalPause(response) : 0))
       const pauseNote = duration > 0 ? ` for the next ${Math.ceil(duration / 1000)}s` : ""
       if (timedOut) {
-        logger.warn(`Hosted web search timed out${deadline.aborted ? ` after ${config.searchTimeoutMs}ms` : ""}; using provider search${pauseNote}`)
+        logger.warn(`Hosted web search timed out${deadline.signal.aborted ? ` after ${config.searchTimeoutMs}ms` : ""}; using provider search${pauseNote}`)
       } else if (!response) {
-        const reason = deadline?.aborted ? `still waiting for admission after ${config.searchTimeoutMs}ms` : error.status ?? error.name
+        const reason = deadline?.signal.aborted ? `still waiting for admission after ${config.searchTimeoutMs}ms` : error.status ?? error.name
         logger.warn(`Hosted web search failed before /responses answered (${reason}); using provider search`)
       } else {
         // Upstream messages are never logged; hostedReason is written locally.
@@ -393,6 +420,7 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
       }
       return { message: null, usage: rejectedHostedUsage(data) }
     } finally {
+      clearTimeout(timer)
       upstream?.dispose()
     }
   }

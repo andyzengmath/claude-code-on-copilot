@@ -48,7 +48,67 @@ const strings = {
   webSearchReasoningEffort: ["WEB_SEARCH_REASONING_EFFORT", "low"],
 }
 
+const booleans = [
+  ["forwardReasoning", "COPILOT_FORWARD_REASONING", true],
+  ["logSearchQueries", "COPILOT_LOG_SEARCH_QUERIES", false],
+  ["webSearchThirdParty", "WEB_SEARCH_THIRD_PARTY", true],
+]
+
+// Other names read when the documented one is not set. WEBSEARCH_PROVIDER is
+// the only search setting without the underscore that the others have.
+const aliases = { WEBSEARCH_PROVIDER: "WEB_SEARCH_PROVIDER" }
+
+// Every name read from the environment: the settings, their aliases, the
+// credential paths (credentials.mjs) and the sign-in app (auth.mjs).
+const knownNames = new Set([
+  ...Object.values(numbers).map(([name]) => name), ...Object.values(strings).map(([name]) => name),
+  ...booleans.map(([, name]) => name), ...Object.values(aliases),
+  "COPILOT_AUTH_FILE", "COPILOT_PROXY_KEY_FILE", "COPILOT_OAUTH_CLIENT_ID",
+])
+// Names shaped like a setting: a setting prefix, or a COPILOT_ name with the
+// _MS or _BYTES ending of the proxy's limits, which GitHub Copilot CLI's names lack.
+const settingShape = /^(?:COPILOT_PROXY_|COPILOT_MAX_|WEB_SEARCH_|WEBSEARCH_)|^COPILOT_\w+_(?:MS|BYTES)$/
+
+// Edits from one name to another, counting a swap of neighboring letters as one.
+function editDistance(a, b) {
+  const rows = [Array.from({ length: b.length + 1 }, (_, j) => j)]
+  for (let i = 1; i <= a.length; i++) {
+    rows[i] = [i]
+    for (let j = 1; j <= b.length; j++) {
+      rows[i][j] = Math.min(rows[i - 1][j] + 1, rows[i][j - 1] + 1, rows[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) rows[i][j] = Math.min(rows[i][j], rows[i - 2][j - 2] + 1)
+    }
+  }
+  return rows[a.length][b.length]
+}
+
+// A misspelled setting is ignored like any other variable, which can be
+// costly: WEB_SEARCH_THIRDPARTY=0 leaves third-party search on. So warn about
+// names shaped like a setting, or a few edits from a name that is read: one
+// edit per six letters, at most three, so that XAI_API_KEY is not taken for
+// EXA_API_KEY. Other tools' variables, such as GitHub Copilot CLI's COPILOT_
+// ones, are neither. Values are never shown.
+export function misspelledSettings(env = process.env) {
+  const warnings = []
+  for (const name of Object.keys(env)) {
+    const upper = name.toUpperCase()
+    // Windows reads environment names regardless of case.
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || knownNames.has(process.platform === "win32" ? upper : name)) continue
+    let nearest
+    for (const known of knownNames) {
+      if (Math.abs(known.length - upper.length) > 3) continue
+      const distance = editDistance(upper, known)
+      if (distance <= Math.min(3, Math.floor(known.length / 6)) && (!nearest || distance < nearest.distance)) nearest = { known, distance }
+    }
+    if (!nearest && !settingShape.test(upper)) continue
+    warnings.push(`Warning: the proxy does not read ${name}, so it has no effect; ${nearest
+      ? `did you mean ${nearest.known}?` : "docs/configuration.md lists the settings."}`)
+  }
+  return warnings
+}
+
 export function readConfig(env = process.env, overrides = {}) {
+  const source = (name) => env[name] === undefined && aliases[name] && env[aliases[name]] !== undefined ? aliases[name] : name
   const config = {}
   for (const [property, [name, fallback, min, max = 2147483647]] of Object.entries(numbers)) {
     const value = overrides[property] ?? (env[name] === undefined || env[name] === "" ? fallback : Number(env[name]))
@@ -58,15 +118,11 @@ export function readConfig(env = process.env, overrides = {}) {
     config[property] = value
   }
   for (const [property, [name, fallback]] of Object.entries(strings)) {
-    const value = overrides[property] ?? env[name] ?? fallback
-    if (typeof value !== "string" || /[\r\n\0]/.test(value)) throw new Error(`${name} must be a single-line string`)
+    const value = overrides[property] ?? env[source(name)] ?? fallback
+    if (typeof value !== "string" || /[\r\n\0]/.test(value)) throw new Error(`${source(name)} must be a single-line string`)
     config[property] = value
   }
-  for (const [property, name, fallback] of [
-    ["forwardReasoning", "COPILOT_FORWARD_REASONING", true],
-    ["logSearchQueries", "COPILOT_LOG_SEARCH_QUERIES", false],
-    ["webSearchThirdParty", "WEB_SEARCH_THIRD_PARTY", true],
-  ]) {
+  for (const [property, name, fallback] of booleans) {
     const value = overrides[property] ?? env[name] ?? fallback
     if (![true, false, "0", "1"].includes(value)) throw new Error(`${name} must be 0 or 1`)
     config[property] = value === true || value === "1"
@@ -76,10 +132,10 @@ export function readConfig(env = process.env, overrides = {}) {
     throw new Error("COPILOT_TRANSPORT must be auto, messages, or chat")
   }
   if (!["", ...PREFERRED_SEARCH_PROVIDERS].includes(config.websearchProvider)) {
-    throw new Error("WEBSEARCH_PROVIDER must be github, exa, parallel, or empty")
+    throw new Error(`${source("WEBSEARCH_PROVIDER")} must be github, exa, parallel, or empty`)
   }
   if (!config.webSearchThirdParty && !["", "github"].includes(config.websearchProvider)) {
-    throw new Error("WEBSEARCH_PROVIDER must be github or empty when WEB_SEARCH_THIRD_PARTY=0")
+    throw new Error(`${source("WEBSEARCH_PROVIDER")} must be github or empty when WEB_SEARCH_THIRD_PARTY=0`)
   }
   if (!["hosted", "providers"].includes(config.webSearchMode)) {
     throw new Error("WEB_SEARCH_MODE must be hosted or providers")

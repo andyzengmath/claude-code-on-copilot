@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { createHmac, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
@@ -156,6 +156,60 @@ test("launcher hands the configured key to Claude as its auth token and unsets a
   assert.equal(client.autoModeServer, "0")
   assert.equal(client.base, f.base)
   assert.deepEqual(client.args, ["-p", "fixture with spaces"])
+  // The reused proxy runs this checkout's code, so there is nothing to restart.
+  assert.doesNotMatch(result.stderr, /Warning: the proxy/)
+})
+
+// A proxy that holds the key but runs other code, such as one started before
+// an update, is still used, with a warning that says how to restart it.
+for (const build of ["0123456789ab", undefined]) {
+  test(`launcher warns that a reused proxy ${build ? "runs another build" : "reports no build"}, and says how to restart it`, options, async (t) => {
+    const key = "launcher-fixture-key"
+    const server = createServer((req, res) => {
+      const nonce = new URL(req.url, "http://localhost").searchParams.get("nonce")
+      res.writeHead(nonce ? 200 : 400, { "content-type": "application/json" })
+      res.end(JSON.stringify(nonce ? {
+        status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build,
+        key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+      } : { type: "error", error: { type: "invalid_request_error", message: "fixture" } }))
+    })
+    server.listen(0, "127.0.0.1")
+    await once(server, "listening")
+    t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) })
+    const port = server.address().port
+    const { env } = await setup(t, port, key)
+    const result = await launch(t, env)
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+    assert.match(result.stderr, build
+      ? new RegExp(`Warning: the proxy on port ${port} runs build ${build}, not this launcher's build [0-9a-f]{12}\\.`)
+      : new RegExp(`Warning: the proxy on port ${port} reports no build, so it is older than this launcher \\(build [0-9a-f]{12}\\)\\.`))
+    assert.match(result.stderr, /docker compose -f \S*docker-compose\.yml up -d --build --force-recreate --no-deps proxy/)
+    assert.match(result.stderr, new RegExp(`stop the node process that serves port ${port}, then run this launcher again`))
+    assert.equal(result.stderr.includes(key), false)
+  })
+}
+
+// A proxy whose scripts directory could not be read reports the build "unknown",
+// which says nothing about its code.
+test("launcher does not compare a reused proxy's build ID that is not one", options, async (t) => {
+  const key = "launcher-fixture-key"
+  const server = createServer((req, res) => {
+    const nonce = new URL(req.url, "http://localhost").searchParams.get("nonce")
+    res.writeHead(nonce ? 200 : 400, { "content-type": "application/json" })
+    res.end(JSON.stringify(nonce ? {
+      status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build: "unknown",
+      key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+    } : { type: "error", error: { type: "invalid_request_error", message: "fixture" } }))
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) })
+  const { env } = await setup(t, server.address().port, key)
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+  assert.doesNotMatch(result.stderr, /Warning: the proxy/)
 })
 
 test("the package command's launch passes Claude Code's arguments through the launcher", options, async (t) => {
@@ -166,6 +220,18 @@ test("the package command's launch passes Claude Code's arguments through the la
   const client = JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8"))
   assert.equal(client.keyAccepted, true)
   assert.deepEqual(client.args, ["-p", "fixture with spaces"])
+})
+
+test("without a sign-in, the package command's launch names the package command's sign-in", options, async (t) => {
+  const { env } = await setup(t, await availablePort())
+  await rm(env.COPILOT_AUTH_FILE)
+  // Run directly, the launcher names auth.mjs by its path, which through Git Bash is an MSYS path.
+  const direct = await launch(t, env)
+  assert.equal(direct.code, 1)
+  assert.match(direct.stderr, /^ {2}node \S+\/scripts\/auth\.mjs$/m)
+  const result = await launch(t, { ...env, npm_lifecycle_event: "" }, [], { cli: true })
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /^ {2}claude-code-on-copilot auth$/m)
 })
 
 test("launcher Node fallback stays available for other sessions after the initial Claude exits", options, async (t) => {
@@ -291,6 +357,26 @@ exit 1
   assert.equal(existsSync(env.TEST_DOCKER_ATTEMPT), true)
   assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
   assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200)
+})
+
+// Compose passes the container only the variables it maps, so the proxy in
+// Docker cannot see a misspelled setting; the launcher must warn about it.
+test("launcher warns about a misspelled setting before it starts Docker", options, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  env.WEB_SEARCH_THIRDPARTY = "0"
+  await writeFile(join(directory, "docker"), `#!/bin/bash
+if [[ "$1" == info || ( "$1" == compose && "$2" == version ) ]]; then exit 0; fi
+echo "fixture docker: $*" >&2
+exit 1
+`, { mode: 0o755 })
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  // The Node fallback's proxy warns too, but only after Docker has been tried.
+  const dockerStart = result.stderr.indexOf("fixture docker: compose up")
+  assert.ok(dockerStart > 0, result.stderr)
+  assert.ok(result.stderr.lastIndexOf("the proxy does not read WEB_SEARCH_THIRDPARTY, so it has no effect; did you mean WEB_SEARCH_THIRD_PARTY?",
+    dockerStart) >= 0, result.stderr)
 })
 
 test("launcher restricts an auth file other users can read before it starts Docker", {

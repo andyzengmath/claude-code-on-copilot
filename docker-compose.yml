@@ -28,6 +28,9 @@ services:
       COPILOT_PROXY_PORT: "18080"
       COPILOT_AUTH_FILE: /run/secrets/copilot-auth.json
       COPILOT_PROXY_KEY_FILE: /run/secrets/copilot-proxy-key.json
+      # Set by the package command's launcher, so that sign-in errors name the
+      # command its user runs; empty keeps the proxy's default.
+      COPILOT_SIGN_IN_COMMAND: "${COPILOT_SIGN_IN_COMMAND:-}"
       COPILOT_TRANSPORT: "${COPILOT_TRANSPORT:-auto}"
       COPILOT_MAX_BODY_BYTES: "${COPILOT_MAX_BODY_BYTES:-33554432}"
       COPILOT_MAX_RESPONSE_BYTES: "${COPILOT_MAX_RESPONSE_BYTES:-67108864}"
@@ -50,7 +53,7 @@ services:
       COPILOT_LOG_SEARCH_QUERIES: "${COPILOT_LOG_SEARCH_QUERIES:-0}"
       COPILOT_EDITOR_VERSION: "${COPILOT_EDITOR_VERSION:-vscode/1.99.0}"
       COPILOT_INTEGRATION_ID: "${COPILOT_INTEGRATION_ID:-vscode-chat}"
-      WEBSEARCH_PROVIDER: "${WEBSEARCH_PROVIDER:-}"
+      WEBSEARCH_PROVIDER: "${WEBSEARCH_PROVIDER:-${WEB_SEARCH_PROVIDER:-}}"
       WEB_SEARCH_THIRD_PARTY: "${WEB_SEARCH_THIRD_PARTY:-1}"
       WEB_SEARCH_MODE: "${WEB_SEARCH_MODE:-hosted}"
       WEB_SEARCH_MODEL: "${WEB_SEARCH_MODEL:-gpt-6-luna}"

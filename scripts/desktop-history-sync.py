@@ -79,6 +79,8 @@ RECORD_NAME = re.compile(r"local_(" + UUID_PATTERN + r")\.json$")
 DELETED_NAME = re.compile(r"deleted_(" + UUID_PATTERN + r")(?:\.json)?$")
 MAX_RECORD_BYTES = 10 * 1024 * 1024
 LABEL = "com.claude-code-copilot.history-sync"
+INTERVAL_SECONDS = 5
+STALE_AFTER_SECONDS = 12 * INTERVAL_SECONDS
 
 
 def valid_uuid(value):
@@ -583,7 +585,9 @@ def install_service(config, home, runner=subprocess.run):
     atomic_write(installed, read_bytes(Path(__file__)))
     config_file = directory / "config.json"
     atomic_write(config_file, encode(config))
-    python = str(Path(sys.executable).resolve())
+    # Unresolved, because a link such as Homebrew's /opt/homebrew/opt/python@3.12/bin/python3.12
+    # outlives the versioned directory it points to, which an upgrade removes.
+    python = sys.executable
     agent = agent_path(home)
     agent.parent.mkdir(parents=True, exist_ok=True)
     for log in ("sync.log", "sync.err.log"):
@@ -594,8 +598,8 @@ def install_service(config, home, runner=subprocess.run):
         "Label": LABEL,
         "ProgramArguments": [python, "-B", str(installed), "--once", "--config", str(config_file)],
         "RunAtLoad": True,
-        "StartInterval": 5,
-        "ThrottleInterval": 5,
+        "StartInterval": INTERVAL_SECONDS,
+        "ThrottleInterval": INTERVAL_SECONDS,
         "ProcessType": "Background",
         "Umask": 0o077,
         "StandardOutPath": str(directory / "sync.log"),
@@ -606,7 +610,7 @@ def install_service(config, home, runner=subprocess.run):
     runner(["launchctl", "bootout", domain + "/" + LABEL], capture_output=True, check=False)
     runner(["launchctl", "enable", domain + "/" + LABEL], capture_output=True, check=True)
     runner(["launchctl", "bootstrap", domain, str(agent)], capture_output=True, check=True)
-    return {"installed": True, "config": str(config_file), "interval_seconds": 5}
+    return {"installed": True, "config": str(config_file), "interval_seconds": INTERVAL_SECONDS}
 
 
 def uninstall_service(home, runner=subprocess.run):
@@ -683,7 +687,13 @@ def main(argv=None):
                 pair = [config["left"], config["right"], config["transcripts"]]
                 result = load_state(Path(config["state_dir"]), pair)
                 result.pop("sessions")
-                result["installed"] = agent_path(home).is_file()
+                agent = agent_path(home)
+                result["installed"] = agent.is_file()
+                if result["installed"]:
+                    # Twelve intervals without a finished run mean the agent fails; a fresh
+                    # installation hasn't missed a run yet.
+                    last = max(result.get("last_run_at", 0), agent.stat().st_mtime)
+                    result["stale"] = time.time() - last > STALE_AFTER_SECONDS
             elif args.install:
                 result = install_service(config, home)
             else:

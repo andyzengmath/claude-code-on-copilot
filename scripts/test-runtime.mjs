@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
 import { EventEmitter, once } from "node:events"
-import { createServer } from "node:http"
 import { setImmediate as nextTurn } from "node:timers/promises"
+import { fileURLToPath } from "node:url"
 import test from "node:test"
 import * as runtime from "./runtime.mjs"
 import { readConfig } from "./config.mjs"
@@ -291,37 +292,132 @@ test("a Copilot timeout moves later requests to new connections, once for each s
   assert.equal(warnings.length, 2)
 })
 
-test("after a Copilot timeout, Node's fetch uses a new connection pool, and the replaced pool closes once its requests finish", { timeout: 15000 }, async (t) => {
-  const served = new Map()
-  const arrivals = new Map()
-  const server = createServer((req, res) => {
-    served.set(req.url, { socket: req.socket, res })
-    if (req.url === "/ok") res.end("ok")
-    arrivals.get(req.url)?.()
-  })
-  // Idle connections then stay open for a minute, unless their pool is closed.
-  server.keepAliveTimeout = 60000
-  server.listen(0, "127.0.0.1")
-  await once(server, "listening")
-  const warnings = []
-  const connections = runtime.createUpstreamConnections(globalThis.fetch, { logger: { warn: (line) => warnings.push(line) } })
-  t.after(() => { connections.close(); server.closeAllConnections(); server.close() })
-  const base = `http://127.0.0.1:${server.address().port}`
-  const open = (path, timeoutMs = 5000) => runtime.openResponse(connections.fetch, `${base}${path}`, {}, { timeoutMs })
-  const stall = (path) => assert.rejects(open(path, 100), (error) => error.status === 504)
+test("a Copilot body that stops mid-stream also moves later requests to a new connection", async () => {
+  const agents = []
+  class Agent {
+    constructor() { agents.push(this) }
+    async close() {}
+  }
+  const dispatchers = []
+  const connections = runtime.createUpstreamConnections((url, init) => {
+    dispatchers.push(init.dispatcher)
+    // The first reply's headers and first event arrive, then nothing more.
+    return new Response(dispatchers.length > 1 ? "ok" : new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode("event: ping\ndata: {}\n\n")) },
+    }))
+  }, { logger: { warn() {} }, agentClass: () => Agent })
+  const open = () => runtime.openResponse(connections.fetch, "https://fixture.invalid", {}, { timeoutMs: 20, headersTimeoutMs: 5000 })
+  const stalled = await open()
+  await assert.rejects(stalled.text(), (error) => error.status === 504 && /body read timed out/.test(error.message))
+  assert.equal(await (await open()).text(), "ok")
+  assert.equal(agents.length, 1)
+  assert.deepEqual(dispatchers, [undefined, agents[0]])
+})
 
-  await stall("/stall")
-  const arrival = new Promise((resolve) => arrivals.set("/slow", resolve))
-  const slow = open("/slow")
-  await arrival
-  await stall("/stall2")
-  assert.equal(warnings.length, 2)
-  const { socket, res } = served.get("/slow")
-  const closed = once(socket, "close")
-  res.end("slow")
-  assert.equal(await (await slow).text(), "slow")
-  await closed
-  assert.equal(await (await open("/ok")).text(), "ok")
+test("once the global dispatcher can no longer be renewed, a stalled pool of the proxy's own is closed and the global one is used", async () => {
+  const agents = []
+  class Agent {
+    constructor() { this.closed = false; agents.push(this) }
+    async close() { this.closed = true }
+  }
+  let renewable = true
+  const dispatchers = []
+  const connections = runtime.createUpstreamConnections((url, init) => {
+    dispatchers.push(init.dispatcher)
+    return new Promise(() => {})
+  }, { logger: { warn() {} }, agentClass: () => renewable ? Agent : null })
+  const stall = () => assert.rejects(runtime.openResponse(connections.fetch, "https://fixture.invalid", {}, { timeoutMs: 20 }), (error) => error.status === 504)
+  await stall()
+  renewable = false
+  await stall()
+  await stall()
+  assert.deepEqual(dispatchers, [undefined, agents[0], undefined])
+  assert.deepEqual(agents.map((agent) => agent.closed), [true])
+})
+
+const keptWarning = (name) => `Copilot did not answer in time; the configured dispatcher (${name}) is kept, so restart the proxy if requests keep timing out`
+
+test("a global dispatcher that cannot be renewed is reported once after a Copilot timeout", async () => {
+  class EnvHttpProxyAgent {}
+  class ProxyAgent {}
+  let dispatcher = new EnvHttpProxyAgent()
+  const warnings = []
+  const connections = runtime.createUpstreamConnections(() => new Promise(() => {}), {
+    logger: { warn: (line) => warnings.push(line) }, agentClass: () => null, globalDispatcher: () => dispatcher,
+  })
+  const stall = () => assert.rejects(runtime.openResponse(connections.fetch, "https://fixture.invalid", {}, { timeoutMs: 20 }), (error) => error.status === 504)
+  await stall()
+  await stall()
+  dispatcher = new ProxyAgent()
+  await stall()
+  assert.deepEqual(warnings, [keptWarning("EnvHttpProxyAgent"), keptWarning("ProxyAgent")])
+})
+
+// Node's fetch uses one global dispatcher per process, which proxy variables
+// in the environment replace, so each case runs in a process of its own.
+// The `proxy` scenarios run the proxy server; the others, its connections alone.
+const proxyVariables = /^(node_use_env_proxy|https?_proxy|no_proxy|all_proxy)$/i
+// The child is stopped when its test ends or times out, so a hung scenario cannot keep the runner alive.
+async function renewalScenario(t, scenario, extraEnv = {}) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !proxyVariables.test(name)))
+  const helper = scenario.startsWith("proxy") ? "proxy-renewal.mjs" : "upstream-connections.mjs"
+  const child = spawn(process.execPath, [fileURLToPath(new URL(`./test-helpers/${helper}`, import.meta.url)), scenario], {
+    env: { ...env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"], signal: t.signal,
+  })
+  child.on("error", () => {})
+  t.after(() => child.kill())
+  let stdout = ""
+  let stderr = ""
+  child.stdout.on("data", (chunk) => { stdout += chunk })
+  child.stderr.on("data", (chunk) => { stderr += chunk })
+  const [code] = await once(child, "close")
+  assert.equal(code, 0, stderr)
+  return JSON.parse(stdout)
+}
+
+test("after a Copilot timeout, Node's fetch uses a new connection pool, and the replaced pool closes once its requests finish", { timeout: 15000 }, async (t) => {
+  const result = await renewalScenario(t, "default")
+  assert.equal(result.warnings.length, 2)
+})
+
+// The proxy adds the request's ID to the lines it writes during that request.
+const withoutRequestId = (line) => line.replace(/ \(#[0-9a-z]{6}\)$/, "")
+
+test("after a Copilot timeout, the proxy sends its next request over a new connection", { timeout: 15000 }, async (t) => {
+  const { warnings, requests } = await renewalScenario(t, "proxy")
+  assert.deepEqual(warnings.map(withoutRequestId), ["Copilot did not answer in time; new requests use a new connection"])
+  const next = requests.at(-1)
+  assert.equal(next.path, "/v1/messages/count_tokens")
+  assert.ok(requests.slice(0, -1).every(({ connection }) => connection !== next.connection), JSON.stringify(requests))
+})
+
+// Provider search must use the proxy's connections to Copilot, or a GitHub search timeout could not renew them.
+test("after a GitHub search timeout, the proxy sends its next Copilot request over a new connection", { timeout: 15000 }, async (t) => {
+  const { warnings, requests } = await renewalScenario(t, "proxy-search")
+  assert.deepEqual(warnings.filter((line) => line.startsWith("Copilot")).map(withoutRequestId), ["Copilot did not answer in time; new requests use a new connection"])
+  assert.ok(requests.some(({ path }) => path === "/mcp/"), JSON.stringify(requests))
+  const next = requests.at(-1)
+  assert.equal(next.path, "/v1/messages")
+  assert.ok(requests.slice(0, -1).every(({ connection }) => connection !== next.connection), JSON.stringify(requests))
+})
+
+for (const [scenario, settings] of [
+  ["configured", "its own CA"], ["composed", "an interceptor"], ["factory", "a factory named like undici's"],
+  ["closeless", "a class of its own called Agent, without close(),"],
+]) {
+  test(`a global Agent with ${settings} is kept after a Copilot timeout, and the log says so`, { timeout: 15000 }, async (t) => {
+    const { warnings, dispatcher, kept } = await renewalScenario(t, scenario)
+    assert.deepEqual({ warnings, kept }, { warnings: [keptWarning(dispatcher)], kept: true })
+  })
+}
+
+test("the dispatcher that proxy variables set up is kept after a Copilot timeout, and the log says so", { timeout: 15000 }, async (t) => {
+  const result = await renewalScenario(t, "env", {
+    NODE_USE_ENV_PROXY: "1", HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1",
+  })
+  if (result.dispatcher === undefined || result.dispatcher === "Agent") return t.skip("this Node version ignores NODE_USE_ENV_PROXY")
+  assert.deepEqual(result.warnings, [keptWarning(result.dispatcher)])
+  assert.equal(result.kept, true)
 })
 
 test("relay headers discard decompression lengths and connection-nominated hop headers", () => {

@@ -4,19 +4,38 @@ import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { existsSync, readFileSync } from "node:fs"
 import { constants } from "node:os"
-import { join } from "node:path"
+import { delimiter, isAbsolute, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const name = "claude-code-on-copilot"
-const self = process.env.npm_lifecycle_event === "npx" ? `npx ${name}` : name
 const repository = "https://github.com/andyzengmath/claude-code-on-copilot"
+
+// How the user runs this command, for the messages that name it. npx sets no
+// variable with the package as typed, but records it in the folder whose
+// node_modules holds this package. Until the npm release, the bare name would
+// install whichever package registers it.
+function invokedAs() {
+  if (process.env.npm_lifecycle_event !== "npx") return name
+  let packages
+  try {
+    packages = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"))?._npx?.packages
+  } catch {
+    // Deliberately empty: without a readable record, the fallback below applies.
+  }
+  const spec = Array.isArray(packages) && packages.length === 1 ? packages[0] : undefined
+  // Printable and without spaces, so that it can be copied as shown.
+  return typeof spec === "string" && /^[\x21-\x7e]+$/.test(spec) ? `npx ${spec}` : `npx github:andyzengmath/${name}`
+}
+const self = invokedAs()
 const usage = `Usage: ${self} [command]
 
 Commands:
   (none)            Run the proxy in this terminal
   auth              Sign in to GitHub with a device code; needed once
+  auth --switch     Sign in again, for example with another GitHub account
   launch [args...]  Start the proxy if needed, then Claude Code with these arguments
                     (needs Bash; Git Bash on Windows)
+  history-sync ...  Share local Code history between Claude Desktop's modes (macOS)
   --print-api-key   Print the local API key, which Claude Code needs as ANTHROPIC_AUTH_TOKEN
   --help            Show this help
   --version         Show the version
@@ -33,13 +52,20 @@ async function run(failure, work) {
   }
 }
 
-// Git for Windows' Bash. The bash.exe on PATH can be WSL's, which would run
-// the launcher in Linux, apart from this Node.js and the saved credentials.
+// Git for Windows' Bash, by its full path. Windows looks for a bare "bash" in
+// the current directory first, and the bash.exe in System32 or WindowsApps is
+// WSL's, which would run the launcher in Linux, apart from this Node.js and the
+// saved credentials. Git Bash sets MSYSTEM and puts its own bash on PATH.
 function findBash() {
-  if (process.platform !== "win32" || process.env.MSYSTEM) return "bash"
+  if (process.platform !== "win32") return "bash"
+  const pathDirectories = process.env.MSYSTEM
+    ? (process.env.PATH ?? "").split(delimiter)
+      .filter((directory) => isAbsolute(directory) && !/[\\/](?:system32|windowsapps)[\\/]?$/i.test(directory))
+    : []
   const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"],
     process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "Programs")]
-  return roots.filter(Boolean).map((root) => join(root, "Git", "bin", "bash.exe")).find(existsSync)
+  return [...pathDirectories, ...roots.filter(Boolean).map((root) => join(root, "Git", "bin"))]
+    .map((directory) => join(directory, "bash.exe")).find(existsSync)
 }
 
 async function launch(args) {
@@ -50,7 +76,9 @@ async function launch(args) {
   let script = fileURLToPath(new URL("./launch.sh", import.meta.url))
   // The launcher finds its directory with dirname, which needs forward slashes.
   if (process.platform === "win32") script = script.replaceAll("\\", "/")
-  const child = spawn(bash, [script, ...args], { stdio: "inherit" })
+  // The launcher names the sign-in command, and passes it to a proxy it starts.
+  const env = { ...process.env, COPILOT_SIGN_IN_COMMAND: `${self} auth` }
+  const child = spawn(bash, [script, ...args], { stdio: "inherit", env })
   // Ctrl+C and a closed terminal reach the launcher and Claude Code directly.
   process.on("SIGINT", () => {})
   process.on("SIGHUP", () => {})
@@ -72,13 +100,25 @@ if (command === "--help" || command === "-h") {
     const { startServer } = await import("./proxy.mjs")
     await startServer({ args: process.argv.slice(2), command: self, signInCommand: `${self} auth` })
   })
-} else if (command === "auth" && rest.length === 0) {
+} else if (command === "auth" && (rest.length === 0 || (rest.length === 1 && rest[0] === "--switch"))) {
   await run("Authentication failed", async () => {
     const { main } = await import("./auth.mjs")
-    await main({ proxyCommand: self })
+    await main({ command: self, switchAccount: rest[0] === "--switch" })
   })
 } else if (command === "launch") {
   await run("Launch failed", () => launch(rest))
+} else if (command === "history-sync") {
+  if (process.platform === "darwin") {
+    await run("History sync failed", async () => {
+      const script = fileURLToPath(new URL("./desktop-history-sync.py", import.meta.url))
+      const child = spawn("python3", ["-B", script, ...rest], { stdio: "inherit" })
+      const [code, signal] = await once(child, "exit")
+      process.exitCode = code ?? 128 + (constants.signals[signal] ?? 0)
+    })
+  } else {
+    console.error("The history sync runs only on macOS.")
+    process.exitCode = 1
+  }
 } else {
   console.error(usage)
   process.exitCode = 1

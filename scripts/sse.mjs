@@ -1,52 +1,75 @@
 import { decodeUtf8, ProxyError, writeResponse } from "./runtime.mjs"
 
+const tooLarge = () => new ProxyError(502, "Upstream SSE event exceeds the size limit")
+
+// Only newly decoded text is scanned for line breaks, and byte counts are kept
+// as text arrives, so an event takes time linear in its size to decode.
 export class SSEDecoder {
   constructor({ maxEventBytes = 8 * 1024 * 1024 } = {}) {
     this.decoder = new TextDecoder("utf-8", { fatal: true })
     this.maxEventBytes = maxEventBytes
-    this.buffer = ""
+    this.buffer = "" // The current line so far, without a line break.
+    this.bufferBytes = 0
+    // The last chunk ended with a CR: a line break, or the first half of CRLF.
+    this.pendingCR = false
     this.raw = ""
+    this.rawBytes = 0
     this.event = ""
     this.data = []
   }
 
   push(bytes) {
-    this.buffer += decodeUtf8(this.decoder, bytes, true)
-    return this.consume(false)
+    return this.consume(decodeUtf8(this.decoder, bytes, true), false)
   }
 
   finish() {
-    this.buffer += decodeUtf8(this.decoder)
-    return this.consume(true)
+    return this.consume(decodeUtf8(this.decoder), true)
   }
 
-  consume(final) {
+  consume(text, final) {
     const frames = []
-    for (;;) {
-      const match = /[\r\n]/.exec(this.buffer)
-      if (!match) break
+    let start = 0
+    if (this.pendingCR && (text || final)) {
+      start = text[0] === "\n" ? 1 : 0
+      this.line(start ? "\r\n" : "\r", frames)
+    }
+    const breaks = /[\r\n]/g
+    breaks.lastIndex = start
+    for (let match; (match = breaks.exec(text));) {
       const index = match.index
-      if (this.buffer[index] === "\r" && index === this.buffer.length - 1 && !final) break
-      const width = this.buffer.slice(index, index + 2) === "\r\n" ? 2 : 1
-      const line = this.buffer.slice(0, index)
-      const raw = this.buffer.slice(0, index + width)
-      this.buffer = this.buffer.slice(index + width)
-      this.line(line, raw, frames)
+      this.append(text.slice(start, index))
+      start = index + 1
+      if (text[index] === "\r" && start === text.length && !final) {
+        this.pendingCR = true
+        break
+      }
+      if (text[index] === "\r" && text[start] === "\n") start++
+      this.line(text.slice(index, start), frames)
+      breaks.lastIndex = start
     }
-    if (final && this.buffer) {
-      this.line(this.buffer, this.buffer, frames)
-      this.buffer = ""
-    }
-    if (Buffer.byteLength(this.buffer) + Buffer.byteLength(this.raw) > this.maxEventBytes) {
-      throw new ProxyError(502, "Upstream SSE event exceeds the size limit")
-    }
+    this.append(text.slice(start))
+    if (final && this.buffer) this.line("", frames)
+    if (this.bufferBytes + (this.pendingCR ? 1 : 0) + this.rawBytes > this.maxEventBytes) throw tooLarge()
     if (final && this.raw) this.flush(frames, true)
     return frames
   }
 
-  line(line, raw, frames) {
-    this.raw += raw
-    if (Buffer.byteLength(this.raw) > this.maxEventBytes) throw new ProxyError(502, "Upstream SSE event exceeds the size limit")
+  append(text) {
+    if (!text) return
+    this.buffer += text
+    this.bufferBytes += Buffer.byteLength(text)
+  }
+
+  // Ends the current line. `lineBreak` is the CR, LF or CRLF that ended it,
+  // or empty for a last line that the stream ended without one.
+  line(lineBreak, frames) {
+    const line = this.buffer
+    this.raw += line + lineBreak
+    this.rawBytes += this.bufferBytes + lineBreak.length
+    this.buffer = ""
+    this.bufferBytes = 0
+    this.pendingCR = false
+    if (this.rawBytes > this.maxEventBytes) throw tooLarge()
     if (line === "") { this.flush(frames); return }
     if (line.startsWith(":")) return
     const colon = line.indexOf(":")
@@ -61,6 +84,7 @@ export class SSEDecoder {
   flush(frames, unterminated = false) {
     frames.push({ event: this.event, data: this.data.length ? this.data.join("\n") : null, raw: this.raw, ...(unterminated ? { unterminated } : {}) })
     this.raw = ""
+    this.rawBytes = 0
     this.event = ""
     this.data = []
   }
