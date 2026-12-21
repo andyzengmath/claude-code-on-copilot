@@ -1741,7 +1741,12 @@ for (const [name, answered, config, warning] of [
         : message([{ type: "text", text: "Emulated answer" }])))
     }, {
       ...withLuna, config: { maxConcurrentRequests: 1, ...config }, searchProvider: async () => [providerResult],
-      logger: { log: (line) => logged.push(line), warn: (line) => warnings.push(line), error() {} },
+      // Without the request IDs, which the logging tests check.
+      logger: {
+        log: (line) => logged.push(line.replace(/ \(#[0-9a-z]{6}\)/, "")),
+        warn: (line) => warnings.push(line.replace(/ \(#[0-9a-z]{6}\)/, "")),
+        error() {},
+      },
     })
     const first = f.request(nestedWebSearch({ stream: false }))
     await until(() => answer)

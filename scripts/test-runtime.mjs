@@ -380,9 +380,12 @@ test("after a Copilot timeout, Node's fetch uses a new connection pool, and the 
   assert.equal(result.warnings.length, 2)
 })
 
+// The proxy adds the request's ID to the lines it writes during that request.
+const withoutRequestId = (line) => line.replace(/ \(#[0-9a-z]{6}\)$/, "")
+
 test("after a Copilot timeout, the proxy sends its next request over a new connection", { timeout: 15000 }, async (t) => {
   const { warnings, requests } = await renewalScenario(t, "proxy")
-  assert.deepEqual(warnings, ["Copilot did not answer in time; new requests use a new connection"])
+  assert.deepEqual(warnings.map(withoutRequestId), ["Copilot did not answer in time; new requests use a new connection"])
   const next = requests.at(-1)
   assert.equal(next.path, "/v1/messages/count_tokens")
   assert.ok(requests.slice(0, -1).every(({ connection }) => connection !== next.connection), JSON.stringify(requests))
@@ -391,7 +394,7 @@ test("after a Copilot timeout, the proxy sends its next request over a new conne
 // Provider search must use the proxy's connections to Copilot, or a GitHub search timeout could not renew them.
 test("after a GitHub search timeout, the proxy sends its next Copilot request over a new connection", { timeout: 15000 }, async (t) => {
   const { warnings, requests } = await renewalScenario(t, "proxy-search")
-  assert.deepEqual(warnings.filter((line) => line.startsWith("Copilot")), ["Copilot did not answer in time; new requests use a new connection"])
+  assert.deepEqual(warnings.filter((line) => line.startsWith("Copilot")).map(withoutRequestId), ["Copilot did not answer in time; new requests use a new connection"])
   assert.ok(requests.some(({ path }) => path === "/mcp/"), JSON.stringify(requests))
   const next = requests.at(-1)
   assert.equal(next.path, "/v1/messages")
