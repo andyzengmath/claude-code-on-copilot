@@ -65,8 +65,8 @@ function copilotError(error) {
 }
 
 // Where a failure comes from: Copilot's own error response, the model catalog
-// (including policy), the client's request, or the proxy. nativeMessage()
-// keeps the envelope of a Copilot error event.
+// (including policy), the client's request, or the proxy. Errors built from
+// Copilot's responses are marked; one that keeps Copilot's envelope counts too.
 function failureOrigin(ctx, error) {
   if (error?.origin === "copilot" || error?.envelope) return "copilot"
   if (ctx.catalogFailed) return "catalog"
@@ -192,6 +192,7 @@ async function nativeMessage(upstream, onEvent, config) {
   if (state.error) {
     const error = new ProxyError(502, state.error.error?.message ?? "Copilot stream failed", state.error.error?.type ?? "api_error")
     error.envelope = state.error.type === "error" ? state.error : undefined
+    error.origin = "copilot"
     throw error
   }
   if (!terminal || !state.completed) throw new ProxyError(502, "Copilot stream ended before a complete message_stop")

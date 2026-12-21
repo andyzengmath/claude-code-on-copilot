@@ -402,6 +402,26 @@ test("failure log lines name the request and the cause, but never Copilot's text
   }
 })
 
+// Provider search reads Copilot's stream through nativeMessage(). An error
+// event there need not be an Anthropic envelope, and its message is still Copilot's.
+test("a Copilot stream error without an Anthropic envelope is logged as Copilot's, without its message", async (t) => {
+  const secret = "planted-secret-c41d"
+  const lines = []
+  const f = await fixture(t, () => streamResponse(event("message_start", {
+    type: "message_start", message: { ...message(), content: [], stop_reason: null },
+  }) + event("error", { error: { type: "overloaded_error", message: `Overloaded ${secret}` } })), {
+    config: { webSearchMode: "providers" }, searchProvider: async () => [], logger: linesTo(lines),
+  })
+  await (await f.request({ tools: [{ name: "web_search", type: "web_search_20250305", max_uses: 1 }] })).arrayBuffer()
+  await until(() => outcomes(lines).length > 0)
+  assert.equal(lines.some((line) => line.includes(secret)), false, lines.join("\n"))
+  const id = lines.find((line) => line.endsWith("| transport: messages + search"))?.match(/\] #([0-9a-z]{6}) /)?.[1]
+  assert.ok(id, lines.join("\n"))
+  const failures = lines.filter((line) => line.startsWith("Proxy request failed"))
+  assert.equal(failures.length, 1, lines.join("\n"))
+  assert.match(failures[0], new RegExp(`^Proxy request failed \\(#${id}\\): \\d{3} overloaded_error from Copilot$`))
+})
+
 test("concurrent failures can each be traced from their request line to their outcome", async (t) => {
   const lines = []
   let release
