@@ -470,6 +470,34 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("last_result", json.loads(result.stdout))
 
+    def test_status_flags_an_installed_service_without_a_recent_run(self):
+        home = self.root / "home"
+        config = self.root / "config.json"
+        config.write_text(json.dumps(self.config))
+        sync.sync_history(self.config)
+        state_file = self.root / "sync state/state.json"
+        state = json.loads(state_file.read_text())
+        state["last_run_at"] -= 120
+        state_file.write_text(json.dumps(state))
+        agent = sync.agent_path(home)
+        agent.parent.mkdir(parents=True)
+        agent.write_bytes(plistlib.dumps({"Label": sync.LABEL}))
+
+        def stale():
+            result = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT), "--config", str(config), "--status"],
+                capture_output=True, text=True, env={**os.environ, "HOME": str(home)},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["stale"]
+
+        # Installed after the last run, so the agent hasn't missed one yet.
+        self.assertFalse(stale())
+        os.utime(agent, (state["last_run_at"], state["last_run_at"]))
+        self.assertTrue(stale())
+        sync.sync_history(self.config)
+        self.assertFalse(stale())
+
     def test_service_installs_standalone_private_files_and_uninstall_keeps_backups(self):
         home = self.root / "home with spaces"
         home.mkdir()

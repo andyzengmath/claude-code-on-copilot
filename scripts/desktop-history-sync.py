@@ -564,7 +564,13 @@ def main(argv=None):
                 pair = [config["left"], config["right"], config["transcripts"]]
                 result = load_state(Path(config["state_dir"]), pair)
                 result.pop("sessions")
-                result["installed"] = agent_path(home).is_file()
+                agent = agent_path(home)
+                result["installed"] = agent.is_file()
+                if result["installed"]:
+                    # The agent runs every five seconds, so a minute without a finished run
+                    # means it fails; a fresh installation hasn't missed one yet.
+                    last = max(result.get("last_run_at", 0), agent.stat().st_mtime)
+                    result["stale"] = time.time() - last > 60
             elif args.install:
                 result = install_service(config, home)
             else:
