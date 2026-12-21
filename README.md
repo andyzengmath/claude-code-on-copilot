@@ -257,6 +257,8 @@ Claude Desktop keeps a separate list of Code sessions for subscription mode and 
 
 The optional history synchronizer makes local **Code** sessions available in both subscription and Gateway mode. They appear in Desktop's **Code** tab; the Chat tab's Recents list is not affected. It preserves nested parent/subsession relationships, forks, earlier conversation segments, historical cross-session messages and delivery receipts, and Git/PR badges and branch associations. It mirrors session metadata only. It also finds a session's transcript when its repository was opened through a symlink, or has since been moved or deleted. A project folder or transcript in `~/.claude/projects/` that is itself a symlink still counts as missing, so the session is skipped. It does not import cloud chats, Cowork data, remote sessions, credentials, connectors, or scheduled tasks, and it does not replay queued messages or restart pending work. Repository trust and PR auto-fix permissions stay local to each profile.
 
+Each session's approval mode (Manual, Auto, Accept edits or Plan) follows it between modes, so a session you set to Auto stays in Auto after you switch. A session in bypass-permissions mode on either side is left alone, and a mode changed differently on both sides is not overwritten. The model is chosen separately in each mode, because a gateway may not serve every model: a session starts on the model it had where it was created, and later model changes stay in the mode where you made them.
+
 ##### One-time setup
 
 Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing. From this checkout:
@@ -279,6 +281,14 @@ python3 scripts/desktop-history-sync.py --install \
 
 It does not automatically merge other accounts. After updating this checkout, rerun `--install` to update the standalone copy without resetting its baseline or backups.
 
+If Copilot doesn't offer a model your subscription does, map it for new sessions copied into Gateway mode. For example, while Copilot has no Opus 5.6:
+
+```bash
+python3 scripts/desktop-history-sync.py --install --model-map right:claude-opus-5-6=claude-opus-5-5
+```
+
+`right` is Gateway mode and `left` is subscription mode. `--install` saves the mapping; it applies only when a session is first copied into that mode.
+
 ##### Switching with CC Switch
 
 1. Fully quit Claude Desktop with `Cmd+Q`; closing its window is not enough. Finish or stop any running Code work first.
@@ -291,7 +301,7 @@ To synchronize immediately instead of waiting, run this while Desktop is closed;
 python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-history-sync.py" --once
 ```
 
-**Use one Desktop mode at a time.** The synchronizer never writes into a running profile; while both modes are open, changes wait. Do not run the same conversation in both modes simultaneously: its transcript is shared. New mirrors use normal default approval handling; existing destination-specific permissions and settings are preserved.
+**Use one Desktop mode at a time.** The synchronizer never writes into a running profile; while both modes are open, changes wait. Do not run the same conversation in both modes simultaneously: its transcript is shared. Other destination-specific permissions and settings are preserved.
 
 Session identities, parent/task links, fork relationships, and recorded inter-session messages and receipts are preserved. This does not migrate running agent processes or replay queued messages. New live cross-session delivery through Gateway has not been tested end-to-end.
 

@@ -87,7 +87,7 @@ class HistorySyncTests(unittest.TestCase):
                 copied = json.loads(self.file(target).read_text())
                 self.assertEqual(copied["cliSessionId"], self.session)
                 self.assertEqual(copied["title"], "Original conversation")
-                self.assertEqual(copied["permissionMode"], "default")
+                self.assertEqual(copied["permissionMode"], "auto")
                 self.assertNotIn("remoteMcpServersConfig", copied)
                 self.assertNotIn("pendingFirstStart", copied)
                 self.assertEqual(result["copied"], 1)
@@ -111,12 +111,116 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(updated["title"], "Updated on subscription")
         self.assertEqual(updated["permissionMode"], "plan")
         self.assertEqual(updated["remoteMcpServersConfig"], [{"name": "gateway-only"}])
-        self.assertEqual(result["updated"], 1)
+        # The title went to Gateway, and Gateway's new approval mode came back.
+        self.assertEqual(result["updated"], 2)
         self.assertTrue(list((self.root / "sync state/backups").rglob("*.json")))
         updated.update(title="Updated on Gateway", lastActivityAt=4000)
         self.file(self.right).write_text(json.dumps(updated))
         sync.sync_history(self.config)
         self.assertEqual(json.loads(self.file(self.left).read_text())["title"], "Updated on Gateway")
+        # The approval mode chosen on Gateway follows the session back.
+        self.assertEqual(json.loads(self.file(self.left).read_text())["permissionMode"], "plan")
+
+    def test_approval_mode_follows_the_session_except_bypass_permissions(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        # (side changed, mode set there, expected mode on the other side afterwards)
+        for side, other, mode, expected in [
+            (self.right, self.left, "acceptEdits", "acceptEdits"),
+            (self.left, self.right, "bypassPermissions", "acceptEdits"),
+            (self.right, self.left, "plan", "bypassPermissions"),
+        ]:
+            with self.subTest(mode=mode):
+                record = json.loads(self.file(side).read_text())
+                record["permissionMode"] = mode
+                self.file(side).write_text(json.dumps(record))
+                self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
+                self.assertEqual(json.loads(self.file(other).read_text())["permissionMode"], expected)
+                self.assertEqual(json.loads(self.file(side).read_text())["permissionMode"], mode)
+        self.file(self.left).unlink()
+        self.file(self.right).unlink()
+        self.session = str(uuid.uuid4())
+        self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+        self.transcript(self.session)
+        self.write(self.left, permissionMode="bypassPermissions")
+        sync.sync_history(self.config)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["permissionMode"], "default")
+
+    def test_each_profile_keeps_its_own_model_after_the_first_copy(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        self.write(self.left, model="claude-opus-5-6", title="Renamed", lastActivityAt=3000)
+        sync.sync_history(self.config)
+        copied = json.loads(self.file(self.right).read_text())
+        self.assertEqual(copied["title"], "Renamed")
+        self.assertEqual(copied["model"], "claude-opus-5-5")
+
+    def test_baselines_from_the_version_that_synced_models_do_not_cause_conflicts(self):
+        # Earlier versions included the model in each session's fingerprint.
+        with mock.patch.object(sync, "FIELDS", sync.FIELDS | {"model"}):
+            self.write(self.left)
+            sync.sync_history(self.config)
+        state_file = self.root / "sync state" / "state.json"
+        state = json.loads(state_file.read_text())
+        state.pop("projection", None)
+        state_file.write_text(json.dumps(state))
+        self.write(self.left, title="Changed before the upgrade ran", lastActivityAt=3000)
+        result = sync.sync_history(self.config)
+        self.assertEqual(result["conflicts"], 0)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Changed before the upgrade ran")
+        self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
+
+    def test_new_copies_map_models_the_destination_lacks(self):
+        config = {**self.config, "model_map": {"right": {"claude-opus-5-6": "claude-opus-5-5"}}}
+        self.write(self.left, model="claude-opus-5-6")
+        sync.sync_history(config)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["model"], "claude-opus-5-5")
+        self.session = str(uuid.uuid4())
+        self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+        self.transcript(self.session)
+        self.write(self.right, model="claude-opus-5-6")
+        sync.sync_history(config)
+        # The map applies only to copies made into the side it names.
+        self.assertEqual(json.loads(self.file(self.left).read_text())["model"], "claude-opus-5-6")
+        for bad in [{"middle": {}}, {"right": {"claude-opus-5-6": 5}}, {"right": []}]:
+            with self.subTest(model_map=bad), self.assertRaises(ValueError):
+                sync.sync_history({**self.config, "model_map": bad})
+
+    def test_approval_mode_changed_on_both_sides_is_left_alone(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        for directory, mode in [(self.left, "plan"), (self.right, "acceptEdits")]:
+            record = json.loads(self.file(directory).read_text())
+            record["permissionMode"] = mode
+            self.file(directory).write_text(json.dumps(record))
+        sync.sync_history(self.config)
+        self.assertEqual(json.loads(self.file(self.left).read_text())["permissionMode"], "plan")
+        self.assertEqual(json.loads(self.file(self.right).read_text())["permissionMode"], "acceptEdits")
+
+    def test_approval_mode_waits_while_the_destination_is_open(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        self.write(self.left, permissionMode="plan")
+        with self.active(self.right_profile):
+            self.assertEqual(sync.sync_history(self.config)["deferred"], 1)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["permissionMode"], "auto")
+        sync.sync_history(self.config)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["permissionMode"], "plan")
+
+    def test_copies_made_in_manual_mode_by_earlier_versions_take_the_sessions_own_mode(self):
+        # Earlier versions started every copy in Manual mode and kept no mode baseline.
+        self.write(self.left)
+        sync.sync_history(self.config)
+        state_file = self.root / "sync state" / "state.json"
+        state = json.loads(state_file.read_text())
+        state.pop("modes", None)
+        state_file.write_text(json.dumps(state))
+        record = json.loads(self.file(self.right).read_text())
+        record["permissionMode"] = "default"
+        self.file(self.right).write_text(json.dumps(record))
+        result = sync.sync_history(self.config)
+        self.assertEqual(result["conflicts"], 0)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["permissionMode"], "auto")
         self.assertEqual(json.loads(self.file(self.left).read_text())["permissionMode"], "auto")
 
     def test_preserves_nested_sessions_forks_and_delivered_communications(self):
@@ -515,6 +619,18 @@ class HistorySyncTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("last_result", json.loads(result.stdout))
+
+    def test_cli_model_map_applies_to_new_copies(self):
+        self.write(self.left, model="claude-opus-5-6")
+        config = self.root / "config.json"
+        config.write_text(json.dumps(self.config))
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--config", str(config), "--once",
+             "--model-map", "right:claude-opus-5-6=claude-opus-5-5"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["model"], "claude-opus-5-5")
 
     def test_service_installs_standalone_private_files_and_uninstall_keeps_backups(self):
         home = self.root / "home with spaces"

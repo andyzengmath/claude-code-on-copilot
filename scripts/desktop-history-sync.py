@@ -23,11 +23,16 @@ import uuid
 FIELDS = {
     "recordKind", "sessionId", "cliSessionId", "cwd", "originCwd",
     "worktreePath", "worktreeName", "createdAt", "lastActivityAt",
-    "title", "titleSource", "titleSetAtMs", "model", "effort", "isArchived",
+    "title", "titleSource", "titleSetAtMs", "effort", "isArchived",
     "completedTurns", "sourceBranch", "branch", "lastAssistantUuid",
     "lastAssistantCliSessionId", "lastTurnEdgeAt", "lastTurnReport",
     "forkedFromSessionId", "forkedAtMessageUuid", "lineageDetached", "peerMessaged",
 }
+# Approval modes that follow a session between profiles. bypassPermissions,
+# which skips every approval, is never carried over.
+MODES = {"default", "acceptEdits", "plan", "auto"}
+# The model is chosen per profile, since a gateway may not serve every model.
+# A new copy starts on the source's model, translated by config["model_map"].
 HISTORY_FIELDS = {
     "prs": [{
         "provider": str, "host": str, "repo": str, "prNumber": int,
@@ -214,7 +219,7 @@ def project_history(value, schema):
             for key, item in value.items() if key in schema}
 
 
-def projection(record, name, transcripts, index):
+def projection(record, name, transcripts, index, fields=None):
     if not isinstance(record, dict) or record.get("recordKind") != "ccd":
         raise ValueError("Not a local Code record")
     if (record.get("sessionId") != name[:-5]
@@ -228,7 +233,7 @@ def projection(record, name, transcripts, index):
         raise ValueError("Remote sessions are not synchronized")
     if not transcript_exists(record, transcripts, index):
         raise ValueError("Local transcript is missing")
-    projected = {key: value for key, value in record.items() if key in FIELDS}
+    projected = {key: value for key, value in record.items() if key in (FIELDS if fields is None else fields)}
     for key, schema in HISTORY_FIELDS.items():
         if key in record:
             projected[key] = project_history(record[key], schema)
@@ -279,6 +284,10 @@ def load_state(directory, pair):
             or not re.fullmatch(r"[0-9a-f]{64}", pending["fingerprint"])
         ):
             raise ValueError("Invalid pending metadata publication")
+    modes = state.get("modes", {})
+    if (not isinstance(modes, dict)
+            or any(not RECORD_NAME.fullmatch(name) or mode not in MODES for name, mode in modes.items())):
+        raise ValueError("Invalid approval-mode baseline in sync state")
     return state
 
 
@@ -308,6 +317,12 @@ def sync_history(config, dry_run=False, resolve=None):
     directory = Path(config["state_dir"])
     if not directory.is_absolute():
         raise ValueError("The state directory must be an absolute path")
+    model_map = config.get("model_map", {})
+    if (not isinstance(model_map, dict) or any(
+            side not in ("left", "right") or not isinstance(models, dict)
+            or not all(isinstance(key, str) and isinstance(value, str) for key, value in models.items())
+            for side, models in model_map.items())):
+        raise ValueError("model_map must map left or right to {model: model} pairs")
     pair = [str(left), str(right), str(transcripts)]
     result = dict(copied=0, updated=0, conflicts=0, deferred=0, skipped=0)
     resolutions = resolve or {}
@@ -328,6 +343,7 @@ def sync_history(config, dry_run=False, resolve=None):
         # Desktop keeps sessions whose old transcripts Claude Code has deleted, so
         # list the project folders at most once per run, and only if one is needed.
         index = functools.lru_cache(maxsize=None)(lambda: transcript_index(transcripts))
+        rebase_baselines(state, {"left": left, "right": right}, transcripts, index)
         lrecords, lpresent, ldeleted = snapshot(left, transcripts, index)
         rrecords, rpresent, rdeleted = snapshot(right, transcripts, index)
         result["skipped"] = len(lpresent - lrecords.keys()) + len(rpresent - rrecords.keys())
@@ -405,10 +421,14 @@ def sync_history(config, dry_run=False, resolve=None):
             if not dry_run:
                 if target:
                     backup(directory, name, target_side, target[3])
+                mode = source[0].get("permissionMode")
                 merged = {key: value for key, value in target[0].items() if key not in FIELDS} if target else {
-                    "permissionMode": "default",
+                    "permissionMode": mode if mode in MODES else "default",
                 }
                 merged.update(source[1])
+                model = source[0].get("model")
+                if not target and isinstance(model, str):
+                    merged["model"] = model_map.get(target_side, {}).get(model, model)
                 if target and "prs" in source[1]:
                     prs = []
                     for pr in source[1]["prs"]:
@@ -445,11 +465,77 @@ def sync_history(config, dry_run=False, resolve=None):
                 "left": source[2], "right": source[2],
                 "seen_left": True, "seen_right": True,
             }
+        sync_modes(state, {"left": left, "right": right}, writable, directory, result, dry_run)
         if not dry_run:
             state["last_run_at"] = time.time()
             state["last_result"] = result
             atomic_write(directory / "state.json", encode(state))
     return result
+
+
+# Version 1 fingerprints also covered the model. A side whose record still
+# matches its version 1 baseline has not changed; record its current
+# fingerprint, so that removing a field never looks like an edit.
+PROJECTION = 2
+
+
+def rebase_baselines(state, roots, transcripts, index):
+    if state.get("projection", 1) >= PROJECTION:
+        return
+    legacy = FIELDS | {"model"}
+    for name, row in state["sessions"].items():
+        for side, root in roots.items():
+            if not row.get(side):
+                continue
+            try:
+                record = json.loads(read_bytes(root / name))
+                before = hashlib.sha256(encode(projection(record, name, transcripts, index, legacy))).hexdigest()
+                if before == row[side]:
+                    row[side] = hashlib.sha256(encode(projection(record, name, transcripts, index))).hexdigest()
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+    state["projection"] = PROJECTION
+
+
+def sync_modes(state, roots, writable, directory, result, dry_run):
+    """Carry a session's approval mode to the other profile once it changes on one side."""
+    modes = state.setdefault("modes", {})
+    for name, row in state["sessions"].items():
+        if row.get("excluded") or row.get("conflict") or row.get("pending"):
+            continue
+        try:
+            raws = {side: read_bytes(root / name) for side, root in roots.items()}
+            records = {side: json.loads(raw) for side, raw in raws.items()}
+        except (OSError, ValueError):
+            continue
+        if not all(isinstance(record, dict) for record in records.values()):
+            continue
+        current = {side: record.get("permissionMode") for side, record in records.items()}
+        # A session in bypassPermissions (or an unknown mode) on either side is left alone.
+        if any(mode not in MODES for mode in current.values()):
+            continue
+        if current["left"] == current["right"]:
+            modes[name] = current["left"]
+            continue
+        baseline = modes.get(name)
+        if baseline is None:
+            # Earlier versions started every copy in Manual (default) mode and
+            # kept no baseline, so the other side holds the session's own choice.
+            changed = [side for side in roots if current[side] != "default"]
+        else:
+            changed = [side for side in roots if current[side] != baseline]
+        if len(changed) != 1:
+            continue
+        source = changed[0]
+        target = "right" if source == "left" else "left"
+        if not writable[target]:
+            result["deferred"] += 1
+            continue
+        if not dry_run:
+            backup(directory, name, target, raws[target])
+            atomic_write(roots[target] / name, encode({**records[target], "permissionMode": current[source]}))
+            modes[name] = current[source]
+        result["updated"] += 1
 
 
 def default_state_dir(home):
@@ -553,6 +639,10 @@ def main(argv=None):
         "--resolve", action="append", default=[], metavar="local_UUID=left|right",
         help="Explicitly choose one side of a conflicted session",
     )
+    parser.add_argument(
+        "--model-map", action="append", default=[], metavar="left|right:FROM=TO",
+        help="Start new copies into that side on TO instead of FROM; saved by --install",
+    )
     args = parser.parse_args(argv)
     if bool(args.left) != bool(args.right):
         parser.error("--left and --right must be supplied together")
@@ -583,6 +673,12 @@ def main(argv=None):
                 config["state_dir"] = str(args.state_dir)
             if args.transcripts:
                 config["transcripts"] = str(args.transcripts)
+            for entry in args.model_map:
+                side, _, models = entry.partition(":")
+                source_model, _, target_model = models.partition("=")
+                if side not in ("left", "right") or not source_model or not target_model:
+                    raise ValueError("--model-map takes left|right:FROM=TO")
+                config.setdefault("model_map", {}).setdefault(side, {})[source_model] = target_model
             if args.status:
                 pair = [config["left"], config["right"], config["transcripts"]]
                 result = load_state(Path(config["state_dir"]), pair)
