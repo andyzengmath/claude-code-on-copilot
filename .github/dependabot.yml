@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      # Refresh the Node 22 base image only; moving to a newer Node release is a deliberate change.
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
