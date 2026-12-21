@@ -4,7 +4,7 @@ import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { existsSync, readFileSync } from "node:fs"
 import { constants } from "node:os"
-import { join } from "node:path"
+import { delimiter, isAbsolute, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const name = "claude-code-on-copilot"
@@ -49,13 +49,18 @@ async function run(failure, work) {
   }
 }
 
-// Git for Windows' Bash. The bash.exe on PATH can be WSL's, which would run
-// the launcher in Linux, apart from this Node.js and the saved credentials.
+// Git for Windows' Bash, by its full path. Windows looks for a bare "bash" in
+// the current directory first, and the bash.exe in System32 or WindowsApps is
+// WSL's, which would run the launcher in Linux, apart from this Node.js and the
+// saved credentials. Git Bash sets MSYSTEM and puts its own bash on PATH.
 function findBash() {
-  if (process.platform !== "win32" || process.env.MSYSTEM) return "bash"
+  if (process.platform !== "win32") return "bash"
+  const path = process.env.MSYSTEM ? (process.env.PATH ?? "").split(delimiter).filter((directory) =>
+    isAbsolute(directory) && !/[\\/](?:system32|windowsapps)[\\/]?$/i.test(directory)) : []
   const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"],
     process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "Programs")]
-  return roots.filter(Boolean).map((root) => join(root, "Git", "bin", "bash.exe")).find(existsSync)
+  return [...path, ...roots.filter(Boolean).map((root) => join(root, "Git", "bin"))]
+    .map((directory) => join(directory, "bash.exe")).find(existsSync)
 }
 
 async function launch(args) {

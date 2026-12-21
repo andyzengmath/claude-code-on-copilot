@@ -2,10 +2,11 @@ import assert from "node:assert/strict"
 import { execFile, spawn } from "node:child_process"
 import { createHmac, randomBytes } from "node:crypto"
 import { once } from "node:events"
+import { existsSync } from "node:fs"
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import test from "node:test"
@@ -201,6 +202,35 @@ test("the package command shows its usage for --help, and fails on an unknown co
     .then(() => assert.fail("an unknown command succeeded"), (error) => error)
   assert.equal(typo.code, 1)
   assert.match(typo.stderr, /^Usage: /)
+})
+
+test("on Windows, launch runs Git Bash by its full path, never a bash.exe from the current directory or WSL's", {
+  skip: process.platform !== "win32" && "Windows only", timeout: 60000,
+}, async (t) => {
+  const gitBin = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean)
+    .map((root) => join(root, "Git", "bin")).find((directory) => existsSync(join(directory, "bash.exe")))
+  if (!gitBin) { t.skip("Git Bash is not installed"); return }
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "launched by $OSTYPE bash"\n')
+  const folder = await mkdtemp(join(tmpdir(), "copilot-bash-"))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  // Empty files: Windows would fail to run them, but the old lookup picked them.
+  for (const name of ["checkout", "System32", "WindowsApps", "elsewhere"]) await mkdir(join(folder, name))
+  for (const name of ["checkout", "System32", "WindowsApps"]) await writeFile(join(folder, name, "bash.exe"), "")
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    !/^(?:path|nodefaultcurrentdirectoryinexepath)$/i.test(name)))
+  for (const [cwd, path] of [
+    // Launch from Git Bash inside an untrusted checkout, which holds a bash.exe.
+    [join(folder, "checkout"), [".", gitBin]],
+    // MSYSTEM inherited by another shell, whose PATH has WSL's bash first.
+    [join(folder, "elsewhere"), [join(folder, "WindowsApps"), join(folder, "System32"), gitBin]],
+  ]) {
+    const result = await exec(process.execPath, [cli, "launch"], {
+      cwd, env: { ...env, MSYSTEM: "MINGW64", PATH: path.join(delimiter) }, timeout: 30000,
+    }).catch((error) => error)
+    // Git for Windows' Bash reports msys or, in recent releases, cygwin; WSL's reports linux-gnu.
+    assert.match(result.stdout, /^launched by (?:msys|cygwin) bash\n$/, `from ${cwd}: ${result.stderr}`)
+  }
 })
 
 test("the npm package contains the command and every runtime script, and no tests", { timeout: 180000 }, async (t) => {
