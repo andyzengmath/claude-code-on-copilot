@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { constants } from "node:os"
 import { delimiter, isAbsolute, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { VERSION } from "./version.mjs"
 
 const name = "claude-code-on-copilot"
 const repository = "https://github.com/andyzengmath/claude-code-on-copilot"
@@ -13,7 +14,8 @@ const repository = "https://github.com/andyzengmath/claude-code-on-copilot"
 // How the user runs this command, for the messages that name it. npx sets no
 // variable with the package as typed, but records it in the folder whose
 // node_modules holds this package. Until the npm release, the bare name would
-// install whichever package registers it.
+// install whichever package registers it, so the fallback names this
+// version's release on GitHub, as the README's commands do.
 function invokedAs() {
   if (process.env.npm_lifecycle_event !== "npx") return name
   let packages
@@ -24,7 +26,8 @@ function invokedAs() {
   }
   const spec = Array.isArray(packages) && packages.length === 1 ? packages[0] : undefined
   // Printable and without spaces, so that it can be copied as shown.
-  return typeof spec === "string" && /^[\x21-\x7e]+$/.test(spec) ? `npx ${spec}` : `npx github:andyzengmath/${name}`
+  if (typeof spec === "string" && /^[\x21-\x7e]+$/.test(spec)) return `npx ${spec}`
+  return `npx github:andyzengmath/${name}${VERSION === "unknown" ? "" : `#v${VERSION}`}`
 }
 const self = invokedAs()
 const usage = `Usage: ${self} [command]

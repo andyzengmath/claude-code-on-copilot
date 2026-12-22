@@ -1,6 +1,6 @@
 {
   "name": "claude-code-on-copilot",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Local authenticated Claude Code proxy for GitHub Copilot with native Messages transport",
   "homepage": "https://github.com/andyzengmath/claude-code-on-copilot#readme",
