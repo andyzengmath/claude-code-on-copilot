@@ -82,8 +82,12 @@ exec "$TEST_REAL_NODE" "$@"
   await writeFile(join(directory, "docker"), "#!/bin/bash\nexit 1\n", { mode: 0o755 })
   await writeFile(join(directory, "claude"), '#!/bin/bash\nexec "$TEST_REAL_NODE" "$TEST_CLAUDE_APP" "$@"\n', { mode: 0o755 })
   // The package command runs the first bash on PATH, Homebrew's on a Mac runner.
+  // A bare name is looked up here first: a link named bash to "bash" would point to itself.
   if (process.env.COPILOT_TEST_BASH && process.platform !== "win32") {
-    await symlink(process.env.COPILOT_TEST_BASH, join(directory, "bash"))
+    const name = process.env.COPILOT_TEST_BASH
+    const target = name.includes("/") ? resolve(name)
+      : (process.env.PATH ?? "").split(delimiter).map((folder) => join(folder, name)).find((file) => existsSync(file)) ?? name
+    await symlink(target, join(directory, "bash"))
   }
   await writeFile(env.TEST_CLAUDE_APP, `
 import { writeFile } from "node:fs/promises";
