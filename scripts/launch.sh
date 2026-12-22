@@ -248,7 +248,7 @@ use_current_sign_in() {
         exit 1
     fi
     if [ "$PROXY_AUTH" != other ]; then
-        echo "✓ Docker proxy restarted"
+        echo "✓ The Docker proxy reads the current sign-in"
         return 0
     fi
     echo "$stale" >&2

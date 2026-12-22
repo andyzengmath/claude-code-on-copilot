@@ -18,8 +18,9 @@ import { BUILD } from "./version.mjs"
 // reads, and the launcher asks Docker only when that isn't the one here.
 // `reads`: "current", or "old" until a fake restart; `container`: whether
 // Compose lists this project's container; `mounts`: the auth file it mounts;
-// `restart`: "ok", "fail", "gone" (the proxy stops), or "stale" (it succeeds,
-// but the proxy still reads the old sign-in).
+// `restart`: "ok", "fail", "gone" (the proxy stops), "stale" (it succeeds,
+// but the proxy still reads the old sign-in), or "late" (it reports a
+// failure, but the proxy reads the current sign-in by then).
 async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok", prepare }) {
   const key = "launcher-fixture-key"
   let env
@@ -67,6 +68,7 @@ case "$1 $2" in
   "inspect fixture-container") cat "$TEST_DOCKER_INSPECT" ;;
   "compose restart")
     if [[ "$TEST_DOCKER_RESTART" == ok ]]; then : > "$TEST_RESTARTED"; exit 0; fi
+    if [[ "$TEST_DOCKER_RESTART" == late ]]; then : > "$TEST_RESTARTED"; exit 1; fi
     if [[ "$TEST_DOCKER_RESTART" == stale ]]; then exit 0; fi
     if [[ "$TEST_DOCKER_RESTART" == gone ]]; then "$TEST_REAL_NODE" -e 'fetch(process.argv[1]).catch(() => {})' "$TEST_STOP_URL"; fi
     exit 1 ;;
@@ -89,14 +91,17 @@ test("launcher reuses a proxy that proves it reads the current sign-in without a
   assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
 })
 
-test("launcher restarts this project's Docker proxy that still reads an old sign-in, then reuses it", options, async (t) => {
-  const { result, ran, port, env } = await reuseProvingProxy(t, { reads: "old" })
-  assert.equal(result.code, 0, result.stderr)
-  assert.ok(ran("compose ps -q proxy") && ran("compose restart proxy"), result.stderr)
-  assert.match(result.stdout, new RegExp(`^The proxy on port ${port} doesn't read the sign-in in .+; checking whether it is this project's Docker container\\.\\.\\.\\n` +
-    "It is, and it still reads the auth file from before a new sign-in replaced it; restarting it\\.\\.\\.\\n✓ Docker proxy restarted\\n✓ Reusing compatible proxy", "m"))
-  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
-})
+// A restart that reports a failure may still have given the proxy the current sign-in.
+for (const restart of ["ok", "late"]) {
+  test(`launcher restarts this project's Docker proxy that still reads an old sign-in, then reuses it${restart === "late" ? ", also when the restart reports a failure" : ""}`, options, async (t) => {
+    const { result, ran, port, env } = await reuseProvingProxy(t, { reads: "old", restart })
+    assert.equal(result.code, 0, result.stderr)
+    assert.ok(ran("compose ps -q proxy") && ran("compose restart proxy"), result.stderr)
+    assert.match(result.stdout, new RegExp(`^The proxy on port ${port} doesn't read the sign-in in .+; checking whether it is this project's Docker container\\.\\.\\.\\n` +
+      "It is, and it still reads the auth file from before a new sign-in replaced it; restarting it\\.\\.\\.\\n✓ The Docker proxy reads the current sign-in\\n✓ Reusing compatible proxy", "m"))
+    assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+  })
+}
 
 // Claude Code would otherwise use another account than the one signed in here.
 test("launcher stops, without starting Claude Code, when a proxy that isn't this project's container reads another sign-in", options, async (t) => {
