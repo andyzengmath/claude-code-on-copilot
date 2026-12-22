@@ -422,9 +422,11 @@ def sync_history(config, dry_run=False, resolve=None):
             chosen = resolutions.get(name)
             if lrecord and rrecord and not chosen and (not old or (lchanged and rchanged)):
                 result["conflicts"] += 1
-                if not dry_run and old.get("conflict") != [lh, rh]:
-                    backup(directory, name, "left-conflict", lrecord[3])
-                    backup(directory, name, "right-conflict", rrecord[3])
+                if old.get("conflict") != [lh, rh]:
+                    if not dry_run:
+                        backup(directory, name, "left-conflict", lrecord[3])
+                        backup(directory, name, "right-conflict", rrecord[3])
+                    # Also in a dry run, so that its mode pass leaves the session alone, as a real run's does.
                     state["sessions"][name] = {**observed, "conflict": [lh, rh]}
                 continue
             source_side = chosen or ("left" if lchanged and lrecord else "right")

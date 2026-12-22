@@ -335,6 +335,20 @@ class HistorySyncTests(unittest.TestCase):
         sync.sync_history(self.config, resolve={self.file(self.left).name: "left"})
         self.assertEqual(self.modes(), ["default", "plan"])
 
+    def test_dry_run_counts_what_a_real_run_does_when_a_conflict_appears(self):
+        self.write(self.left, permissionMode="default")
+        sync.sync_history(self.config)
+        # A new metadata conflict, and an approval mode changed on one side only.
+        self.write(self.left, permissionMode="auto", title="Left edit", lastActivityAt=3000)
+        self.write(self.right, permissionMode="default", title="Right edit", lastActivityAt=3000)
+        directory = self.root / "sync state"
+        before = (directory / "state.json").read_bytes()
+        preview = sync.sync_history(self.config, dry_run=True)
+        self.assertEqual((directory / "state.json").read_bytes(), before)
+        self.assertEqual(list(directory.rglob("*conflict*.json")), [])
+        self.assertEqual(sync.sync_history(self.config), preview)
+        self.assertEqual((preview["conflicts"], preview["updated"]), (1, 0))
+
     def test_a_malformed_approval_mode_is_left_alone(self):
         self.write(self.left)
         sync.sync_history(self.config)
