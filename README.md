@@ -18,7 +18,7 @@
 ## Highlights
 
 - **Native, not translated.** Requests reach Copilot's `/v1/messages` endpoint in Claude's own format. The proxy changes only the few fields Copilot would reject.
-- **The full context window.** Opus 5.5, Sonnet 5.5, Sonnet 5 and Haiku 5.5 get 1M tokens, the limit Copilot enforces. Token counts come from Copilot, so `/context` is exact.
+- **The full context window.** Opus 5.6, Sonnet 5.6, Opus 5.5, Sonnet 5.5, Sonnet 5 and Haiku 5.5 get 1M tokens, the limit Copilot enforces for the 5.5 models and Sonnet 5. Token counts come from Copilot, so `/context` is exact.
 - **WebSearch that works.** Copilot rejects Claude's built-in search tool, so the proxy answers it, by default with one hosted search on GPT-6 Luna in about 3–10 seconds.
 - **Safe by default.** The proxy listens only on loopback and requires a random local API key, and the launcher never sends that key to a process that can't prove it holds it.
 - **Nothing to install.** Run it with `npx`, or from a clone without `npm install`: it uses only Node.js built-ins. Over 430 tests run on Linux and Windows with Node.js 22, 24 and 26, and on macOS with Node.js 22.
@@ -362,12 +362,14 @@ npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --uninstall
 
 ## Choosing a model
 
-Claude Code v2.1.280 and later start on **Claude Opus 5.5** by default. Its Claude API ID, `claude-opus-5-5`, normalizes to Copilot's `claude-opus-5.5` when your catalog offers it. Earlier Claude Code versions don't support Opus 5.5; run `claude update` to upgrade.
+Claude Code 2.1.354 starts on **Claude Opus 5.6** by default. Its Claude API ID, `claude-opus-5-6`, normalizes to Copilot's `claude-opus-5.6` when your catalog offers it; if your catalog doesn't, choose Opus 5.5 with `/model claude-opus-5-5`. Claude Code versions before v2.1.280 don't support Opus 5.5 or 5.6; run `claude update` to upgrade.
 
-These Claude models were in Copilot's catalog in November 2026. Your plan or organization may offer a different set.
+These Claude models were in Copilot's catalog in December 2026. Your plan or organization may offer a different set.
 
 | Model | ID for `/model` or `--model` | Context window |
 |---|---|---|
+| Claude Opus 5.6 | `claude-opus-5-6` | 1M tokens |
+| Claude Sonnet 5.6 | `claude-sonnet-5-6` | 1M tokens |
 | Claude Opus 5.5 | `claude-opus-5-5` | 1M tokens |
 | Claude Sonnet 5.5 | `claude-sonnet-5-5` | 1M tokens |
 | Claude Haiku 5.5 | `claude-haiku-5-5` | 1M tokens |
@@ -392,7 +394,7 @@ The catalog lists Claude models by their Claude API IDs, such as `claude-sonnet-
 
 The catalog lists only models that serve native Messages, which every Claude Code request needs. Models that Copilot offers only through Chat Completions, such as MAI Code 2, are left out, because the legacy Chat adapter rejects Claude Code's requests. Requests that name them still go to Chat Completions, and the catalog lists them when `COPILOT_TRANSPORT=chat`.
 
-Claude Code sizes the context window from the model ID: Claude Code 2.1.332 uses 1M tokens for Opus 5.5, Sonnet 5.5, Sonnet 5 and Haiku 5.5, and 200K for Haiku 4.5. These are the limits Copilot enforces. Copilot's catalog lists a lower `max_prompt_tokens` for some models, such as 936K for Sonnet 5.5, but Copilot accepts prompts up to the full window, so `CLAUDE_CODE_AUTO_COMPACT_WINDOW` isn't needed.
+Claude Code sizes the context window from the model ID: Claude Code 2.1.332 uses 1M tokens for Opus 5.5, Sonnet 5.5, Sonnet 5 and Haiku 5.5, and 200K for Haiku 4.5. These are the limits Copilot enforces. Copilot's catalog lists a lower `max_prompt_tokens` for some models, such as 936K for Sonnet 5.5, but Copilot accepts prompts up to the full window, so `CLAUDE_CODE_AUTO_COMPACT_WINDOW` isn't needed. Claude Code 2.1.354 gives Opus 5.6 and Sonnet 5.6 1M tokens as well; how large a prompt Copilot accepts for them hasn't been tested yet.
 
 </details>
 
