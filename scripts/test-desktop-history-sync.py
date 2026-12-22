@@ -1339,10 +1339,14 @@ class HistorySyncTests(unittest.TestCase):
         for fields, valid in [
             # Older versions wrote neither field.
             ({}, True),
-            ({"mode": "plan", "mode_changes": ["left"]}, True),
+            ({"mode": "plan"}, True),
+            # The marker names the source, and comes only with the Manual a copy starts in instead.
+            ({"mode": "default", "mode_changes": ["left"]}, True),
+            ({"mode": "plan", "mode_changes": ["left"]}, False),
+            ({"mode": "default", "mode_changes": ["right"]}, False),
             ({"mode": "bypassPermissions"}, False),
             ({"mode_changes": ["left"]}, False),
-            ({"mode": "plan", "mode_changes": ["middle"]}, False),
+            ({"mode": "default", "mode_changes": ["middle"]}, False),
         ]:
             with self.subTest(fields=fields):
                 row["pending"] = {**pending, **fields}

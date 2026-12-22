@@ -287,9 +287,11 @@ def load_state(directory, pair):
             or not isinstance(pending.get("fingerprint"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", pending["fingerprint"])
             # A first copy's approval mode and uncopied-mode marker, which older versions didn't write.
+            # The marker names the source, and comes only with the Manual a copy starts in instead.
             or ("mode" in pending and (not isinstance(pending["mode"], str) or pending["mode"] not in MODES))
             or ("mode_changes" in pending
-                and ("mode" not in pending or pending["mode_changes"] not in (["left"], ["right"])))
+                and (pending.get("mode") != "default"
+                     or pending["mode_changes"] != ["right" if pending["side"] == "left" else "left"]))
         ):
             raise ValueError("Invalid pending metadata publication")
     modes, changes = state.get("modes", {}), state.get("mode_changes", {})
