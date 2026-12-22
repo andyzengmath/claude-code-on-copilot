@@ -61,7 +61,7 @@ async function reuseProvingProxy(t, { reads, container = true, mounts, restart =
     Mounts: [{ Type: "bind", Source: mounts ?? env.COPILOT_AUTH_FILE, Destination: "/run/secrets/copilot-auth.json" }],
   }]))
   await writeFile(join(fixtures.directory, "docker"), `#!/bin/bash
-printf '%s|%s|%s\\n' "$("$TEST_REAL_NODE" -p 'process.cwd()')" "$COPILOT_AUTH_FILE" "$*" >> "$TEST_DOCKER_CALLS"
+printf '%s|%s|%s|%s\\n' "$("$TEST_REAL_NODE" -p 'process.cwd()')" "$COPILOT_AUTH_FILE" "\${COMPOSE_PROJECT_NAME-}" "$*" >> "$TEST_DOCKER_CALLS"
 case "$1 $2" in
   "compose ps") printf '%s\\n' "$TEST_DOCKER_PS" ;;
   "inspect fixture-container") cat "$TEST_DOCKER_INSPECT" ;;
@@ -76,8 +76,8 @@ esac
   await prepare?.(env)
   const result = await launch(t, env)
   const calls = existsSync(env.TEST_DOCKER_CALLS) ? (await readFile(env.TEST_DOCKER_CALLS, "utf8")).trim().split("\n") : []
-  // Compose finds this project from the checkout's folder, with the launcher's credential paths.
-  const ran = (args) => calls.includes(`${resolve(root)}|${env.COPILOT_AUTH_FILE}|${args}`)
+  // Compose finds this project from the checkout's folder, with the launcher's credential paths and project name.
+  const ran = (args) => calls.includes(`${resolve(root)}|${env.COPILOT_AUTH_FILE}|${env.COMPOSE_PROJECT_NAME ?? ""}|${args}`)
   assert.equal(calls.some((call) => /^(?:compose )?(?:up|down|stop|rm|kill)\b/.test(call.split("|").pop())), false, calls.join("\n"))
   return { result, calls, ran, port, env }
 }
@@ -109,14 +109,19 @@ test("launcher stops, without starting Claude Code, when a proxy that isn't this
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 
+// A second proxy in Docker has a Compose project of its own, which the
+// command to recreate it must name: under the first one's, it would replace the first proxy.
 test("launcher stops when this project's container mounts another auth file, and says how to recreate it", options, async (t) => {
   const other = join(tmpdir(), "another account's auth.json")
-  const { result, ran, env } = await reuseProvingProxy(t, { reads: "old", mounts: other })
+  const { result, ran, env } = await reuseProvingProxy(t, {
+    reads: "old", mounts: other, prepare: (env) => { env.COMPOSE_PROJECT_NAME = "claude-copilot-work" },
+  })
   assert.equal(result.code, 1)
+  assert.ok(ran("compose ps -q proxy"), result.stderr)
   assert.equal(ran("compose restart proxy"), false)
   assert.ok(result.stderr.includes(`✗ This project's Docker proxy reads ${other}, so restarting it wouldn't help.\n` +
     "  Run the launcher again with COPILOT_AUTH_FILE set to that file, or recreate the proxy with "), result.stderr)
-  assert.match(result.stderr, /docker compose -f \S*docker-compose\.yml up -d --build --force-recreate --no-deps proxy/)
+  assert.match(result.stderr, /^ {15}COMPOSE_PROJECT_NAME=claude-copilot-work \\\n {15}docker compose -f \S*docker-compose\.yml up -d --build --force-recreate --no-deps proxy$/m)
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 

@@ -195,6 +195,11 @@ docker_recreate_command() {
     if [ -n "${COPILOT_SIGN_IN_COMMAND:-}" ]; then
         printf '               COPILOT_SIGN_IN_COMMAND=%q \\\n' "$COPILOT_SIGN_IN_COMMAND" >&2
     fi
+    # A second proxy in Docker needs a Compose project of its own: under the
+    # first one's, this would recreate the first proxy's container.
+    if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
+        printf '               COMPOSE_PROJECT_NAME=%q \\\n' "$COMPOSE_PROJECT_NAME" >&2
+    fi
     printf '               docker compose -f %q up -d --build --force-recreate --no-deps proxy\n' "$PROJECT_DIR/docker-compose.yml" >&2
 }
 
