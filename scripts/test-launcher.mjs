@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { createHmac, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import net from "node:net"
 import { tmpdir } from "node:os"
@@ -367,6 +367,43 @@ test("launcher ignores a relative XDG_STATE_HOME for the proxy's log", {
   assert.equal(result.code, 0, result.stderr)
   assert.equal(existsSync(join(root, relative)), false)
   assert.match(await readFile(join(directory, ".local", "state", "claude-code-on-copilot", `proxy-${port}.log`), "utf8"), /listening on/)
+})
+
+// The file only keeps the proxy's lines out of Claude Code's screen, so it must not stop the launch.
+test("when the log folder can't be written, the launcher logs to a private temporary file instead", {
+  ...options, skip: process.platform !== "win32" && process.getuid?.() === 0 ? "root can write to a read-only folder" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  const blocked = join(directory, "blocked")
+  const tmp = join(directory, "tmp")
+  await mkdir(tmp)
+  let folder
+  if (process.platform === "win32") {
+    // In Git Bash, a file where the folder belongs stands in for a folder the user can't write to.
+    await mkdir(blocked)
+    await writeFile(join(blocked, "claude-code-on-copilot"), "")
+    env.LOCALAPPDATA = blocked
+    env.TMPDIR = spawnSync(bash, ["-c", 'cygpath -u "$0"', tmp], { encoding: "utf8" }).stdout.trim()
+    folder = `${blocked.replaceAll("\\", "/")}/claude-code-on-copilot`
+  } else {
+    // Read-only, and so still empty when the fixture folder is removed.
+    await mkdir(blocked, { mode: 0o555 })
+    env.XDG_STATE_HOME = join(blocked, "state")
+    env.TMPDIR = tmp
+    folder = join(env.XDG_STATE_HOME, "claude-code-on-copilot")
+  }
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  const name = (await readdir(tmp)).find((file) => file.startsWith(`claude-code-on-copilot-proxy-${port}.`))
+  assert.ok(name, "no temporary log")
+  const log = join(tmp, name)
+  assert.match(await readFile(log, "utf8"), /listening on/)
+  const shown = process.platform === "win32" ? log.replaceAll("\\", "/") : log
+  const setting = process.platform === "win32" ? "LOCALAPPDATA" : "XDG_STATE_HOME"
+  assert.ok(result.stderr.includes(`Warning: cannot write to ${folder}, so the proxy logs to ${shown}; set ${setting} to choose another folder.\n`), result.stderr)
+  assert.ok(result.stdout.includes(`\n  Its log: ${shown}\n`), result.stdout)
+  if (process.platform !== "win32") assert.equal((await stat(log)).mode & 0o777, 0o600)
 })
 
 // In Git Bash, $! is an MSYS PID, which means nothing to PowerShell.

@@ -139,6 +139,12 @@ is_build_id() {
     [ "${#1}" -eq 12 ]
 }
 
+# A path as the user can paste it: C:/... in Git Bash and Cygwin, which PowerShell reads too.
+shown() {
+    if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] && cygpath -m "$1" 2>/dev/null; then return; fi
+    printf '%s' "$1"
+}
+
 # A reused proxy keeps running the code it started with, for example from
 # before a git pull or a newer npx install. Say so, and how to restart it:
 # the launcher never stops a proxy that other sessions may be using.
@@ -302,22 +308,26 @@ else
         # The XDG spec says to ignore a relative XDG_STATE_HOME.
         if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] && [ -n "${LOCALAPPDATA:-}" ]; then
             LOG_DIR="$(cygpath -u "$LOCALAPPDATA")/claude-code-on-copilot"
+            LOG_SETTING=LOCALAPPDATA
         else
             case "${XDG_STATE_HOME:-}" in
                 /*) LOG_DIR="$XDG_STATE_HOME/claude-code-on-copilot" ;;
                 *) LOG_DIR="$HOME/.local/state/claude-code-on-copilot" ;;
             esac
+            LOG_SETTING=XDG_STATE_HOME
         fi
         # One file per port: proxies on other ports can run at the same time.
         PROXY_LOG="$LOG_DIR/proxy-$PORT.log"
         # Private: the log names the models used and, with COPILOT_LOG_SEARCH_QUERIES=1, the searches.
-        if ! (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG"); then
-            echo "✗ Cannot create the proxy's log file $PROXY_LOG." >&2
-            exit 1
+        if ! (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG") 2>/dev/null; then
+            # The file only keeps the proxy's lines out of Claude Code's screen, so it is no reason to stop.
+            if ! PROXY_LOG="$(mktemp "${TMPDIR:-/tmp}/claude-code-on-copilot-proxy-$PORT.XXXXXX")"; then
+                echo "✗ Cannot create the proxy's log file in $(shown "$LOG_DIR") or ${TMPDIR:-/tmp}." >&2
+                exit 1
+            fi
+            echo "Warning: cannot write to $(shown "$LOG_DIR"), so the proxy logs to $(shown "$PROXY_LOG"); set $LOG_SETTING to choose another folder." >&2
         fi
-        # C:/... works in both Git Bash and PowerShell.
-        LOG_SHOWN="$PROXY_LOG"
-        if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then LOG_SHOWN="$(cygpath -m "$PROXY_LOG")"; fi
+        LOG_SHOWN="$(shown "$PROXY_LOG")"
         LOG_START="$(wc -c < "$PROXY_LOG")"
         echo "Starting proxy with Node.js..."
         node "$SCRIPT_DIR/proxy.mjs" < /dev/null >> "$PROXY_LOG" 2>&1 &

@@ -519,7 +519,7 @@ The connection to the proxy closed while a reply was streaming. The proxy log's 
 <details>
 <summary><b>Finding why a request failed in the proxy log</b></summary>
 
-A proxy that the launcher starts with Node.js appends its log to a file named after its port, such as `~/.local/state/claude-code-on-copilot/proxy-18080.log` (under `$XDG_STATE_HOME` when it is set to an absolute path), or on Windows `%LOCALAPPDATA%\claude-code-on-copilot\proxy-18080.log`. The launcher prints the path when it starts the proxy, and only you can read the file. A proxy that you start yourself logs to its terminal, and one in Docker to `docker compose logs proxy`, run from the checkout.
+A proxy that the launcher starts with Node.js appends its log to a file named after its port, such as `~/.local/state/claude-code-on-copilot/proxy-18080.log` (under `$XDG_STATE_HOME` when it is set to an absolute path), or on Windows `%LOCALAPPDATA%\claude-code-on-copilot\proxy-18080.log`. The launcher prints the path when it starts the proxy, and only you can read the file. If it can't write to that folder, it says so and logs to a private temporary file instead. A proxy that you start yourself logs to its terminal, and one in Docker to `docker compose logs proxy`, run from the checkout.
 
 Each request has an ID, such as `#k3x9qa`, on all of its log lines. The request line shows the model and transport, and the outcome line, such as `<- complete (#k3x9qa, 41213ms)`, the result and duration. A failure adds a line between them that names the status, the error type and where the failure comes from:
 
