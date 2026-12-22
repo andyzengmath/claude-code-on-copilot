@@ -8,6 +8,15 @@ import { execFileAsync, TOKEN, OTHER_TOKEN, credentials, fixture } from "./test-
 const authUrl = new URL("./auth.mjs", import.meta.url)
 const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
 
+// The developer's own settings, such as COPILOT_OAUTH_CLIENT_ID for another
+// OAuth app, would change what sign-in does here and in the commands these
+// tests run, which inherit this environment; tests set the ones they need.
+for (const name of Object.keys(process.env)) {
+  if (/^(?:copilot_|web_search_|websearch_provider$|anthropic_|brave_api_key$|serper_api_key$|exa_api_key$|parallel_api_key$|node_options$|node_use_env_proxy$)/i.test(name)) {
+    delete process.env[name]
+  }
+}
+
 async function authentication() {
   const source = await readFile(authUrl, "utf8")
   assert.ok(/export async function authenticate\b/.test(source),

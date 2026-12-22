@@ -22,11 +22,17 @@ const root = fileURLToPath(new URL("../", import.meta.url))
 const gitBin = process.platform === "win32" ? [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean)
   .map((folder) => join(folder, "Git", "bin")).find((folder) => existsSync(join(folder, "bash.exe"))) : undefined
 
+// The developer's own settings, such as COPILOT_OAUTH_CLIENT_ID for another
+// OAuth app or a search provider, would change what the commands these tests
+// run do; tests set the ones they need.
+const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+  !/^(?:copilot_|web_search_|websearch_provider$|anthropic_|brave_api_key$|serper_api_key$|exa_api_key$|parallel_api_key$|node_options$|node_use_env_proxy$)/i.test(name)))
+
 async function environment(t) {
   const directory = await mkdtemp(join(tmpdir(), "copilot-proxy-cli-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
   return {
-    ...process.env,
+    ...inherited,
     COPILOT_AUTH_FILE: join(directory, "auth.json"),
     COPILOT_PROXY_KEY_FILE: join(directory, "key.json"),
     COPILOT_PROXY_HOST: "127.0.0.1",
@@ -334,7 +340,7 @@ test("on Windows, launch runs Git Bash by its full path, never a bash.exe from t
   // Empty files: Windows would fail to run them, but the old lookup picked them.
   for (const name of ["checkout", "System32", "WindowsApps", "elsewhere"]) await mkdir(join(folder, name))
   for (const name of ["checkout", "System32", "WindowsApps"]) await writeFile(join(folder, name, "bash.exe"), "")
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+  const env = Object.fromEntries(Object.entries(inherited).filter(([name]) =>
     !/^(?:path|nodefaultcurrentdirectoryinexepath)$/i.test(name)))
   for (const [cwd, path] of [
     // Launch from Git Bash inside an untrusted checkout, which holds a bash.exe.
