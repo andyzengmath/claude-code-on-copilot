@@ -21,7 +21,7 @@
 - **The full context window.** Opus 5.5, Sonnet 5.5, Sonnet 5 and Haiku 5.5 get 1M tokens, the limit Copilot enforces. Token counts come from Copilot, so `/context` is exact.
 - **WebSearch that works.** Copilot rejects Claude's built-in search tool, so the proxy answers it, by default with one hosted search on GPT-6 Luna in about 3–10 seconds.
 - **Safe by default.** The proxy listens only on loopback and requires a random local API key, and the launcher never sends that key to a process that can't prove it holds it.
-- **Nothing to install.** Run it with `npx`, or from a clone without `npm install`: it uses only Node.js built-ins. Over 340 tests run on Linux and Windows with Node.js 22, 24 and 26.
+- **Nothing to install.** Run it with `npx`, or from a clone without `npm install`: it uses only Node.js built-ins. Over 430 tests run on Linux and Windows with Node.js 22, 24 and 26, and on macOS with Node.js 22.
 - **Runs where you work.** macOS, Linux and Windows, with Node.js or Docker. Desktop apps that start Claude Code, such as Orca, and Claude Desktop through CC Switch can use it too.
 - **Your Claude Desktop Code history, in both modes.** Claude Desktop keeps a separate session list for its subscription and Gateway modes, so switching to the proxy normally leaves you with an empty list. On macOS, an optional [synchronizer](#share-local-code-history-between-modes-macos) keeps both lists in step every five seconds, with subsessions, forks and Git/PR badges, so you can switch to Copilot and pick up where you left off. copilot-api and similar proxies don't sync Desktop history.
 - **No slowdown.** Long Opus 5.5 replies stream at about 115 tokens per second, the same rate as in Copilot CLI.
