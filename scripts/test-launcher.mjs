@@ -275,7 +275,8 @@ esac
     assert.equal(calls.some((call) => /^(?:compose )?(?:up|down|stop|rm|kill)\b/.test(call.split("|").pop())), false, calls.join("\n"))
     if (restarts) {
       assert.match(result.stdout, new RegExp(`The sign-in or local key file changed after the Docker proxy on port ${port} started; restarting it so that it reads the new file\\.\\n`))
-      assert.ok(result.stdout.indexOf("✓ Docker proxy restarted") < result.stdout.indexOf("Starting Claude Code"), result.stdout)
+      const restarted = result.stdout.indexOf("✓ Docker proxy restarted\n")
+      assert.ok(restarted >= 0 && restarted < result.stdout.indexOf("Starting Claude Code"), result.stdout)
     } else {
       assert.doesNotMatch(result.stdout, /restart/i)
     }
