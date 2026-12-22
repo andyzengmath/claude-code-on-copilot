@@ -31,8 +31,12 @@ function invokedAs() {
     // Deliberately empty: without a readable record, the fallback below applies.
   }
   const spec = Array.isArray(packages) && packages.length === 1 ? packages[0] : undefined
-  // Printable and without spaces, so that it can be copied as shown.
-  if (typeof spec === "string" && /^[\x21-\x7e]+$/.test(spec)) return `npx ${spec}`
+  // The command reaches the proxy's log, Docker's settings and error
+  // responses, so it is shown as typed only if it can't hold a credential, as
+  // a Git URL can: an npm package name with an optional version or tag, or
+  // GitHub shorthand with an optional #ref. Both can be copied as shown.
+  if (typeof spec === "string" && (/^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(?:@[\w.+-]+)?$/.test(spec) ||
+      /^(?:github:)?[\w-]+\/[\w.-]+(?:#[\w./+-]+)?$/.test(spec))) return `npx ${spec}`
   return `npx github:andyzengmath/${name}${release ? `#${release}` : ""}`
 }
 const self = invokedAs()

@@ -277,6 +277,31 @@ test("without a saved sign-in, startup names the sign-in command for the way the
   }
 })
 
+// The command reaches the proxy's log, Docker's settings and error responses,
+// and a Git URL that npx installs from can hold a token.
+test("under npx, the package command names itself as typed only for a package name or GitHub shorthand", async (t) => {
+  const cli = await npxInstall(t)
+  const manifest = join(dirname(cli), "..", "..", "..", "package.json")
+  const pinned = `npx github:andyzengmath/claude-code-on-copilot#v${VERSION}`
+  const secret = "fixture-secret-token"
+  for (const [typed, shown = `npx ${typed}`] of [
+    ["claude-code-on-copilot"],
+    ["claude-code-on-copilot@1.1.0"],
+    ["@fork/claude-code-on-copilot@next"],
+    ["andyzengmath/claude-code-on-copilot"],
+    ["github:andyzengmath/claude-code-on-copilot#v1.1.0"],
+    ["github:octocat_example/claude-code-on-copilot#feature/fixture"],
+    [`git+https://x-access-token:${secret}@github.com/andyzengmath/claude-code-on-copilot.git`, pinned],
+    [`https://${secret}@codeload.github.com/andyzengmath/claude-code-on-copilot/tar.gz/v1.1.0`, pinned],
+    ["github:andyzengmath/claude-code-on-copilot#semver:^1.1", pinned],
+    ["file:../claude-code-on-copilot", pinned],
+  ]) {
+    await writeFile(manifest, JSON.stringify({ _npx: { packages: [typed] } }))
+    const { stdout } = await exec(process.execPath, [cli, "--help"], { env: { ...process.env, npm_lifecycle_event: "npx" }, timeout: 15000 })
+    assert.equal(stdout.slice(0, stdout.indexOf("\n")), `Usage: ${shown} [command]`)
+  }
+})
+
 test("after signing in, the package command names its own launch as the next step", async (t) => {
   const env = await environment(t)
   await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "cli-fixture-upstream-token" })
