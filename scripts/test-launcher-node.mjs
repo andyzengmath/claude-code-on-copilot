@@ -254,3 +254,20 @@ test("launcher shows the startup warnings of the proxy it starts with Node", opt
   assert.match(result.stderr, warning)
   assert.match(await readFile(proxyLog(env, port), "utf8"), warning)
 })
+
+// The launcher shows the lines of the proxy's log that start with "Warning",
+// and the README says to delete a credential file that others could change.
+test("launcher shows that the proxy it starts with Node restricted an auth file other users could read", options, async (t) => {
+  const { env } = await setup(t, await availablePort())
+  if (process.platform === "win32") {
+    const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")
+    assert.equal(spawnSync(icacls, [env.COPILOT_AUTH_FILE, "/grant", "*S-1-1-0:(R)"], { windowsHide: true }).status, 0)
+  } else {
+    await chmod(env.COPILOT_AUTH_FILE, 0o644)
+  }
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.stderr, process.platform === "win32"
+    ? /^Warning: rewrote .+ so that only you can access it; until now, other users could read or change it\.$/m
+    : /^Warning: restricted .+ to owner-only access; other users could read it\.$/m)
+})

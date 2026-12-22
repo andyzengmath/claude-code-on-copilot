@@ -75,7 +75,7 @@ test("a credential file other users can change is restricted with a warning that
   assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
   assert.equal((await stat(filePath)).mode & 0o777, 0o600)
   assert.equal(warn.mock.callCount(), 1)
-  assert.match(warn.mock.calls[0].arguments[0], /other users could have changed it/)
+  assert.match(warn.mock.calls[0].arguments[0], /^Warning: restricted .+; other users could have changed it\.$/)
 })
 
 test("a credential file another user owns is refused, unless root owns it or reads it, as in Docker", {
@@ -250,7 +250,7 @@ test("a Windows credential file other users can access is rewritten into a file 
   assert.equal(await readFile(filePath, "utf8"), original)
   await assertPrivate(filePath)
   assert.equal(warn.mock.callCount(), 1)
-  assert.match(warn.mock.calls[0].arguments[0], /until now, other users could read or change it/)
+  assert.match(warn.mock.calls[0].arguments[0], /^Warning: rewrote .+; until now, other users could read or change it\.$/)
   const privatePath = join(dir, "private.json")
   await savePrivateJson(privatePath, { access_token: TOKEN })
   assert.equal(await readAuthToken(privatePath), TOKEN)

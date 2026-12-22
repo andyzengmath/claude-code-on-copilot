@@ -65,7 +65,7 @@ async function restrictMode(target, mode) {
   const writable = (mode & 0o022) !== 0
   try {
     await chmod(target, 0o600)
-    console.warn(`Restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
+    console.warn(`Warning: restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
   } catch (error) {
     console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
   }
@@ -93,7 +93,7 @@ async function restrictWindowsAccess(target, info, data) {
     // Changing the ACL in place would briefly give the file its folder's
     // inherited access, so the contents move to a file private from creation.
     if (await replacePrivately(target, data, info)) {
-      console.warn(`Rewrote ${target} so that only you can access it; until now, other users could read or change it.`)
+      console.warn(`Warning: rewrote ${target} so that only you can access it; until now, other users could read or change it.`)
     }
   } catch (error) {
     console.warn(`Warning: other users can access ${target}, and it could not be restricted (${error.code || "error"}). Remove their access in the file's Security properties.`)

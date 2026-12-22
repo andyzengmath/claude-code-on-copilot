@@ -210,9 +210,9 @@ exit 1
       .stdout.match(/"(S-\d+(?:-\d+)+)"\s*$/m)?.[1]
     const dacl = access.match(/"(D:[^"]*)"\s*$/m)?.[1]
     assert.ok(sid && dacl && onlyAllows(dacl, sid), `${dacl} for ${sid}`)
-    assert.match(result.stderr, /Rewrote .+ so that only you can access it/)
+    assert.match(result.stderr, /^Warning: rewrote .+ so that only you can access it/m)
   } else {
     assert.equal(access, "600")
-    assert.match(result.stderr, /Restricted .+ to owner-only access/)
+    assert.match(result.stderr, /^Warning: restricted .+ to owner-only access/m)
   }
 })
