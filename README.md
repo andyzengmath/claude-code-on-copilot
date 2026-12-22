@@ -23,6 +23,7 @@
 - **Safe by default.** The proxy listens only on loopback and requires a random local API key, and the launcher never sends that key to a process that can't prove it holds it.
 - **Nothing to install.** Run it with `npx`, or from a clone without `npm install`: it uses only Node.js built-ins. Over 340 tests run on Linux and Windows with Node.js 22, 24 and 26.
 - **Runs where you work.** macOS, Linux and Windows, with Node.js or Docker. Desktop apps that start Claude Code, such as Orca, and Claude Desktop through CC Switch can use it too.
+- **Your Claude Desktop Code history, in both modes.** Claude Desktop keeps a separate session list for its subscription and Gateway modes, so switching to the proxy normally leaves you with an empty list. On macOS, an optional [synchronizer](#share-local-code-history-between-modes-macos) keeps both lists in step every five seconds, with subsessions, forks and Git/PR badges, so you can switch to Copilot and pick up where you left off. copilot-api and similar proxies don't sync Desktop history.
 - **No slowdown.** Long Opus 5.5 replies stream at about 115 tokens per second, the same rate as in Copilot CLI.
 
 ## How it works
@@ -276,7 +277,11 @@ Without CC Switch, use Claude Desktop's own [configuration window](https://claud
 
 #### Share local Code history between modes (macOS)
 
-The optional history synchronizer makes local **Code** sessions available in both subscription and Gateway mode. It preserves nested parent/subsession relationships, forks, earlier conversation segments, historical cross-session messages and delivery receipts, and Git/PR badges and branch associations. It mirrors session metadata only: both modes already use the transcripts in `~/.claude/projects/`. It does not import cloud chats, Cowork data, remote sessions, credentials, connectors, or scheduled tasks, and it does not replay queued messages or restart pending work. Repository trust and PR auto-fix permissions stay local to each profile.
+Claude Desktop keeps a separate list of Code sessions for subscription mode and for Gateway mode. The conversations themselves are shared, in `~/.claude/projects/`, but without this synchronizer, Gateway mode opens with an empty session list, and sessions you start there are missing when you switch back.
+
+The optional history synchronizer makes local **Code** sessions available in both subscription and Gateway mode. They appear in Desktop's **Code** tab; the Chat tab's Recents list is not affected. It preserves nested parent/subsession relationships, forks, earlier conversation segments, historical cross-session messages and delivery receipts, and Git/PR badges and branch associations. It mirrors session metadata only. It also finds a session's transcript when its repository was opened through a symlink, or has since been moved or deleted. A project folder or transcript in `~/.claude/projects/` that is itself a symlink still counts as missing, so the session is skipped. It does not import cloud chats, Cowork data, remote sessions, credentials, connectors, or scheduled tasks, and it does not replay queued messages or restart pending work. Repository trust and PR auto-fix permissions stay local to each profile.
+
+Each session's approval mode (Manual, Auto, Accept edits or Plan) follows it between modes, so a session you set to Auto stays in Auto after you switch. A session in bypass-permissions mode on either side is left alone, and a mode changed differently on both sides is not overwritten until you set the same mode in both. The model is chosen separately in each mode, because a gateway may not serve every model: a session starts on the model it had where it was created, and later model changes stay in the mode where you made them. Earlier versions started every copy in Manual, so on the first run after you update, a copy still in Manual takes the other side's mode, which can be Auto or Accept edits. Sessions copied before you update keep the model they have.
 
 ##### One-time setup
 
@@ -300,7 +305,15 @@ npx github:andyzengmath/claude-code-on-copilot history-sync --install \
   --right "$HOME/Library/Application Support/Claude-3p/claude-code-sessions/<gateway-account-UUID>/<gateway-org-UUID>"
 ```
 
-It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups.
+It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups. Do this after every update: once a newer version has run, through `npx` or a clone, an older installed copy stops with an error rather than misread the newer state.
+
+If Copilot doesn't offer a model your subscription does, map it for new sessions copied into Gateway mode. For example, while Copilot has no Opus 5.6:
+
+```bash
+npx github:andyzengmath/claude-code-on-copilot history-sync --install --model-map right:claude-opus-5-6=claude-opus-5-5
+```
+
+`right` is Gateway mode and `left` is subscription mode. `--install` saves the mapping, and rerunning it, with or without `--left` and `--right`, keeps saved mappings; a mapping applies only when a session is first copied into that mode. To stop mapping a model, map it to itself, for example `--model-map right:claude-opus-5-6=claude-opus-5-6`.
 
 ##### Switching with CC Switch
 
@@ -314,7 +327,7 @@ To synchronize immediately instead of waiting, run this while Desktop is closed;
 python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-history-sync.py" --once
 ```
 
-**Use one Desktop mode at a time.** The synchronizer never writes into a running profile; while both modes are open, changes wait. Do not run the same conversation in both modes simultaneously: its transcript is shared. New mirrors use normal default approval handling; existing destination-specific permissions and settings are preserved.
+**Use one Desktop mode at a time.** The synchronizer never writes into a running profile; while both modes are open, changes wait. Do not run the same conversation in both modes simultaneously: its transcript is shared. Other destination-specific permissions and settings are preserved.
 
 Session identities, parent/task links, fork relationships, and recorded inter-session messages and receipts are preserved. This does not migrate running agent processes or replay queued messages. New live cross-session delivery through Gateway has not been tested end-to-end.
 
@@ -324,7 +337,7 @@ Session identities, parent/task links, fork relationships, and recorded inter-se
 python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-history-sync.py" --status
 ```
 
-`last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory. While the service is installed, `stale` is `true` when it hasn't finished a run for over a minute, for example because the Python it runs was removed: check `sync.err.log` (it stays empty if launchd couldn't start Python), then rerun `--install`.
+`last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory. While the service is installed, `stale` is `true` when it hasn't finished a run for over a minute, for example because the Python it runs was removed or a newer version has run: check `sync.err.log` (it stays empty if launchd couldn't start Python), then rerun `--install`. If the command above stops with "Invalid sync state", the installed copy is older than the last version that ran; rerun `--install` to update it.
 
 Overwritten metadata is backed up privately under the installation's `backups/` directory, retaining the latest 20 ordinary backups per session. Conflicting edits are backed up without automatic deletion and neither side is overwritten. Snapshots labeled `left-conflict` and `right-conflict` sit under a `local_<session-UUID>` folder identifying the affected Desktop record. With Desktop closed, choose that record's metadata explicitly:
 
