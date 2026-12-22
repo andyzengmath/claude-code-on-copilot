@@ -513,6 +513,8 @@ test("health proves possession of the local key only for a well-formed nonce", a
   // With the proof, the proxy names the code it runs, which the launcher compares with its own.
   assert.equal(proven.version, VERSION)
   assert.equal(proven.build, BUILD)
+  // A proxy given its token reads no auth file, so it proves none.
+  assert.equal(proven.auth_proof, undefined)
   for (const query of ["", "?nonce=short", `?nonce=${nonce.toUpperCase()}`]) {
     assert.deepEqual(await (await fetch(`${f.base}/health${query}`)).json(), { status: "ok", provider: "github-copilot", api_key_required: true })
   }

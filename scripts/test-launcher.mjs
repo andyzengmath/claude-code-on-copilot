@@ -1,17 +1,18 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { createHmac, randomUUID } from "node:crypto"
+import { createHash, createHmac, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import net from "node:net"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, dirname, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import test from "node:test"
-import { savePrivateJson } from "./credentials.mjs"
+import { onlyAllows, savePrivateJson } from "./credentials.mjs"
 import { fixture } from "./test-helpers/gateway.mjs"
+import { BUILD } from "./version.mjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
 const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
@@ -63,6 +64,9 @@ async function setup(t, port, key = "launcher-fixture-key") {
     TEST_PROXY_HOOK: pathToFileURL(join(directory, "proxy-hook.mjs")).href,
     TEST_CONTROL_PIPE: process.platform === "win32" ? `\\\\.\\pipe\\copilot-launch-${randomUUID()}` : join(directory, "control.sock"),
     TEST_CONTROL_TOKEN: randomUUID(),
+    // Where the launcher puts the log of a proxy it starts, here instead of the user's folders.
+    LOCALAPPDATA: join(directory, "local app data"),
+    XDG_STATE_HOME: join(directory, "state"),
     // Stale client settings from older instructions must not reach Claude Code.
     ANTHROPIC_API_KEY: "copilot-proxy",
     ANTHROPIC_AUTH_TOKEN: "stale-fixture-auth-token",
@@ -77,6 +81,14 @@ exec "$TEST_REAL_NODE" "$@"
 `, { mode: 0o755 })
   await writeFile(join(directory, "docker"), "#!/bin/bash\nexit 1\n", { mode: 0o755 })
   await writeFile(join(directory, "claude"), '#!/bin/bash\nexec "$TEST_REAL_NODE" "$TEST_CLAUDE_APP" "$@"\n', { mode: 0o755 })
+  // The package command runs the first bash on PATH, Homebrew's on a Mac runner.
+  // A bare name is looked up here first: a link named bash to "bash" would point to itself.
+  if (process.env.COPILOT_TEST_BASH && process.platform !== "win32") {
+    const name = process.env.COPILOT_TEST_BASH
+    const target = name.includes("/") ? resolve(name)
+      : (process.env.PATH ?? "").split(delimiter).map((folder) => join(folder, name)).find((file) => existsSync(file)) ?? name
+    await symlink(target, join(directory, "bash"))
+  }
   await writeFile(env.TEST_CLAUDE_APP, `
 import { writeFile } from "node:fs/promises";
 const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
@@ -92,8 +104,14 @@ await writeFile(process.env.TEST_CLIENT_RESULT, JSON.stringify({
 console.log("fixture client finished");
 `)
   await writeFile(join(directory, "proxy-hook.mjs"), `
+import { writeFileSync } from "node:fs";
 import net from "node:net";
 globalThis.fetch = async () => { throw new Error("Fixture forbids all upstream API calls"); };
+if (process.env.TEST_PROXY_EXIT) {
+  console.error(process.env.TEST_PROXY_EXIT);
+  process.exit(1);
+}
+if (process.env.TEST_PROXY_PID_FILE) writeFileSync(process.env.TEST_PROXY_PID_FILE, String(process.pid));
 const control = net.createServer(socket => {
   socket.once("data", data => {
     if (data.toString() === process.env.TEST_CONTROL_TOKEN) {
@@ -131,7 +149,8 @@ async function launch(t, env, args = [], { trace = false, cli = false } = {}) {
       child.once("error", reject)
       child.once("exit", resolve)
     })
-    return { code, stdout, stderr }
+    // `closed`: when the launcher's output ends, which a process it leaves running can delay.
+    return { code, stdout, stderr, closed }
   } finally { clearTimeout(timer) }
 }
 
@@ -178,6 +197,9 @@ for (const build of ["0123456789ab", undefined]) {
     t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) })
     const port = server.address().port
     const { env } = await setup(t, port, key)
+    // The package command passes its sign-in command, which a recreated container must keep.
+    const signIn = build ? "npx github:fixture/claude-code-on-copilot#main auth" : undefined
+    if (signIn) env.COPILOT_SIGN_IN_COMMAND = signIn
     const result = await launch(t, env)
     assert.equal(result.code, 0, result.stderr)
     assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
@@ -185,6 +207,13 @@ for (const build of ["0123456789ab", undefined]) {
       ? new RegExp(`Warning: the proxy on port ${port} runs build ${build}, not this launcher's build [0-9a-f]{12}\\.`)
       : new RegExp(`Warning: the proxy on port ${port} reports no build, so it is older than this launcher \\(build [0-9a-f]{12}\\)\\.`))
     assert.match(result.stderr, /docker compose -f \S*docker-compose\.yml up -d --build --force-recreate --no-deps proxy/)
+    const assignment = result.stderr.match(/^ +COPILOT_SIGN_IN_COMMAND=(.+) \\$/m)?.[1]
+    if (signIn) {
+      assert.ok(assignment, result.stderr)
+      assert.equal(spawnSync(bash, ["-c", `value=${assignment}; printf %s "$value"`], { encoding: "utf8" }).stdout, signIn)
+    } else {
+      assert.equal(assignment, undefined, result.stderr)
+    }
     assert.match(result.stderr, new RegExp(`stop the node process that serves port ${port}, then run this launcher again`))
     assert.equal(result.stderr.includes(key), false)
   })
@@ -212,14 +241,151 @@ test("launcher does not compare a reused proxy's build ID that is not one", opti
   assert.doesNotMatch(result.stderr, /Warning: the proxy/)
 })
 
+// A Docker proxy keeps reading the auth file that it mounted after a new
+// sign-in replaced it, until it restarts. The proxy proves which sign-in it
+// reads, and the launcher asks Docker only when that isn't the one here.
+// `reads`: "current", or "old" until a fake restart; `container`: whether
+// Compose lists this project's container; `mounts`: the auth file it mounts.
+async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok", prepare }) {
+  const key = "launcher-fixture-key"
+  let env
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost")
+    if (url.pathname === "/fixture-stop") {
+      res.end()
+      server.close()
+      server.closeAllConnections()
+      return
+    }
+    const nonce = url.searchParams.get("nonce")
+    const digest = reads === "current" || existsSync(env.TEST_RESTARTED)
+      ? createHash("sha256").update(await readFile(env.COPILOT_AUTH_FILE)).digest("hex") : "0".repeat(64)
+    res.writeHead(nonce ? 200 : 400, { "content-type": "application/json" })
+    res.end(JSON.stringify(nonce ? {
+      status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build: BUILD,
+      key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+      auth_proof: createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex"),
+    } : {}))
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) })
+  const port = server.address().port
+  const fixtures = await setup(t, port, key)
+  env = fixtures.env
+  Object.assign(env, {
+    TEST_DOCKER_CALLS: join(fixtures.directory, "docker-calls"),
+    TEST_DOCKER_INSPECT: join(fixtures.directory, "inspect.json"),
+    TEST_DOCKER_PS: container ? "fixture-container" : "",
+    TEST_DOCKER_RESTART: restart,
+    TEST_RESTARTED: join(fixtures.directory, "restarted"),
+    TEST_STOP_URL: `http://127.0.0.1:${port}/fixture-stop`,
+  })
+  await writeFile(env.TEST_DOCKER_INSPECT, JSON.stringify([{
+    State: { Running: true },
+    NetworkSettings: { Ports: { "18080/tcp": [{ HostIp: "127.0.0.1", HostPort: String(port) }] } },
+    Mounts: [{ Type: "bind", Source: mounts ?? env.COPILOT_AUTH_FILE, Destination: "/run/secrets/copilot-auth.json" }],
+  }]))
+  await writeFile(join(fixtures.directory, "docker"), `#!/bin/bash
+printf '%s|%s|%s\\n' "$("$TEST_REAL_NODE" -p 'process.cwd()')" "$COPILOT_AUTH_FILE" "$*" >> "$TEST_DOCKER_CALLS"
+case "$1 $2" in
+  "compose ps") printf '%s\\n' "$TEST_DOCKER_PS" ;;
+  "inspect fixture-container") cat "$TEST_DOCKER_INSPECT" ;;
+  "compose restart")
+    if [[ "$TEST_DOCKER_RESTART" == ok ]]; then : > "$TEST_RESTARTED"; exit 0; fi
+    if [[ "$TEST_DOCKER_RESTART" == gone ]]; then "$TEST_REAL_NODE" -e 'fetch(process.argv[1]).catch(() => {})' "$TEST_STOP_URL"; fi
+    exit 1 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 })
+  await prepare?.(env)
+  const result = await launch(t, env)
+  const calls = existsSync(env.TEST_DOCKER_CALLS) ? (await readFile(env.TEST_DOCKER_CALLS, "utf8")).trim().split("\n") : []
+  // Compose finds this project from the checkout's folder, with the launcher's credential paths.
+  const ran = (args) => calls.includes(`${resolve(root)}|${env.COPILOT_AUTH_FILE}|${args}`)
+  assert.equal(calls.some((call) => /^(?:compose )?(?:up|down|stop|rm|kill)\b/.test(call.split("|").pop())), false, calls.join("\n"))
+  return { result, calls, ran, port, env }
+}
+
+test("launcher reuses a proxy that proves it reads the current sign-in without asking Docker", options, async (t) => {
+  const { result, calls } = await reuseProvingProxy(t, { reads: "current" })
+  assert.equal(result.code, 0, result.stderr)
+  assert.deepEqual(calls, [])
+  assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
+})
+
+test("launcher restarts this project's Docker proxy that still reads an old sign-in, then reuses it", options, async (t) => {
+  const { result, ran, port, env } = await reuseProvingProxy(t, { reads: "old" })
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(ran("compose ps -q proxy") && ran("compose restart proxy"), result.stderr)
+  assert.match(result.stdout, new RegExp(`^The proxy on port ${port} doesn't read the sign-in in .+; checking whether it is this project's Docker container\\.\\.\\.\\n` +
+    "It is, and it still reads the auth file from before a new sign-in replaced it; restarting it\\.\\.\\.\\n✓ Docker proxy restarted\\n✓ Reusing compatible proxy", "m"))
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
+test("launcher leaves a proxy that reads another sign-in but isn't this project's container, and says so", options, async (t) => {
+  const { result, ran, port } = await reuseProvingProxy(t, { reads: "old", container: false })
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(ran("compose ps -q proxy"), result.stderr)
+  assert.equal(ran("compose restart proxy"), false)
+  assert.match(result.stderr, new RegExp(`Warning: no container of this project serves port ${port}, so the launcher leaves that proxy as it is`))
+})
+
+test("launcher doesn't restart this project's container when it mounts another auth file, and says how to recreate it", options, async (t) => {
+  const other = join(tmpdir(), "another account's auth.json")
+  const { result, ran } = await reuseProvingProxy(t, { reads: "old", mounts: other })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(ran("compose restart proxy"), false)
+  assert.ok(result.stderr.includes(`Warning: this project's Docker proxy reads ${other}, so restarting it wouldn't help.`), result.stderr)
+  assert.match(result.stderr, /docker compose -f \S*docker-compose\.yml up -d --build --force-recreate --no-deps proxy/)
+})
+
+test("launcher keeps using the Docker proxy, with a warning, when its restart fails", options, async (t) => {
+  const { result, ran, env } = await reuseProvingProxy(t, { reads: "old", restart: "fail" })
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(ran("compose restart proxy"))
+  assert.match(result.stderr, /^Warning: the Docker proxy could not be restarted, so it still reads the old sign-in\.$/m)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
+test("launcher stops, and points to the container's log, when the Docker proxy is gone after its restart", options, async (t) => {
+  const { result, ran, env } = await reuseProvingProxy(t, { reads: "old", restart: "gone" })
+  assert.equal(result.code, 1)
+  assert.ok(ran("compose restart proxy"))
+  assert.match(result.stderr, /^✗ The Docker proxy did not become ready after its restart\. See: docker compose logs proxy/m)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
+// In Docker the proxy runs as root, which the owner check exempts.
+test("launcher checks the sign-in file before it restarts the Docker proxy", options, async (t) => {
+  const { result, ran, env } = await reuseProvingProxy(t, {
+    reads: "old", prepare: (env) => savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: " padded fixture token " }),
+  })
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /^✗ Invalid authentication credential file: /m)
+  assert.equal(ran("compose restart proxy"), false)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
 test("the package command's launch passes Claude Code's arguments through the launcher", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
-  const { env } = await setup(t, f.server.address().port, f.key)
+  const { env, directory } = await setup(t, f.server.address().port, f.key)
+  // Records which bash runs the launcher, which must be the one under test. Every
+  // bash reads BASH_ENV; the launcher's does so before it runs anything else.
+  if (process.platform !== "win32") {
+    env.TEST_LAUNCHER_BASH = join(directory, "bash-versions")
+    env.BASH_ENV = join(directory, "bash-env.sh")
+    await writeFile(env.BASH_ENV, 'printf "%s\\n" "$BASH_VERSION" >> "$TEST_LAUNCHER_BASH"\n')
+  }
   const result = await launch(t, env, ["-p", "fixture with spaces"], { cli: true })
   assert.equal(result.code, 0, result.stderr)
   const client = JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8"))
   assert.equal(client.keyAccepted, true)
   assert.deepEqual(client.args, ["-p", "fixture with spaces"])
+  if (process.platform !== "win32") {
+    assert.equal((await readFile(env.TEST_LAUNCHER_BASH, "utf8")).split("\n")[0],
+      spawnSync(bash, ["-c", 'printf %s "$BASH_VERSION"'], { encoding: "utf8" }).stdout)
+  }
 })
 
 test("without a sign-in, the package command's launch names the package command's sign-in", options, async (t) => {
@@ -241,6 +407,152 @@ test("launcher Node fallback stays available for other sessions after the initia
   assert.equal(result.code, 0, result.stderr)
   const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })
   assert.equal(response.status, 200)
+})
+
+// Where the launcher logs a proxy that it starts on `port`.
+function proxyLog(env, port) {
+  return join(process.platform === "win32" ? env.LOCALAPPDATA : env.XDG_STATE_HOME, "claude-code-on-copilot", `proxy-${port}.log`)
+}
+
+// In the launcher's terminal, the proxy's lines would land in Claude Code's
+// screen, and a command capturing the launcher's output would wait for the proxy.
+test("launcher Node fallback logs to a private file, so the launcher's output ends when the launcher exits", options, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  let timer
+  const closed = await Promise.race([result.closed.then(() => true), new Promise((resolve) => { timer = setTimeout(resolve, 10000, false) })])
+  clearTimeout(timer)
+  assert.equal(closed, true, "the proxy kept the launcher's output open")
+  const log = proxyLog(env, port)
+  const folder = dirname(log)
+  assert.match(await readFile(log, "utf8"), new RegExp(`listening on 127\\.0\\.0\\.1:${port}\\n`))
+  assert.doesNotMatch(result.stdout + result.stderr, /listening on/)
+  // Git Bash shows C:/..., which PowerShell reads too.
+  assert.ok(result.stdout.includes(`\n  Its log: ${process.platform === "win32" ? log.replaceAll("\\", "/") : log}\n`), result.stdout)
+  if (process.platform !== "win32") {
+    assert.equal((await stat(folder)).mode & 0o777, 0o700)
+    assert.equal((await stat(log)).mode & 0o777, 0o600)
+  }
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })).status, 200)
+})
+
+// The XDG spec says to ignore a relative XDG_STATE_HOME; the launcher runs from the checkout.
+test("launcher ignores a relative XDG_STATE_HOME for the proxy's log", {
+  ...options, skip: process.platform === "win32" ? "XDG_STATE_HOME applies outside Windows" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  const relative = `copilot-relative-state-${randomUUID()}`
+  t.after(() => rm(join(root, relative), { recursive: true, force: true }))
+  Object.assign(env, { XDG_STATE_HOME: relative, HOME: directory })
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(existsSync(join(root, relative)), false)
+  assert.match(await readFile(join(directory, ".local", "state", "claude-code-on-copilot", `proxy-${port}.log`), "utf8"), /listening on/)
+})
+
+// The file only keeps the proxy's lines out of Claude Code's screen, so it must not stop the launch.
+test("when the log folder can't be written, the launcher logs to a private temporary file instead", {
+  ...options, skip: process.platform !== "win32" && process.getuid?.() === 0 ? "root can write to a read-only folder" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  const blocked = join(directory, "blocked")
+  const tmp = join(directory, "tmp")
+  await mkdir(tmp)
+  let folder
+  if (process.platform === "win32") {
+    // In Git Bash, a file where the folder belongs stands in for a folder the user can't write to.
+    await mkdir(blocked)
+    await writeFile(join(blocked, "claude-code-on-copilot"), "")
+    env.LOCALAPPDATA = blocked
+    env.TMPDIR = spawnSync(bash, ["-c", 'cygpath -u "$0"', tmp], { encoding: "utf8" }).stdout.trim()
+    folder = `${blocked.replaceAll("\\", "/")}/claude-code-on-copilot`
+  } else {
+    // Read-only, and so still empty when the fixture folder is removed.
+    await mkdir(blocked, { mode: 0o555 })
+    env.XDG_STATE_HOME = join(blocked, "state")
+    env.TMPDIR = tmp
+    folder = join(env.XDG_STATE_HOME, "claude-code-on-copilot")
+  }
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  const name = (await readdir(tmp)).find((file) => file.startsWith(`claude-code-on-copilot-proxy-${port}.`))
+  assert.ok(name, "no temporary log")
+  const log = join(tmp, name)
+  assert.match(await readFile(log, "utf8"), /listening on/)
+  const shown = process.platform === "win32" ? log.replaceAll("\\", "/") : log
+  const setting = process.platform === "win32" ? "LOCALAPPDATA" : "XDG_STATE_HOME"
+  assert.ok(result.stderr.includes(`Warning: cannot write to ${folder}, so the proxy logs to ${shown}; set ${setting} to choose another folder.\n`), result.stderr)
+  assert.ok(result.stdout.includes(`\n  Its log: ${shown}\n`), result.stdout)
+  if (process.platform !== "win32") assert.equal((await stat(log)).mode & 0o777, 0o600)
+})
+
+// In Git Bash, $! is an MSYS PID, which means nothing to PowerShell.
+test("launcher says how to stop the proxy it started, on Windows also by its Windows PID", options, async (t) => {
+  const { env, directory } = await setup(t, await availablePort())
+  env.TEST_PROXY_PID_FILE = join(directory, "proxy.pid")
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  const pid = Number(await readFile(env.TEST_PROXY_PID_FILE, "utf8"))
+  const bashPid = Number(result.stdout.match(/Stop it from Bash with: kill (\d+)\n/)?.[1])
+  assert.ok(bashPid > 0, result.stdout)
+  if (process.platform === "win32") {
+    assert.match(result.stdout, new RegExp(`\\n {2}From PowerShell: Stop-Process -Id ${pid}\\n`))
+  } else {
+    assert.equal(bashPid, pid)
+    assert.doesNotMatch(result.stdout, /Stop-Process/)
+  }
+})
+
+test("when the proxy it starts fails, the launcher shows what the proxy logged during that start", options, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const log = proxyLog(env, port)
+  await mkdir(dirname(log), { recursive: true, mode: 0o700 })
+  await writeFile(log, "an earlier proxy's line\n", { mode: 0o600 })
+  env.TEST_PROXY_EXIT = "fixture proxy startup failure"
+  const result = await launch(t, env)
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /✗ Proxy failed to start[^\n]*\nfixture proxy startup failure\n {2}Its log: /)
+  assert.doesNotMatch(result.stderr, /an earlier proxy's line/)
+  assert.equal(await readFile(log, "utf8"), "an earlier proxy's line\nfixture proxy startup failure\n")
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
+// The proxy logs every request, and with COPILOT_LOG_SEARCH_QUERIES=1 every search.
+test("a proxy that the launcher starts after its log passed 10 MiB begins a new log and keeps one earlier", options, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const log = proxyLog(env, port)
+  await mkdir(dirname(log), { recursive: true, mode: 0o700 })
+  const earlier = Buffer.alloc(10 * 1024 * 1024 + 1, "earlier proxy line\n")
+  await writeFile(log, earlier, { mode: 0o600 })
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok((await readFile(`${log}.1`)).equals(earlier), "the earlier log was not kept as .1")
+  const current = await readFile(log, "utf8")
+  assert.match(current, /listening on/)
+  assert.doesNotMatch(current, /earlier proxy line/)
+})
+
+// The umask that keeps a new log private doesn't change an existing folder or file.
+test("launcher makes an existing proxy log and its folder private", {
+  ...options, skip: process.platform === "win32" ? "POSIX permissions only" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const log = proxyLog(env, port)
+  await mkdir(dirname(log), { recursive: true })
+  await writeFile(log, "an earlier proxy's line\n")
+  await chmod(dirname(log), 0o755)
+  await chmod(log, 0o644)
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal((await stat(dirname(log))).mode & 0o777, 0o700)
+  assert.equal((await stat(log)).mode & 0o777, 0o600)
 })
 
 test("launcher shell tracing cannot print the local API key", options, async (t) => {
@@ -359,6 +671,19 @@ exit 1
   assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200)
 })
 
+// Without Docker, only the proxy that the launcher starts warns about a
+// misspelled setting, and it writes the warning to its log.
+test("launcher shows the startup warnings of the proxy it starts with Node", options, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  env.WEB_SEARCH_THIRDPARTY = "0"
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  const warning = /^Warning: the proxy does not read WEB_SEARCH_THIRDPARTY, so it has no effect; did you mean WEB_SEARCH_THIRD_PARTY\?/m
+  assert.match(result.stderr, warning)
+  assert.match(await readFile(proxyLog(env, port), "utf8"), warning)
+})
+
 // Compose passes the container only the variables it maps, so the proxy in
 // Docker cannot see a misspelled setting; the launcher must warn about it.
 test("launcher warns about a misspelled setting before it starts Docker", options, async (t) => {
@@ -379,21 +704,72 @@ exit 1
     dockerStart) >= 0, result.stderr)
 })
 
-test("launcher restricts an auth file other users can read before it starts Docker", {
-  ...options, skip: process.platform === "win32" ? "POSIX permissions only" : options.skip,
-}, async (t) => {
+// A reused proxy reads the sign-in for each request, with the same checks, and
+// they cost the launcher up to 1.5 s in Git Bash, where they run cacls and whoami.
+test("launcher leaves the sign-in check to a proxy that it reuses", options, async (t) => {
+  const f = await fixture(t, () => assert.fail("no upstream calls expected"))
+  const { env } = await setup(t, f.server.address().port, f.key)
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: " padded fixture token " })
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.doesNotMatch(result.stderr, /Invalid authentication credential file/)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
+// The proxy in Docker runs as root, which the owner check exempts, so the
+// launcher reads the sign-in itself, with the same checks, before Docker starts.
+test("launcher refuses an invalid sign-in file before it starts Docker or a proxy", options, async (t) => {
+  const { env, directory } = await setup(t, await availablePort())
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: " padded fixture token " })
+  env.TEST_DOCKER_CALLS = join(directory, "docker-calls")
+  await writeFile(join(directory, "docker"), `#!/bin/bash
+printf '%s\\n' "$*" >> "$TEST_DOCKER_CALLS"
+if [[ "$1" == info || ( "$1" == compose && "$2" == version ) ]]; then exit 0; fi
+exit 1
+`, { mode: 0o755 })
+  const result = await launch(t, env)
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /^✗ Invalid authentication credential file: .+; access_token must be a nonempty printable ASCII string without surrounding whitespace\.$/m)
+  // It asks whether Docker runs, but starts nothing.
+  const calls = (await readFile(env.TEST_DOCKER_CALLS, "utf8")).trim().split("\n")
+  assert.deepEqual(calls, ["info", "compose version"])
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+  assert.equal(result.stdout.includes("Starting proxy"), false)
+  assert.equal(`${result.stdout}${result.stderr}`.includes("padded fixture token"), false)
+})
+
+test("launcher restricts an auth file other users can read before it starts Docker", options, async (t) => {
   const port = await availablePort()
   const { env, directory } = await setup(t, port)
-  await chmod(env.COPILOT_AUTH_FILE, 0o644)
-  env.TEST_DOCKER_MODE = join(directory, "docker-mode")
-  // Compose mounts the file read-only, so its mode when Docker starts is what the container gets.
+  const system32 = join(process.env.SystemRoot || "C:\\Windows", "System32")
+  if (process.platform === "win32") {
+    assert.equal(spawnSync(join(system32, "icacls.exe"), [env.COPILOT_AUTH_FILE, "/grant", "*S-1-1-0:(R)"], { windowsHide: true }).status, 0)
+  } else {
+    await chmod(env.COPILOT_AUTH_FILE, 0o644)
+  }
+  env.TEST_DOCKER_ACCESS = join(directory, "docker-access")
+  // Compose mounts the file read-only, so who can read it when Docker starts is what the container gets.
   await writeFile(join(directory, "docker"), `#!/bin/bash
 if [[ "$1" == info || ( "$1" == compose && "$2" == version ) ]]; then exit 0; fi
-"$TEST_REAL_NODE" -e 'process.stdout.write((require("node:fs").statSync(process.env.COPILOT_AUTH_FILE).mode & 0o777).toString(8))' > "$TEST_DOCKER_MODE"
+"$TEST_REAL_NODE" -e '
+const file = process.env.COPILOT_AUTH_FILE;
+process.stdout.write(process.platform === "win32"
+  ? require("node:child_process").execFileSync(require("node:path").join(process.env.SystemRoot, "System32", "cacls.exe"), [file, "/S"], { encoding: "utf8" })
+  : (require("node:fs").statSync(file).mode & 0o777).toString(8));
+' > "$TEST_DOCKER_ACCESS"
 exit 1
 `, { mode: 0o755 })
   const result = await launch(t, env)
   assert.equal(result.code, 0, result.stderr)
-  assert.equal(await readFile(env.TEST_DOCKER_MODE, "utf8"), "600")
-  assert.match(result.stdout, /Restricted .+ to owner-only access/)
+  const access = await readFile(env.TEST_DOCKER_ACCESS, "utf8")
+  if (process.platform === "win32") {
+    const sid = spawnSync(join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true })
+      .stdout.match(/"(S-\d+(?:-\d+)+)"\s*$/m)?.[1]
+    const dacl = access.match(/"(D:[^"]*)"\s*$/m)?.[1]
+    assert.ok(sid && dacl && onlyAllows(dacl, sid), `${dacl} for ${sid}`)
+    assert.match(result.stderr, /Rewrote .+ so that only you can access it/)
+  } else {
+    assert.equal(access, "600")
+    assert.match(result.stderr, /Restricted .+ to owner-only access/)
+  }
 })

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFile, spawn } from "node:child_process"
-import { createHmac, randomBytes } from "node:crypto"
+import { createHash, createHmac, randomBytes } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
@@ -197,6 +197,28 @@ test("on 127.0.0.1 the proxy also holds [::1], so clients using localhost cannot
   const nonce = randomBytes(16).toString("hex")
   const health = await (await fetch(`http://[::1]:${port}/health?nonce=${nonce}`)).json()
   assert.equal(health.key_proof, createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"))
+})
+
+// In Docker the proxy reads a mounted copy of the auth file, which can still be
+// the file from before a new sign-in replaced it; the launcher compares this
+// proof with the file it sees.
+test("the key-proven health response proves which auth file contents the proxy reads now", { timeout: 20000 }, async (t) => {
+  const env = await environment(t)
+  const { key, port } = await startProxy(t, env)
+  const check = async (digest) => {
+    const nonce = randomBytes(16).toString("hex")
+    const text = await (await fetch(`http://127.0.0.1:${port}/health?nonce=${nonce}`)).text()
+    assert.equal(JSON.parse(text).auth_proof, createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex"))
+    // Only the keyed proof leaves the proxy, never the file's digest itself.
+    assert.equal(text.includes(digest), false)
+  }
+  const digest = async () => createHash("sha256").update(await readFile(env.COPILOT_AUTH_FILE)).digest("hex")
+  await check(await digest())
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "cli-fixture-new-sign-in" })
+  await check(await digest())
+  await rm(env.COPILOT_AUTH_FILE)
+  await check("missing")
+  assert.equal((await (await fetch(`http://127.0.0.1:${port}/health`)).json()).auth_proof, undefined)
 })
 
 test("when another process holds [::1] on its port, the proxy warns clients to use 127.0.0.1", { timeout: 20000 }, async (t) => {
