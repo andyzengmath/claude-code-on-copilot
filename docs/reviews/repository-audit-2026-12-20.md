@@ -88,20 +88,24 @@ The audit ran ql-deep-review at its CRITICAL tier, as in the [first review](host
 
 ## After the release: the review of 1.1.0
 
-Two reviewers that hadn't worked on the release reviewed all of 1.1.0 (`a4ebbb2..v1.1.0`) with the code-review skill: one briefed with the requesting-code-review template, and Microsoft 365 Copilot's Code agent (GPT-6.3 Astra, effort xhigh). The main reviewer confirmed each of their 18 findings against the code. They were fixed in #33 to #35, each reviewed again with the code-review skill before its merge, and released in 1.1.1 (#36).
+Two reviewers that hadn't worked on the release reviewed all of 1.1.0 (`a4ebbb2..v1.1.0`) with the code-review skill: one briefed with the requesting-code-review template, and Microsoft 365 Copilot's Code agent (GPT-6.3 Astra, effort xhigh). The main reviewer confirmed each of their 18 findings against the code, and #33 to #35 addressed them. Each fix PR was reviewed again with the code-review skill before its merge. Microsoft 365 Copilot then re-checked those fixes in its review task: 9 of its 12 findings were fixed and 3 only partly, with gaps in both of its blocking findings and four new smaller ones. #37 and #38 closed them. All of it was released in 1.1.1 (#36).
 
-- **Security (#35):**
-  - **npx and `PATH`.** npm put the current project's `node_modules/.bin`, and each parent's, first on the `PATH` that `launch` and `history-sync` passed on, so a project's own `claude`, `bash`, `node` or `docker` could run with the proxy key. I-25 had covered only a `bash.exe` in the current folder. The package now keeps those folders off the `PATH` of the programs it starts. npx itself still starts the package with the first `node` on its `PATH`, so the README says how to run it in a folder you don't trust.
-  - **Credentials.** #26's credential notices didn't start with "Warning", so #30's launcher, which shows only such lines, hid them. Docker Desktop's mounts, which show mode 777, raised false alarms on every start. A credential file replaced while the proxy ran wasn't checked again, and a token in the npx command could reach messages.
-- **Sign-in mismatch (#35):** the reviewers disagreed on it, and the maintainer decided. When the proxy proves it reads another sign-in and a restart can't fix that, the launcher now stops instead of starting Claude Code with another account.
-- **History sync (#33):** an interrupted approval-mode write could turn a session set back to Manual into Auto. Mode writes are now recorded before they are made, and a dry run counts conflicts as a real run does.
-- **Smaller (#34, #35):**
+- **Security (#35, #38):**
+  - **npx and `PATH`.** npm put the current project's `node_modules/.bin`, and each parent's, first on the `PATH` that `launch` and `history-sync` passed on, so a project's own `claude`, `bash`, `node` or `docker` could run with the proxy key. I-25 had covered only a `bash.exe` in the current folder. The package now keeps those folders, empty entries and relative ones off the `PATH` of the programs it starts, and refuses a folder whose path contains the `PATH` separator.
+  - **Credentials.** #26's credential notices didn't start with "Warning", so #30's launcher, which shows only such lines, hid them. Docker Desktop's mounts, which show mode 777, raised false alarms on every start. A credential file replaced while the proxy ran wasn't checked again, and a token in the npx command could reach messages. Permissions are now restricted through the file that was read. A read-only filesystem stays silent only for Docker's credential mounts.
+- **Sign-in mismatch (#35, #38):** the reviewers disagreed on it, and the maintainer decided. When the proxy proves it reads another sign-in and a restart can't fix that, the launcher now stops instead of starting Claude Code with another account. This applies to a proxy it reuses, one it starts, and one it restarts, which must then prove the current sign-in.
+- **History sync (#33, #37):** an interrupted approval-mode write could turn a session set back to Manual into Auto. Mode writes, and the mode a session's first copy carries, are now recorded before they are published. A dry run counts conflicts as a real run does.
+- **Smaller (#34, #35, #38):**
   - hosted-search pauses apply per sign-in;
   - Docker reads an empty `WEBSEARCH_PROVIDER` as the proxy does;
   - tests no longer use the developer's own settings;
-  - the release steps tag `origin/main`, and the release job installs an exact npm version;
-  - a second Docker proxy needs its own `COMPOSE_PROJECT_NAME`;
+  - the release steps tag `origin/main`, and the release job installs an exact npm version when the one it has is too old;
+  - a second proxy for another account needs its own `COMPOSE_PROJECT_NAME` and key file;
   - the launcher survives an unset `HOME`;
   - Opus 5.6 and Sonnet 5.6 are documented.
 - **A launcher-started proxy survives its terminal closing (#35).** I-2's planned `nohup` wouldn't have helped, since Node resets an ignored SIGHUP; the launcher starts the proxy in its own process group instead.
-- **Kept as designed:** a credential file that other users can change is still restricted with a warning, not refused. On Ubuntu and Fedora the default umask makes older files group-writable by the user's own group.
+- **Accepted trade-offs:**
+  - **Credential files that other users can change** are restricted with a warning, not refused. On Ubuntu and Fedora the default umask makes older files group-writable by the user's own group. Restricting a file can't establish that its earlier contents were trustworthy; the README says to delete such a file unless you're sure of it.
+  - **npx's own `node`.** npx starts the package command with the first `node` on its `PATH`, which the package can't control; the README says how to run it in a folder you don't trust.
+  - **Mixed versions of the history sync.** A 1.1.0 copy, still installed, can carry pending entries in a way this version can't fully tell apart. Rerunning `--install` after an update removes the older copy.
+  - **One state save per approval-mode write.** This rewrites the whole state for each mode change, which is slow only when hundreds change at once. Saving them in one batch would leave every unwritten session held after a crash.
