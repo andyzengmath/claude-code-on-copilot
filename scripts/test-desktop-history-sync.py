@@ -379,6 +379,23 @@ class HistorySyncTests(unittest.TestCase):
         copied = json.loads(self.file(self.right).read_text())
         self.assertEqual((copied["title"], copied["permissionMode"]), ("Renamed", "plan"))
 
+    def test_approval_mode_write_backs_up_the_target_and_changes_only_its_mode(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        target = self.file(self.right).read_bytes()
+        self.set_mode(self.left, "plan")
+        files = [self.file(self.left), self.file(self.right), self.root / "sync state" / "state.json"]
+        before = [file.read_bytes() for file in files]
+        backups = self.root / "sync state" / "backups"
+        self.assertEqual(sync.sync_history(self.config, dry_run=True)["updated"], 1)
+        self.assertEqual([file.read_bytes() for file in files], before)
+        self.assertEqual(list(backups.rglob("*.json")), [])
+        sync.sync_history(self.config)
+        self.assertEqual([backup.read_bytes() for backup in backups.rglob("*.json")], [target])
+        # Only the mode changes; the source's own settings, such as its MCP servers, stay there.
+        self.assertEqual(json.loads(self.file(self.right).read_text()),
+                         {**json.loads(target), "permissionMode": "plan"})
+
     def test_preserves_nested_sessions_forks_and_delivered_communications(self):
         child, grandchild, fork, earlier = [str(uuid.uuid4()) for _ in range(4)]
         message = str(uuid.uuid4())
