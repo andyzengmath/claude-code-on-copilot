@@ -290,7 +290,10 @@ test("after signing in, the package command names its own launch as the next ste
 
 test("the package command shows its usage for --help, and fails on an unknown command or argument instead of starting", async (t) => {
   const env = await environment(t)
-  assert.match((await exec(process.execPath, [cliFile, "--help"], { env, timeout: 15000 })).stdout, /^Usage: /)
+  const help = (await exec(process.execPath, [cliFile, "--help"], { env, timeout: 15000 })).stdout
+  assert.match(help, /^Usage: /)
+  // The settings of the version that runs, not of main.
+  assert.ok(help.includes(`/blob/v${VERSION}/docs/configuration.md`), help)
   for (const args of [["atuh"], ["auth", "extra"]]) {
     // A sign-in that starts anyway fails on its first request instead of reaching GitHub.
     const typo = await exec(process.execPath, ["--import", fetchFixture, cliFile, ...args], {
