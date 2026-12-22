@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { AsyncLocalStorage } from "node:async_hooks"
-import { timingSafeEqual, createHmac, randomInt } from "node:crypto"
+import { timingSafeEqual, createHash, createHmac, randomInt } from "node:crypto"
 import { once } from "node:events"
+import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { createServer as createTcpServer } from "node:net"
 import { resolve } from "node:path"
@@ -238,6 +239,8 @@ export function createProxyServer({
   const config = readConfig({}, overrides)
   const baseUrl = upstreamBaseUrl.replace(/\/$/, "")
   const readToken = tokenProvider ?? (token ? async () => token : readAuthToken)
+  // A proxy given its token reads no auth file, so it can't prove one.
+  const readsAuthFile = readToken === readAuthToken
   const shutdown = new AbortController()
   const lifecycle = shutdownSignal ? AbortSignal.any([shutdownSignal, shutdown.signal]) : shutdown.signal
   // Every line logged while a request runs carries its ID, including the
@@ -319,7 +322,7 @@ export function createProxyServer({
     })
   }
 
-  function healthCheck({ req, res }, url) {
+  async function healthCheck({ req, res }, url) {
     if (!["GET", "HEAD"].includes(req.method)) throw new ProxyError(405, "Method not allowed", "invalid_request_error", { allow: "GET, HEAD" })
     // With a nonce, prove possession of the local key without revealing it,
     // so the launcher never sends its key to a server that does not hold it.
@@ -328,6 +331,14 @@ export function createProxyServer({
     const nonce = url.searchParams.get("nonce")
     const proof = nonce && /^[0-9a-f]{32,128}$/.test(nonce)
       ? { key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"), version: VERSION, build: BUILD } : {}
+    // Also prove, keyed the same way, which sign-in this proxy reads now: in
+    // Docker it reads a mounted copy of the auth file, which can still be the
+    // file from before a new sign-in replaced it. The launcher compares this
+    // with the file it sees.
+    if (proof.key_proof && readsAuthFile) {
+      const digest = await readFile(authFilePath()).then((data) => createHash("sha256").update(data).digest("hex"), () => "missing")
+      proof.auth_proof = createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex")
+    }
     jsonResponse(res, 200, { status: "ok", provider: "github-copilot", api_key_required: true, ...proof })
   }
 
@@ -507,7 +518,7 @@ export function createProxyServer({
       const url = new URL(req.url, "http://localhost")
       const route = url.pathname
       if (route === "/health" || route === "/") {
-        healthCheck(ctx, url)
+        await healthCheck(ctx, url)
         return
       }
       if (!["/v1/messages", "/v1/messages/count_tokens", "/v1/models"].includes(route)) {
