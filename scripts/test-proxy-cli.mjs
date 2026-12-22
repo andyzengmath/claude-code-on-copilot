@@ -132,12 +132,13 @@ test("normal CLI startup binds loopback and never prints the local key", { timeo
 test("the version comes from package.json, and the build ID from the runtime scripts only", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "copilot-version-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
-  const source = await readFile(fileURLToPath(new URL("./version.mjs", import.meta.url)), "utf8")
+  const sources = Object.fromEntries(await Promise.all(["version.mjs", "package-version.mjs"].map(async (file) =>
+    [file, await readFile(fileURLToPath(new URL(`./${file}`, import.meta.url)), "utf8")])))
   async function copy(name, files, packageJson) {
     const scripts = join(directory, name, "scripts")
     await mkdir(scripts, { recursive: true })
     if (packageJson) await writeFile(join(directory, name, "package.json"), JSON.stringify(packageJson))
-    for (const [file, text] of Object.entries({ "version.mjs": source, ...files })) await writeFile(join(scripts, file), text)
+    for (const [file, text] of Object.entries({ ...sources, ...files })) await writeFile(join(scripts, file), text)
     return import(pathToFileURL(join(scripts, "version.mjs")).href)
   }
   const clone = await copy("clone", { "proxy.mjs": "export const a = 1\n", "test-proxy.mjs": "a test\n", "launch.sh": "#!/bin/bash\n" }, { version: "9.8.7-fixture" })

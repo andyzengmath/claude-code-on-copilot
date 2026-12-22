@@ -6,22 +6,15 @@ import { existsSync, readFileSync } from "node:fs"
 import { constants } from "node:os"
 import { delimiter, isAbsolute, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { packageVersion } from "./package-version.mjs"
 
 const name = "claude-code-on-copilot"
 const repository = "https://github.com/andyzengmath/claude-code-on-copilot"
 
-// The tag of this version's release on GitHub, which the messages below name.
-// Read here rather than from version.mjs, which also hashes every script.
-function releaseTag() {
-  try {
-    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
-    if (typeof version === "string" && /^[0-9A-Za-z.+-]{1,64}$/.test(version)) return `v${version}`
-  } catch {
-    // Deliberately empty: without a readable version, the messages name main.
-  }
-  return undefined
-}
-const release = releaseTag()
+// The tag of this version's release on GitHub, which the messages below name;
+// without a readable version, they name main.
+const version = packageVersion()
+const release = version && `v${version}`
 const docs = `${repository}/blob/${release ?? "main"}`
 
 // How the user runs this command, for the messages that name it. npx sets no
@@ -107,7 +100,7 @@ const [command, ...rest] = process.argv.slice(2)
 if (command === "--help" || command === "-h") {
   console.log(usage)
 } else if (command === "--version") {
-  console.log(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version)
+  console.log(version ?? "unknown")
 } else if (Number(process.versions.node.split(".")[0]) < 22) {
   console.error(`Node.js 22 or newer is required; this is ${process.version}.`)
   process.exitCode = 1
