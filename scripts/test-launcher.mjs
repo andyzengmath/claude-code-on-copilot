@@ -242,7 +242,7 @@ test("launcher does not compare a reused proxy's build ID that is not one", opti
 // reads, and the launcher asks Docker only when that isn't the one here.
 // `reads`: "current", or "old" until a fake restart; `container`: whether
 // Compose lists this project's container; `mounts`: the auth file it mounts.
-async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok" }) {
+async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok", prepare }) {
   const key = "launcher-fixture-key"
   let env
   const server = createServer(async (req, res) => {
@@ -294,6 +294,7 @@ case "$1 $2" in
   *) exit 1 ;;
 esac
 `, { mode: 0o755 })
+  await prepare?.(env)
   const result = await launch(t, env)
   const calls = existsSync(env.TEST_DOCKER_CALLS) ? (await readFile(env.TEST_DOCKER_CALLS, "utf8")).trim().split("\n") : []
   // Compose finds this project from the checkout's folder, with the launcher's credential paths.
@@ -348,6 +349,17 @@ test("launcher stops, and points to the container's log, when the Docker proxy i
   assert.equal(result.code, 1)
   assert.ok(ran("compose restart proxy"))
   assert.match(result.stderr, /^✗ The Docker proxy did not become ready after its restart\. See: docker compose logs proxy/m)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
+// In Docker the proxy runs as root, which the owner check exempts.
+test("launcher checks the sign-in file before it restarts the Docker proxy", options, async (t) => {
+  const { result, ran, env } = await reuseProvingProxy(t, {
+    reads: "old", prepare: (env) => savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: " padded fixture token " }),
+  })
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /^✗ Invalid authentication credential file: /m)
+  assert.equal(ran("compose restart proxy"), false)
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 
@@ -688,6 +700,18 @@ exit 1
     dockerStart) >= 0, result.stderr)
 })
 
+// A reused proxy reads the sign-in for each request, with the same checks, and
+// they cost the launcher up to 1.5 s in Git Bash, where they run cacls and whoami.
+test("launcher leaves the sign-in check to a proxy that it reuses", options, async (t) => {
+  const f = await fixture(t, () => assert.fail("no upstream calls expected"))
+  const { env } = await setup(t, f.server.address().port, f.key)
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: " padded fixture token " })
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.doesNotMatch(result.stderr, /Invalid authentication credential file/)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
 // The proxy in Docker runs as root, which the owner check exempts, so the
 // launcher reads the sign-in itself, with the same checks, before Docker starts.
 test("launcher refuses an invalid sign-in file before it starts Docker or a proxy", options, async (t) => {
@@ -702,7 +726,9 @@ exit 1
   const result = await launch(t, env)
   assert.equal(result.code, 1)
   assert.match(result.stderr, /^✗ Invalid authentication credential file: .+; access_token must be a nonempty printable ASCII string without surrounding whitespace\.$/m)
-  assert.equal(existsSync(env.TEST_DOCKER_CALLS), false, "the launcher ran docker")
+  // It asks whether Docker runs, but starts nothing.
+  const calls = (await readFile(env.TEST_DOCKER_CALLS, "utf8")).trim().split("\n")
+  assert.deepEqual(calls, ["info", "compose version"])
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
   assert.equal(result.stdout.includes("Starting proxy"), false)
   assert.equal(`${result.stdout}${result.stderr}`.includes("padded fixture token"), false)

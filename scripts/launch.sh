@@ -58,19 +58,20 @@ if [ ! -f "$COPILOT_AUTH_FILE" ]; then
     fi
     exit 1
 fi
-# Check the sign-in here, as the proxy checks it, before Docker can start: in
-# Docker the proxy runs as root, which the owner check exempts, and it cannot
-# restrict a file that Compose mounts read-only.
-if ! node --input-type=module -e '
-    import { pathToFileURL } from "node:url";
-    const { readAuthToken } = await import(pathToFileURL(process.argv[1]));
-    await readAuthToken(process.argv[2]).catch((error) => {
-        console.error(`✗ ${error.message}`);
-        process.exit(1);
-    });
-' "$SCRIPT_DIR/credentials.mjs" "$COPILOT_AUTH_FILE"; then
-    exit 1
-fi
+# In Docker the proxy runs as root, which the owner check exempts, and it
+# cannot restrict a file that Compose mounts read-only. So before Docker starts
+# or restarts it, check the sign-in here as the proxy would; a Node proxy, new
+# or reused, checks it itself.
+check_sign_in() {
+    node --input-type=module -e '
+        import { pathToFileURL } from "node:url";
+        const { readAuthToken } = await import(pathToFileURL(process.argv[1]));
+        await readAuthToken(process.argv[2]).catch((error) => {
+            console.error(`✗ ${error.message}`);
+            process.exit(1);
+        });
+    ' "$SCRIPT_DIR/credentials.mjs" "$COPILOT_AUTH_FILE" || exit 1
+}
 
 CLIENT_HOST="$HOST"
 case "$HOST" in
@@ -227,6 +228,7 @@ use_current_sign_in() {
         docker_recreate_command
         return 0
     fi
+    check_sign_in
     echo "It is, and it still reads the auth file from before a new sign-in replaced it; restarting it..."
     if (cd "$PROJECT_DIR" && docker compose restart proxy) && wait_ready; then
         if [ "$PROXY_AUTH" = other ]; then
@@ -322,6 +324,7 @@ else
                 const { misspelledSettings } = await import(pathToFileURL(process.argv[1]));
                 for (const warning of misspelledSettings()) console.error(warning);
             ' "$SCRIPT_DIR/config.mjs" || true
+            check_sign_in
             echo "Starting proxy via Docker..."
             if (cd "$PROJECT_DIR" && docker compose up -d --build --no-deps proxy); then
                 if wait_ready; then
