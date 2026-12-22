@@ -287,9 +287,11 @@ def load_state(directory, pair):
             or not isinstance(pending.get("fingerprint"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", pending["fingerprint"])
             # A first copy's approval mode and uncopied-mode marker, which older versions didn't write.
+            # The marker names the source, and comes only with the Manual a copy starts in instead.
             or ("mode" in pending and (not isinstance(pending["mode"], str) or pending["mode"] not in MODES))
             or ("mode_changes" in pending
-                and ("mode" not in pending or pending["mode_changes"] not in (["left"], ["right"])))
+                and (pending.get("mode") != "default"
+                     or pending["mode_changes"] != ["right" if pending["side"] == "left" else "left"]))
         ):
             raise ValueError("Invalid pending metadata publication")
     modes, changes = state.get("modes", {}), state.get("mode_changes", {})
@@ -392,19 +394,44 @@ def sync_history(config, dry_run=False, resolve=None):
                 root = left if pending["side"] == "left" else right
                 staging = root / pending["staging"]
                 old = {key: value for key, value in old.items() if key != "pending"}
+                # A first copy, into a side the session was never seen on, publishes an approval
+                # mode too; an update keeps the destination's own.
+                first_copy = not old.get("seen_" + pending["side"])
                 try:
                     staged_stat = staging.lstat()
                 except FileNotFoundError:
-                    # Renaming consumes the staged file, proving publication occurred.
+                    # Renaming consumes the staged file, so publication most likely occurred.
                     old.update(left=pending["fingerprint"], right=pending["fingerprint"],
                                seen_left=True, seen_right=True)
-                    adopt_copied_mode(state, name, pending)
+                    if first_copy:
+                        # Restoring the destination's folder from a backup removes the staged file
+                        # too, so the copy's mode becomes the baseline only while the destination
+                        # still shows the copy as published. Otherwise the sync can't tell what
+                        # happened, and holds both sides until they agree.
+                        published = (lrecords if pending["side"] == "left" else rrecords).get(name)
+                        if ("mode" in pending and published
+                                and not changed_since(published, pending["fingerprint"])
+                                and approval_mode(published[0]) == pending["mode"]):
+                            adopt_copied_mode(state, name, pending)
+                        else:
+                            state.setdefault("mode_changes", {})[name] = ["left", "right"]
+                            if name in (lpresent if pending["side"] == "left" else rpresent):
+                                # Its metadata is just as uncertain. The source then counts as changed,
+                                # so a destination that differs from the published copy, perhaps restored
+                                # with another title, is a conflict with backups, while one that still
+                                # matches it takes the source's later edits.
+                                old.pop("right" if pending["side"] == "left" else "left")
                 else:
                     if not stat.S_ISREG(staged_stat.st_mode):
                         raise ValueError("Unsafe staged metadata file")
                     if not writable[pending["side"]]:
                         result["deferred"] += 1
                         continue
+                    if first_copy and name in (lpresent if pending["side"] == "left" else rpresent):
+                        # The copy was never published, yet a record appeared there, for example
+                        # restored from a backup. With no mode both sides ever agreed on, both wait
+                        # until they agree; this is saved before the staged file is removed.
+                        state.setdefault("mode_changes", {})[name] = ["left", "right"]
                     if not dry_run:
                         state["sessions"][name] = old
                         atomic_write(directory / "state.json", encode(state))
