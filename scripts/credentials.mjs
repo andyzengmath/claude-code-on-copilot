@@ -67,6 +67,10 @@ function restrictAccess(target, info, data, handle) {
   return checked
 }
 
+// Where docker-compose.yml mounts the credential files in the container,
+// read-only, once the launcher has checked them on the host.
+const dockerMounts = new Set(["/run/secrets/copilot-auth.json", "/run/secrets/copilot-proxy-key.json"])
+
 // Restricts the file open as `handle`, the one that was read, even if another
 // file has replaced it at the path. Returns true if it restricted the file.
 async function restrictMode(handle, target, mode) {
@@ -77,11 +81,11 @@ async function restrictMode(handle, target, mode) {
     console.warn(`Warning: restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
     return true
   } catch (error) {
-    // Docker's credential mounts, read-only under /run/secrets, can only be
-    // fixed at their source, which the launcher checks on the host before
-    // Docker starts or restarts; Docker Desktop shows a file mounted from
-    // Windows as mode 0777. Any other file that can't be restricted is reported.
-    if (error.code === "EROFS" && target.startsWith("/run/secrets/")) return
+    // Docker's two credential mounts can only be fixed at their source, which
+    // the launcher checks on the host before Docker starts or restarts; Docker
+    // Desktop shows a file mounted from Windows as mode 0777. Any other file,
+    // even under /run/secrets, that can't be restricted is reported.
+    if (error.code === "EROFS" && dockerMounts.has(target)) return
     const remedy = error.code === "EROFS" ? "It is on a read-only filesystem: restrict it where it is stored." : "Run: chmod 600 on that file."
     console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). ${remedy}`)
   }
