@@ -428,6 +428,27 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(json.loads(self.file(self.right).read_text()),
                          {**json.loads(target), "permissionMode": "plan"})
 
+    def test_a_first_copy_interrupted_before_the_state_is_saved_keeps_its_mode_as_the_baseline(self):
+        # (side the user changes after the interrupted copy, the mode chosen there, both modes afterwards)
+        for directory, mode, expected in [
+            # Gateway set to Manual follows the session to subscription.
+            (self.right, "default", ["default", "default"]),
+            # And so does subscription set to Plan, the other way.
+            (self.left, "plan", ["plan", "plan"]),
+        ]:
+            with self.subTest(mode=mode):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                self.write(self.left)
+                # The run stops once it has published the copy, in Auto, before its final save.
+                self.interrupt(lambda file: file.name == "state.json" and self.file(self.right).exists())
+                self.assertEqual(self.modes(), ["auto", "auto"])
+                self.set_mode(directory, mode)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
+                self.assertEqual(self.modes(), expected)
+
     def test_a_mode_write_interrupted_before_the_state_is_saved_is_not_made_again(self):
         state_file = self.root / "sync state" / "state.json"
         # (modes the user sets next, both modes after the next run)

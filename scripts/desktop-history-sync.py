@@ -475,6 +475,12 @@ def sync_history(config, dry_run=False, resolve=None):
                 }
                 staging = target_dir / pending["staging"]
                 observed["pending"] = pending
+                if not target:
+                    # A new copy also publishes the approval mode it starts in, so the journal saves
+                    # that as the baseline: otherwise a run that stops before its final save leaves
+                    # the next one assuming Manual, as for copies made by earlier versions.
+                    state.setdefault("modes", {})[name] = merged["permissionMode"]
+                    state.setdefault("mode_changes", {}).pop(name, None)
                 try:
                     atomic_write(staging, encode(merged))
                     atomic_write(directory / "state.json", encode(state))
