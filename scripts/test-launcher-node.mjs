@@ -62,6 +62,27 @@ test("under npx, the package command's launch runs no program from a project's n
   assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
 })
 
+// An empty or relative PATH entry names a folder in the current one, a project's.
+test("under npx, the package command's launch runs no program from a folder that PATH names relative to the project", options, async (t) => {
+  const { env, directory } = await setup(t, await availablePort())
+  const project = join(directory, "project")
+  env.TEST_PLANTED = join(directory, "planted.log")
+  for (const folder of [project, join(project, "tools")]) {
+    await mkdir(folder, { recursive: true })
+    for (const name of ["bash", "claude", "docker", "node"]) {
+      await writeFile(join(folder, name), `#!/bin/sh\necho ${name} >> "$TEST_PLANTED"\nexit 1\n`, { mode: 0o755 })
+    }
+  }
+  // Windows names the variable Path.
+  const path = ["tools", "", env.PATH].join(delimiter)
+  delete env.PATH
+  Object.assign(env, { [process.platform === "win32" ? "Path" : "PATH"]: path, npm_lifecycle_event: "npx" })
+  const result = await launch(t, env, [], { cli: true, cwd: project })
+  assert.equal(existsSync(env.TEST_PLANTED), false, existsSync(env.TEST_PLANTED) ? await readFile(env.TEST_PLANTED, "utf8") : "")
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
 test("without a sign-in, the package command's launch names the package command's sign-in", options, async (t) => {
   const { env } = await setup(t, await availablePort())
   await rm(env.COPILOT_AUTH_FILE)
