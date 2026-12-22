@@ -296,6 +296,21 @@ class HistorySyncTests(unittest.TestCase):
         sync.sync_history(self.config, resolve={self.file(self.left).name: "left"})
         self.assertEqual(self.modes(), ["default", "plan"])
 
+    def test_a_malformed_approval_mode_is_left_alone(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        # Desktop writes strings; a list or an object must not stop the sync.
+        self.set_mode(self.left, {"mode": "plan"})
+        synced = self.session
+        self.session = str(uuid.uuid4())
+        self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+        self.transcript(self.session)
+        self.write(self.left, permissionMode=["plan"])
+        self.assertEqual(sync.sync_history(self.config)["copied"], 1)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["permissionMode"], "default")
+        self.session = synced
+        self.assertEqual(self.modes(), [{"mode": "plan"}, "auto"])
+
     def test_preserves_nested_sessions_forks_and_delivered_communications(self):
         child, grandchild, fork, earlier = [str(uuid.uuid4()) for _ in range(4)]
         message = str(uuid.uuid4())

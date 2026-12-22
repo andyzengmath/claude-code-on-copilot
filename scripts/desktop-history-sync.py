@@ -311,6 +311,12 @@ def backup(directory, name, side, raw):
             candidate.unlink()
 
 
+def approval_mode(record):
+    # Desktop writes a string; anything else is left alone, like an unknown mode.
+    mode = record.get("permissionMode")
+    return mode if isinstance(mode, str) else None
+
+
 def sync_history(config, dry_run=False, resolve=None):
     left = validate_namespace(config["left"])
     right = validate_namespace(config["right"])
@@ -426,7 +432,7 @@ def sync_history(config, dry_run=False, resolve=None):
             if not dry_run:
                 if target:
                     backup(directory, name, target_side, target[3])
-                mode = source[0].get("permissionMode")
+                mode = approval_mode(source[0])
                 merged = {key: value for key, value in target[0].items() if key not in FIELDS} if target else {
                     "permissionMode": mode if mode in MODES else "default",
                 }
@@ -517,7 +523,7 @@ def sync_modes(state, roots, writable, directory, result, dry_run):
             continue
         if not all(isinstance(record, dict) for record in records.values()):
             continue
-        current = {side: record.get("permissionMode") for side, record in records.items()}
+        current = {side: approval_mode(record) for side, record in records.items()}
         if current["left"] == current["right"] and current["left"] in MODES:
             modes[name] = current["left"]
             changes.pop(name, None)
