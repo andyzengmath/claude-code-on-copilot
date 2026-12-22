@@ -1287,9 +1287,19 @@ class HistorySyncTests(unittest.TestCase):
                 self.write(target, permissionMode=restored, title=title)
                 self.set_mode(source, chosen)
                 preview = sync.sync_history(self.config, dry_run=True)
-                self.assertEqual(sync.sync_history(self.config), preview)
+                result = sync.sync_history(self.config)
+                self.assertEqual(result, preview)
                 self.assertEqual(json.loads(self.file(source).read_text())["permissionMode"], chosen)
                 self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], restored)
+                # With another title, the two records are a conflict, kept with backups, rather than
+                # the restored one replacing the session's.
+                other = title != "Original conversation"
+                state = json.loads((self.root / "sync state" / "state.json").read_text())
+                self.assertEqual(bool(state["sessions"][self.file(source).name].get("conflict")), other)
+                self.assertEqual([json.loads(self.file(d).read_text())["title"] for d in (source, target)],
+                                 ["Original conversation", title])
+                backups = self.root / "sync state" / "backups" / ("local_" + self.session)
+                self.assertEqual(len(list(backups.glob("*conflict*.json"))), 2 * int(other))
 
     def test_an_abandoned_first_copy_is_held_even_if_the_run_stops_after_removing_it(self):
         self.write(self.left, permissionMode="plan")

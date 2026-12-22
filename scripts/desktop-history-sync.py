@@ -415,6 +415,11 @@ def sync_history(config, dry_run=False, resolve=None):
                             adopt_copied_mode(state, name, pending)
                         else:
                             state.setdefault("mode_changes", {})[name] = ["left", "right"]
+                            if name in (lpresent if pending["side"] == "left" else rpresent):
+                                # Its metadata is just as uncertain, so the two records compare as if
+                                # never synced: records that differ are a conflict, with backups.
+                                old.pop("left")
+                                old.pop("right")
                 else:
                     if not stat.S_ISREG(staged_stat.st_mode):
                         raise ValueError("Unsafe staged metadata file")
