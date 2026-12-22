@@ -19,8 +19,9 @@ import { BUILD } from "./version.mjs"
 // `reads`: "current", or "old" until a fake restart; `container`: whether
 // Compose lists this project's container; `mounts`: the auth file it mounts;
 // `restart`: "ok", "fail", "gone" (the proxy stops), "stale" (it succeeds,
-// but the proxy still reads the old sign-in), or "late" (it reports a
-// failure, but the proxy reads the current sign-in by then).
+// but the proxy still reads the old sign-in), "late" (it reports a failure,
+// but the proxy reads the current sign-in by then), or "unproven" and
+// "unproven-fail" (it succeeds or fails, and the proxy then proves no sign-in).
 async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok", prepare }) {
   const key = "launcher-fixture-key"
   let env
@@ -39,7 +40,8 @@ async function reuseProvingProxy(t, { reads, container = true, mounts, restart =
     res.end(JSON.stringify(nonce ? {
       status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build: BUILD,
       key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
-      auth_proof: createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex"),
+      auth_proof: existsSync(env.TEST_UNPROVEN) ? undefined
+        : createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex"),
     } : {}))
   })
   server.listen(0, "127.0.0.1")
@@ -54,6 +56,7 @@ async function reuseProvingProxy(t, { reads, container = true, mounts, restart =
     TEST_DOCKER_PS: container ? "fixture-container" : "",
     TEST_DOCKER_RESTART: restart,
     TEST_RESTARTED: join(fixtures.directory, "restarted"),
+    TEST_UNPROVEN: join(fixtures.directory, "unproven"),
     TEST_STOP_URL: `http://127.0.0.1:${port}/fixture-stop`,
   })
   await writeFile(env.TEST_DOCKER_INSPECT, JSON.stringify([{
@@ -70,6 +73,8 @@ case "$1 $2" in
     if [[ "$TEST_DOCKER_RESTART" == ok ]]; then : > "$TEST_RESTARTED"; exit 0; fi
     if [[ "$TEST_DOCKER_RESTART" == late ]]; then : > "$TEST_RESTARTED"; exit 1; fi
     if [[ "$TEST_DOCKER_RESTART" == stale ]]; then exit 0; fi
+    if [[ "$TEST_DOCKER_RESTART" == unproven ]]; then : > "$TEST_UNPROVEN"; exit 0; fi
+    if [[ "$TEST_DOCKER_RESTART" == unproven-fail ]]; then : > "$TEST_UNPROVEN"; exit 1; fi
     if [[ "$TEST_DOCKER_RESTART" == gone ]]; then "$TEST_REAL_NODE" -e 'fetch(process.argv[1]).catch(() => {})' "$TEST_STOP_URL"; fi
     exit 1 ;;
   *) exit 1 ;;
@@ -173,6 +178,19 @@ for (const [restart, stale] of [
   })
 }
 
+// Once the proxy proved another sign-in, a proxy that proves none, as when the
+// launcher can't read the auth file any more, may still read the other.
+for (const restart of ["unproven", "unproven-fail"]) {
+  test(`launcher stops when this project's Docker proxy proved another sign-in and proves none after ${restart === "unproven" ? "its restart" : "a failed restart"}`, options, async (t) => {
+    const { result, ran, env } = await reuseProvingProxy(t, { reads: "old", restart })
+    assert.equal(result.code, 1)
+    assert.ok(ran("compose restart proxy"))
+    assert.match(result.stderr, /^✗ The launcher can't confirm that the Docker proxy now reads the sign-in in .+: it can't read that file, or the proxy doesn't say which sign-in it reads\.\n {2}Check that you can read that file, or recreate the proxy, then run the launcher again:\n {4}Docker: /m)
+    assert.doesNotMatch(result.stdout, /✓ The Docker proxy reads the current sign-in/)
+    assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+  })
+}
+
 test("launcher stops, and points to the container's log, when the Docker proxy is gone after its restart", options, async (t) => {
   const { result, ran, env } = await reuseProvingProxy(t, { reads: "old", restart: "gone" })
   assert.equal(result.code, 1)
@@ -189,6 +207,29 @@ test("launcher checks the sign-in file before it restarts the Docker proxy", opt
   assert.equal(result.code, 1)
   assert.match(result.stderr, /^✗ Invalid authentication credential file: /m)
   assert.equal(ran("compose restart proxy"), false)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
+// The proxy that answers once a start is ready can read another sign-in, such
+// as one that took the port first. Here docker compose up starts the real proxy,
+// with the launcher's key, but reading another sign-in.
+test("launcher stops, without starting Claude Code, when the proxy it starts via Docker proves another sign-in", options, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  env.TEST_PROXY_AUTH_FILE = join(directory, "another-auth.json")
+  await savePrivateJson(env.TEST_PROXY_AUTH_FILE, { access_token: "another-fixture-token" })
+  env.TEST_PROXY_SCRIPT = join(root, "scripts", "proxy.mjs")
+  await writeFile(join(directory, "docker"), `#!/bin/bash
+if [[ "$1" == info || ( "$1" == compose && "$2" == version ) ]]; then exit 0; fi
+if [[ "$1" == compose && "$2" == up ]]; then
+  "$TEST_REAL_NODE" --import "$TEST_PROXY_HOOK" "$TEST_PROXY_SCRIPT" < /dev/null > /dev/null 2>&1 &
+  exit 0
+fi
+exit 1
+`, { mode: 0o755 })
+  const result = await launch(t, env)
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, new RegExp(`^✗ The proxy on port ${port} reads another sign-in, and it isn't this project's Docker container`, "m"))
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 

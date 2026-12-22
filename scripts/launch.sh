@@ -247,12 +247,18 @@ use_current_sign_in() {
         echo "✗ The Docker proxy did not become ready after its restart. See: docker compose logs proxy, in $(shown "$PROJECT_DIR")" >&2
         exit 1
     fi
-    if [ "$PROXY_AUTH" != other ]; then
+    # It proved another sign-in, so only proof of this one will do now.
+    if [ "$PROXY_AUTH" = same ]; then
         echo "✓ The Docker proxy reads the current sign-in"
         return 0
     fi
-    echo "$stale" >&2
-    echo "  Recreate it, then run the launcher again:" >&2
+    if [ "$PROXY_AUTH" = other ]; then
+        echo "$stale" >&2
+        echo "  Recreate it, then run the launcher again:" >&2
+    else
+        echo "✗ The launcher can't confirm that the Docker proxy now reads the sign-in in $file: it can't read that file, or the proxy doesn't say which sign-in it reads." >&2
+        echo "  Check that you can read that file, or recreate the proxy, then run the launcher again:" >&2
+    fi
     docker_recreate_command
     exit 1
 }
@@ -342,6 +348,9 @@ else
             if (cd "$PROJECT_DIR" && docker compose up -d --build --no-deps proxy); then
                 if wait_ready; then
                     DOCKER_READY=true
+                    # As with a proxy it reuses: the one that answers can read another
+                    # sign-in, such as a proxy that took the port first.
+                    if [ "$PROXY_AUTH" = other ]; then use_current_sign_in; fi
                     echo "✓ Proxy running in Docker"
                 else
                     echo "✗ Docker proxy did not become ready within 30 seconds." >&2
@@ -406,6 +415,12 @@ else
             # What the proxy logged during this attempt says why.
             tail -c "+$((LOG_START + 1))" "$PROXY_LOG" | tail -n 20 >&2 || true
             echo "  Its log: $LOG_SHOWN" >&2
+            exit 1
+        fi
+        # The proxy it started answers with another sign-in, for example because the
+        # auth file changed while it started: stop it rather than use another account.
+        if [ "$PROXY_AUTH" = other ]; then
+            echo "✗ The proxy that the launcher started on port $PORT doesn't read the sign-in in $(shown "$COPILOT_AUTH_FILE"), so the launcher stops it rather than start Claude Code with another account. Run the launcher again." >&2
             exit 1
         fi
         # Startup warnings, such as a misspelled setting, are for the user, not only for the log.

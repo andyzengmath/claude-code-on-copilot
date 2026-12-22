@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import childProcess from "node:child_process"
-import fsPromises, { readFile, writeFile, readdir, rename, rm, stat, chmod, mkdir } from "node:fs/promises"
+import fsPromises, { readFile, writeFile, readdir, link, rename, rm, stat, chmod, mkdir } from "node:fs/promises"
 import { syncBuiltinESMExports } from "node:module"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -80,6 +80,45 @@ test("a credential file other users can change is restricted with a warning that
   assert.match(warn.mock.calls[0].arguments[0], /^Warning: restricted .+; other users could have changed it\.$/)
 })
 
+// Another file can replace the one that was read before the check restricts it.
+test("a credential file is restricted through the handle it was read with, not a file that replaced it since", {
+  skip: process.platform === "win32" && "POSIX permissions only",
+}, async (t) => {
+  const { readAuthToken } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
+  await chmod(filePath, 0o644)
+  // Another name for the file that is read, which stays once it is replaced.
+  const read = join(dir, "read.json")
+  await link(filePath, read)
+  const replacement = join(dir, "replacement.json")
+  await writeFile(replacement, JSON.stringify({ access_token: OTHER_TOKEN }))
+  await chmod(replacement, 0o644)
+  const originalOpen = fsPromises.open
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const handle = await originalOpen(file, ...options)
+    if (file === filePath) {
+      const readData = handle.readFile.bind(handle)
+      handle.readFile = async (...args) => {
+        const data = await readData(...args)
+        await rename(replacement, filePath)
+        return data
+      }
+    }
+    return handle
+  })
+  syncBuiltinESMExports()
+  t.mock.method(console, "warn", () => {})
+  try {
+    assert.equal(await readAuthToken(filePath), TOKEN)
+  } finally {
+    interceptedOpen.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal((await stat(read)).mode & 0o777, 0o600)
+  assert.equal((await stat(filePath)).mode & 0o777, 0o644)
+})
+
 // The proxy reads the sign-in for each request, and a new sign-in or a copy can
 // replace the file, or its permissions can change, while the proxy runs.
 test("a credential file is checked again when it is replaced or its permissions change", async (t) => {
@@ -130,9 +169,17 @@ test("an unchanged credential file is checked once, not on every read", async (t
   } else {
     await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
     await chmod(filePath, 0o644)
-    const intercepted = t.mock.method(fsPromises, "chmod", async () => {
-      checks++
-      throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" })
+    // Counts attempts to restrict it through the handle that read it, which fail.
+    const { open } = fsPromises
+    const intercepted = t.mock.method(fsPromises, "open", async (file, ...options) => {
+      const handle = await open(file, ...options)
+      if (file === filePath) {
+        handle.chmod = async () => {
+          checks++
+          throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" })
+        }
+      }
+      return handle
     })
     restore = () => intercepted.mock.restore()
   }
@@ -196,16 +243,18 @@ test("a credential file another user owns is refused, unless root owns it or rea
 })
 
 // A proxy running as root restricts a credential file like any other. In Docker
-// it can't, as the files are read-only mounts, which Docker Desktop shows as
-// mode 0777, owned by root, whatever their permissions on Windows; there the
-// launcher checks them on the host, and a warning would be a false alarm.
-test("a proxy that runs as root restricts a credential file, but says nothing about one on a read-only mount, as in Docker", {
+// it can't: Compose mounts the files read-only under /run/secrets, which Docker
+// Desktop shows as mode 0777, owned by root, whatever their permissions on
+// Windows, and the launcher checks them on the host. Any other read-only file
+// that other users can access is reported, once.
+test("a proxy that runs as root restricts a credential file, and says nothing only about Docker's read-only mounts", {
   skip: process.platform === "win32" && "POSIX permissions only",
 }, async (t) => {
   const { readAuthToken } = await credentials()
   const { dir, filePath } = await fixture(t)
-  const mounted = join(dir, "mounted.json")
-  for (const file of [filePath, mounted]) {
+  const mounted = "/run/secrets/copilot-auth.json"
+  const readOnly = join(dir, "read-only.json")
+  for (const file of [filePath, readOnly]) {
     await writeFile(file, JSON.stringify({ access_token: TOKEN }))
     await chmod(file, 0o644)
   }
@@ -215,28 +264,33 @@ test("a proxy that runs as root restricts a credential file, but says nothing ab
   assert.equal((await stat(filePath)).mode & 0o777, 0o600)
   assert.equal(warn.mock.callCount(), 1)
   assert.match(warn.mock.calls[0].arguments[0], /^Warning: restricted /)
+  // The mount, as the container sees it, and a file on another read-only filesystem.
   const originalOpen = fsPromises.open
-  const originalChmod = fsPromises.chmod
+  let attempts = 0
   const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
-    const handle = await originalOpen(file, ...options)
-    if (file === mounted) {
+    const handle = await originalOpen(file === mounted ? readOnly : file, ...options)
+    if (file === mounted || file === readOnly) {
       const realStat = handle.stat.bind(handle)
       handle.stat = async (...args) => Object.assign(await realStat(...args), { mode: 0o100777, uid: 0, gid: 0 })
+      handle.chmod = async () => {
+        attempts++
+        throw Object.assign(new Error("Read-only file system"), { code: "EROFS" })
+      }
     }
     return handle
   })
-  const interceptedChmod = t.mock.method(fsPromises, "chmod", async (file, ...options) => file === mounted
-    ? Promise.reject(Object.assign(new Error("Read-only file system"), { code: "EROFS" })) : originalChmod(file, ...options))
   syncBuiltinESMExports()
   try {
     assert.equal(await readAuthToken(mounted), TOKEN)
+    assert.equal(warn.mock.callCount(), 1)
+    for (let read = 0; read < 2; read++) assert.equal(await readAuthToken(readOnly), TOKEN)
   } finally {
     interceptedOpen.mock.restore()
-    interceptedChmod.mock.restore()
     syncBuiltinESMExports()
   }
-  assert.equal(interceptedChmod.mock.callCount(), 1)
-  assert.equal(warn.mock.callCount(), 1)
+  assert.equal(attempts, 2)
+  assert.equal(warn.mock.callCount(), 2)
+  assert.match(warn.mock.calls[1].arguments[0], /^Warning: other users can change \S+read-only\.json, and it could not be restricted \(EROFS\)\. It is on a read-only filesystem: restrict it where it is stored\.$/)
 })
 
 test("private JSON replacement is complete and leaves directory permissions and unrelated files intact", async (t) => {
