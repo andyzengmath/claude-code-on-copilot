@@ -160,6 +160,10 @@ warn_if_other_build() {
     echo "  A proxy keeps running the code it started with. To use this version, restart it:" >&2
     printf '    Docker:  COPILOT_AUTH_FILE=%q COPILOT_PROXY_KEY_FILE=%q COPILOT_PROXY_PORT=%q \\\n' \
         "$COPILOT_AUTH_FILE" "$COPILOT_PROXY_KEY_FILE" "$PORT" >&2
+    # Compose passes the package command's sign-in to the proxy, which names it in errors.
+    if [ -n "${COPILOT_SIGN_IN_COMMAND:-}" ]; then
+        printf '               COPILOT_SIGN_IN_COMMAND=%q \\\n' "$COPILOT_SIGN_IN_COMMAND" >&2
+    fi
     printf '               docker compose -f %q up -d --build --force-recreate --no-deps proxy\n' "$PROJECT_DIR/docker-compose.yml" >&2
     echo "    Node:    stop the node process that serves port $PORT, then run this launcher again" >&2
 }

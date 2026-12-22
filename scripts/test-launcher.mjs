@@ -192,6 +192,9 @@ for (const build of ["0123456789ab", undefined]) {
     t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) })
     const port = server.address().port
     const { env } = await setup(t, port, key)
+    // The package command passes its sign-in command, which a recreated container must keep.
+    const signIn = build ? "npx github:fixture/claude-code-on-copilot#main auth" : undefined
+    if (signIn) env.COPILOT_SIGN_IN_COMMAND = signIn
     const result = await launch(t, env)
     assert.equal(result.code, 0, result.stderr)
     assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
@@ -199,6 +202,13 @@ for (const build of ["0123456789ab", undefined]) {
       ? new RegExp(`Warning: the proxy on port ${port} runs build ${build}, not this launcher's build [0-9a-f]{12}\\.`)
       : new RegExp(`Warning: the proxy on port ${port} reports no build, so it is older than this launcher \\(build [0-9a-f]{12}\\)\\.`))
     assert.match(result.stderr, /docker compose -f \S*docker-compose\.yml up -d --build --force-recreate --no-deps proxy/)
+    const assignment = result.stderr.match(/^ +COPILOT_SIGN_IN_COMMAND=(.+) \\$/m)?.[1]
+    if (signIn) {
+      assert.ok(assignment, result.stderr)
+      assert.equal(spawnSync(bash, ["-c", `value=${assignment}; printf %s "$value"`], { encoding: "utf8" }).stdout, signIn)
+    } else {
+      assert.equal(assignment, undefined, result.stderr)
+    }
     assert.match(result.stderr, new RegExp(`stop the node process that serves port ${port}, then run this launcher again`))
     assert.equal(result.stderr.includes(key), false)
   })
