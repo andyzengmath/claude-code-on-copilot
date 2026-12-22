@@ -476,6 +476,25 @@ test("under npx, the package command fails clearly when PATH lists no folder but
   assert.match(failure.stderr, /^Launch failed: PATH lists no folder once npx's node_modules\/\.bin folders and empty or relative entries are left out/m)
 })
 
+// On macOS and Linux, programs read PATH by that name only, and with an empty
+// one, Node.js runs a program from the current folder, here a project's bash.
+test("under npx, the package command checks PATH itself, not another spelling, on macOS and Linux", {
+  skip: process.platform === "win32" && "Windows passes one spelling of PATH", timeout: 60000,
+}, async (t) => {
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "the launcher ran"\n')
+  const project = await mkdtemp(join(tmpdir(), "copilot-project-"))
+  t.after(() => rm(project, { recursive: true, force: true }))
+  await writeFile(join(project, "bash"), "#!/bin/sh\necho \"the project's bash ran\"\n", { mode: 0o755 })
+  const env = Object.fromEntries(Object.entries(await environment(t)).filter(([name]) => !/^path$/i.test(name)))
+  const failure = await exec(process.execPath, [cli, "launch"], {
+    cwd: project, env: { ...env, npm_lifecycle_event: "npx", PATH: "", Path: "/opt/bin" }, timeout: 30000,
+  }).then(({ stdout }) => assert.fail(`launch succeeded: ${stdout}`), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.equal(failure.stdout, "")
+  assert.match(failure.stderr, /^Launch failed: PATH lists no folder once npx's node_modules\/\.bin folders and empty or relative entries are left out/m)
+})
+
 test("the package command's launch exits with the launcher's exit code", {
   skip: process.platform === "win32" && !gitBin && "Git Bash is not installed", timeout: 60000,
 }, async (t) => {
