@@ -299,12 +299,17 @@ else
         # The proxy outlives the launcher and serves other sessions, so it logs
         # to a file. In this terminal, its lines would land in Claude Code's
         # screen, and a command capturing the launcher's output would wait for it.
+        # The XDG spec says to ignore a relative XDG_STATE_HOME.
         if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] && [ -n "${LOCALAPPDATA:-}" ]; then
-            LOG_DIR="$(cygpath -u "$LOCALAPPDATA")/claude-code-copilot"
+            LOG_DIR="$(cygpath -u "$LOCALAPPDATA")/claude-code-on-copilot"
         else
-            LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-code-on-copilot"
+            case "${XDG_STATE_HOME:-}" in
+                /*) LOG_DIR="$XDG_STATE_HOME/claude-code-on-copilot" ;;
+                *) LOG_DIR="$HOME/.local/state/claude-code-on-copilot" ;;
+            esac
         fi
-        PROXY_LOG="$LOG_DIR/proxy.log"
+        # One file per port: proxies on other ports can run at the same time.
+        PROXY_LOG="$LOG_DIR/proxy-$PORT.log"
         # Private: the log names the models used and, with COPILOT_LOG_SEARCH_QUERIES=1, the searches.
         if ! (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG"); then
             echo "✗ Cannot create the proxy's log file $PROXY_LOG." >&2

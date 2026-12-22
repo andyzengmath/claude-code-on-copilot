@@ -7,7 +7,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile }
 import { createServer } from "node:http"
 import net from "node:net"
 import { tmpdir } from "node:os"
-import { delimiter, join, resolve } from "node:path"
+import { delimiter, dirname, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import test from "node:test"
 import { onlyAllows, savePrivateJson } from "./credentials.mjs"
@@ -325,8 +325,9 @@ test("launcher Node fallback stays available for other sessions after the initia
   assert.equal(response.status, 200)
 })
 
-function proxyLogFolder(env) {
-  return process.platform === "win32" ? join(env.LOCALAPPDATA, "claude-code-copilot") : join(env.XDG_STATE_HOME, "claude-code-on-copilot")
+// Where the launcher logs a proxy that it starts on `port`.
+function proxyLog(env, port) {
+  return join(process.platform === "win32" ? env.LOCALAPPDATA : env.XDG_STATE_HOME, "claude-code-on-copilot", `proxy-${port}.log`)
 }
 
 // In the launcher's terminal, the proxy's lines would land in Claude Code's
@@ -340,8 +341,8 @@ test("launcher Node fallback logs to a private file, so the launcher's output en
   const closed = await Promise.race([result.closed.then(() => true), new Promise((resolve) => { timer = setTimeout(resolve, 10000, false) })])
   clearTimeout(timer)
   assert.equal(closed, true, "the proxy kept the launcher's output open")
-  const folder = proxyLogFolder(env)
-  const log = join(folder, "proxy.log")
+  const log = proxyLog(env, port)
+  const folder = dirname(log)
   assert.match(await readFile(log, "utf8"), new RegExp(`listening on 127\\.0\\.0\\.1:${port}\\n`))
   assert.doesNotMatch(result.stdout + result.stderr, /listening on/)
   // Git Bash shows C:/..., which PowerShell reads too.
@@ -351,6 +352,21 @@ test("launcher Node fallback logs to a private file, so the launcher's output en
     assert.equal((await stat(log)).mode & 0o777, 0o600)
   }
   assert.equal((await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })).status, 200)
+})
+
+// The XDG spec says to ignore a relative XDG_STATE_HOME; the launcher runs from the checkout.
+test("launcher ignores a relative XDG_STATE_HOME for the proxy's log", {
+  ...options, skip: process.platform === "win32" ? "XDG_STATE_HOME applies outside Windows" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  const relative = `copilot-relative-state-${randomUUID()}`
+  t.after(() => rm(join(root, relative), { recursive: true, force: true }))
+  Object.assign(env, { XDG_STATE_HOME: relative, HOME: directory })
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(existsSync(join(root, relative)), false)
+  assert.match(await readFile(join(directory, ".local", "state", "claude-code-on-copilot", `proxy-${port}.log`), "utf8"), /listening on/)
 })
 
 // In Git Bash, $! is an MSYS PID, which means nothing to PowerShell.
@@ -371,16 +387,17 @@ test("launcher says how to stop the proxy it started, on Windows also by its Win
 })
 
 test("when the proxy it starts fails, the launcher shows what the proxy logged during that start", options, async (t) => {
-  const { env } = await setup(t, await availablePort())
-  const folder = proxyLogFolder(env)
-  await mkdir(folder, { recursive: true, mode: 0o700 })
-  await writeFile(join(folder, "proxy.log"), "an earlier proxy's line\n", { mode: 0o600 })
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const log = proxyLog(env, port)
+  await mkdir(dirname(log), { recursive: true, mode: 0o700 })
+  await writeFile(log, "an earlier proxy's line\n", { mode: 0o600 })
   env.TEST_PROXY_EXIT = "fixture proxy startup failure"
   const result = await launch(t, env)
   assert.equal(result.code, 1)
   assert.match(result.stderr, /✗ Proxy failed to start[^\n]*\nfixture proxy startup failure\n {2}Its log: /)
   assert.doesNotMatch(result.stderr, /an earlier proxy's line/)
-  assert.equal(await readFile(join(folder, "proxy.log"), "utf8"), "an earlier proxy's line\nfixture proxy startup failure\n")
+  assert.equal(await readFile(log, "utf8"), "an earlier proxy's line\nfixture proxy startup failure\n")
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 
