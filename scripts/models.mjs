@@ -38,10 +38,10 @@ export function isRoutable(model) {
 }
 
 // Copilot's adaptive-only models (catalog: adaptive_thinking with no manual
-// thinking budget, e.g. Opus 5.5 and Sonnet 5.5) reject a forced tool_choice
+// thinking budget, e.g. Opus and Sonnet 5.5 and 5.6) reject a forced tool_choice
 // ("type tool and any are not supported for this model") and thinking.type
 // "disabled" with HTTP 400 on both endpoints. Claude Code sends both whenever it
-// does not recognize the model ID as a 5.5 model, including for WebSearch's
+// does not recognize the model ID as a 5.5 or 5.6 model, including for WebSearch's
 // nested request. Downgrade the choice to auto and omit disabled thinking, which
 // matches what Claude Code itself sends for these models.
 //
