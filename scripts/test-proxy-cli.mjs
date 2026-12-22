@@ -26,7 +26,7 @@ const gitBin = process.platform === "win32" ? [process.env.ProgramFiles, process
 // OAuth app or a search provider, would change what the commands these tests
 // run do; tests set the ones they need.
 const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-  !/^(?:copilot_|web_search_|websearch_provider$|anthropic_|brave_api_key$|serper_api_key$|exa_api_key$|parallel_api_key$|node_options$|node_use_env_proxy$)/i.test(name)))
+  !/^(?:copilot_|web_search_|websearch_provider$|anthropic_|brave_api_key$|serper_api_key$|exa_api_key$|parallel_api_key$|bash_env$|env$|shellopts$|bashopts$|node_options$|node_use_env_proxy$)/i.test(name)))
 
 async function environment(t) {
   const directory = await mkdtemp(join(tmpdir(), "copilot-proxy-cli-"))
@@ -201,8 +201,9 @@ test("WEB_SEARCH_PROVIDER is read when WEBSEARCH_PROVIDER is not set, and errors
 test("Docker Compose gives the proxy the search provider that the proxy would read itself", { timeout: 120000 }, async (t) => {
   // Neither the developer's Compose settings nor a .env file may change the result.
   const env = Object.fromEntries(Object.entries(inherited).filter(([name]) => !/^compose_/i.test(name)))
-  if (await exec("docker", ["compose", "version"], { env, timeout: 30000 }).then(() => false, () => true)) {
-    t.skip("Docker Compose is not available")
+  const help = await exec("docker", ["compose", "config", "--help"], { env, timeout: 30000 }).then(({ stdout }) => stdout, () => "")
+  if (!help.includes("--format")) {
+    t.skip("Docker Compose with `config --format` is not available")
     return
   }
   const directory = await mkdtemp(join(tmpdir(), "copilot-compose-"))

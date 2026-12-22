@@ -362,7 +362,7 @@ npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --uninstall
 
 ## Choosing a model
 
-Claude Code 2.1.354 starts on **Claude Opus 5.6** by default. Its Claude API ID, `claude-opus-5-6`, normalizes to Copilot's `claude-opus-5.6` when your catalog offers it; if your catalog doesn't, choose Opus 5.5 with `/model claude-opus-5-5`. Claude Code versions before v2.1.280 don't support Opus 5.5 or 5.6; run `claude update` to upgrade.
+Claude Code 2.1.354 starts on **Claude Opus 5.6** by default. Its Claude API ID, `claude-opus-5-6`, normalizes to Copilot's `claude-opus-5.6` when your catalog offers it; if your catalog doesn't, choose Opus 5.5 with `/model claude-opus-5-5`. Claude Code versions before v2.1.280 don't support Opus 5.5, and Opus 5.6 needs a version that knows it, such as 2.1.354; run `claude update` to upgrade.
 
 These Claude models were in Copilot's catalog in December 2026. Your plan or organization may offer a different set.
 
@@ -450,7 +450,7 @@ By default the proxy uses Copilot's native Messages endpoint whenever the catalo
 
 Claude Code's auto mode can ask the API to run its permission classifier server-side. Copilot doesn't support that, so Claude Code shows a notice that the session isn't eligible and runs the classifier itself, sending those requests through the proxy as before. `scripts/launch.sh` sets `CLAUDE_CODE_AUTO_MODE_SERVER=0` to skip the notice; set it yourself when you start `claude` another way.
 
-This depends on a fallback that Claude Code plans to remove. The notice in Claude Code 2.1.328 says: "An upcoming release removes this fallback. In sessions like this one, each checked action will then be asked about or denied." Expect auto mode through the proxy to work that way after such a release. Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` only for sessions that use the proxy, as the launcher does for the Claude Code it starts. Don't set it in `~/.claude/settings.json`: there it also turns off the server-side check in sessions that use Anthropic directly.
+This depends on that fallback, which Claude Code calls its built-in safety check and may end. Claude Code 2.1.328 said an upcoming release would remove it, and Claude Code 2.1.354 says: "If that check has ended for your organization, you'll be asked to approve those actions instead." Expect auto mode through the proxy to work that way once it ends. Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` only for sessions that use the proxy, as the launcher does for the Claude Code it starts. Don't set it in `~/.claude/settings.json`: there it also turns off the server-side check in sessions that use Anthropic directly.
 
 ## Troubleshooting
 
