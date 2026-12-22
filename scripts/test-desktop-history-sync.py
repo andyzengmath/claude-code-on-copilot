@@ -89,6 +89,23 @@ class HistorySyncTests(unittest.TestCase):
         state = json.loads(state_file.read_text())
         state_file.write_text(json.dumps({"version": 1, "pair": state["pair"], "sessions": state["sessions"]}))
 
+    def interrupt(self, failing):
+        # Runs the sync and stops it at the first file write that failing(file) picks.
+        atomic_write = sync.atomic_write
+
+        def write(file, raw):
+            if failing(file):
+                raise OSError("Interrupted")
+            atomic_write(file, raw)
+
+        with mock.patch.object(sync, "atomic_write", side_effect=write):
+            with self.assertRaises(OSError):
+                sync.sync_history(self.config)
+
+    def interrupt_after_mode_write(self, mode):
+        # Stops the sync once it has set Gateway's mode to mode, before it saves the state.
+        self.interrupt(lambda file: file.name == "state.json" and self.modes()[1] == mode)
+
     @contextlib.contextmanager
     def active(self, profile):
         with (profile / "running-app.lock").open("rb") as file:
@@ -335,6 +352,20 @@ class HistorySyncTests(unittest.TestCase):
         sync.sync_history(self.config, resolve={self.file(self.left).name: "left"})
         self.assertEqual(self.modes(), ["default", "plan"])
 
+    def test_dry_run_counts_what_a_real_run_does_when_a_conflict_appears(self):
+        self.write(self.left, permissionMode="default")
+        sync.sync_history(self.config)
+        # A new metadata conflict, and an approval mode changed on one side only.
+        self.write(self.left, permissionMode="auto", title="Left edit", lastActivityAt=3000)
+        self.write(self.right, permissionMode="default", title="Right edit", lastActivityAt=3000)
+        directory = self.root / "sync state"
+        before = (directory / "state.json").read_bytes()
+        preview = sync.sync_history(self.config, dry_run=True)
+        self.assertEqual((directory / "state.json").read_bytes(), before)
+        self.assertEqual(list(directory.rglob("*conflict*.json")), [])
+        self.assertEqual(sync.sync_history(self.config), preview)
+        self.assertEqual((preview["conflicts"], preview["updated"]), (1, 0))
+
     def test_a_malformed_approval_mode_is_left_alone(self):
         self.write(self.left)
         sync.sync_history(self.config)
@@ -396,6 +427,124 @@ class HistorySyncTests(unittest.TestCase):
         # Only the mode changes; the source's own settings, such as its MCP servers, stay there.
         self.assertEqual(json.loads(self.file(self.right).read_text()),
                          {**json.loads(target), "permissionMode": "plan"})
+
+    def test_a_mode_write_interrupted_before_the_state_is_saved_is_not_made_again(self):
+        state_file = self.root / "sync state" / "state.json"
+        # (modes the user sets next, both modes after the next run)
+        for changes, expected in [
+            # Nothing changed, so the write is finished and its entry cleared.
+            ([], ["auto", "auto"]),
+            # Gateway set back to Manual on purpose stays in Manual.
+            ([(self.right, "default")], ["auto", "default"]),
+            # A later change on subscription still follows the session.
+            ([(self.left, "plan")], ["plan", "plan"]),
+            # Gateway set to another mode, and subscription back to Manual: both stay.
+            ([(self.right, "acceptEdits"), (self.left, "default")], ["default", "acceptEdits"]),
+        ]:
+            with self.subTest(then=[mode for _, mode in changes]):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                self.write(self.left, permissionMode="default")
+                sync.sync_history(self.config)
+                self.set_mode(self.left, "auto")
+                self.interrupt_after_mode_write("auto")
+                self.assertEqual(self.modes(), ["auto", "auto"])
+                for directory, mode in changes:
+                    self.set_mode(directory, mode)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
+                self.assertEqual(self.modes(), expected)
+                self.assertEqual(json.loads(state_file.read_text())["pending_modes"], {})
+
+    def test_a_mode_write_interrupted_before_it_is_made_is_retried_or_left_alone(self):
+        state_file = self.root / "sync state" / "state.json"
+        # (where the run stops, the mode the user then sets in Gateway, Gateway's mode after the next run)
+        for stage, chosen, expected in [
+            # Before it records the write, so the next run makes it.
+            ("state", None, "auto"),
+            # After it records the write, so Gateway's Manual could also be the user's choice
+            # since then: both modes stay until they agree.
+            ("record", None, "default"),
+            # And so does another mode the user sets in Gateway.
+            ("record", "plan", "plan"),
+        ]:
+            with self.subTest(stage=stage, chosen=chosen):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                self.write(self.left, permissionMode="default")
+                sync.sync_history(self.config)
+                self.set_mode(self.left, "auto")
+                failing = state_file if stage == "state" else self.file(self.right)
+                self.interrupt(lambda file: file == failing)
+                self.assertEqual(self.modes(), ["auto", "default"])
+                if chosen:
+                    self.set_mode(self.right, chosen)
+                sync.sync_history(self.config)
+                self.assertEqual(self.modes(), ["auto", expected])
+                self.assertEqual(json.loads(state_file.read_text())["pending_modes"], {})
+
+    def test_an_interrupted_mode_write_waits_while_a_record_cannot_be_read(self):
+        self.write(self.left, permissionMode="default")
+        sync.sync_history(self.config)
+        self.set_mode(self.left, "auto")
+        self.interrupt_after_mode_write("auto")
+        # For one run Gateway's record can't be read, for example while Desktop writes it;
+        # then the user sets Gateway back to Manual.
+        saved = self.file(self.right).read_bytes()
+        self.file(self.right).write_text("{broken")
+        sync.sync_history(self.config)
+        self.file(self.right).write_bytes(saved)
+        self.set_mode(self.right, "default")
+        sync.sync_history(self.config)
+        self.assertEqual(self.modes(), ["auto", "default"])
+
+    def test_a_mode_write_recorded_before_a_1_1_0_copy_ran_is_ignored(self):
+        state_file = self.root / "sync state" / "state.json"
+        # (the sides 1.1.0 last left as changed, subscription's mode, both modes afterwards)
+        for changed, subscription, expected in [
+            # 1.1.0 hasn't run since the user set Gateway to Manual, which follows the session.
+            (None, "auto", ["default", "default"]),
+            # It ran, but couldn't write to subscription, which was open.
+            (["right"], "auto", ["default", "default"]),
+            # The user also set subscription to Plan, so it found both sides changed.
+            (["left", "right"], "plan", ["plan", "default"]),
+        ]:
+            with self.subTest(changed=changed):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                self.write(self.left)
+                sync.sync_history(self.config)
+                # Subscription goes to Manual, and the run stops after setting Gateway to Manual too.
+                self.set_mode(self.left, "default")
+                self.interrupt_after_mode_write("default")
+                # A 1.1.0 copy, which keeps the entry without reading it, then found both in Manual,
+                # and carried subscription's return to Auto over to Gateway. Then the user set
+                # Gateway to Manual, and this version runs next.
+                self.set_mode(self.left, subscription)
+                self.set_mode(self.right, "default")
+                state = json.loads(state_file.read_text())
+                name = self.file(self.left).name
+                state["modes"][name] = "auto"
+                del state["mode_changes"][name]
+                if changed:
+                    state["mode_changes"][name] = changed
+                state_file.write_text(json.dumps(state))
+                sync.sync_history(self.config)
+                self.assertEqual(self.modes(), expected)
+                self.assertEqual(json.loads(state_file.read_text())["pending_modes"], {})
+
+    def test_a_pending_mode_write_is_dropped_with_its_excluded_session(self):
+        self.write(self.left, permissionMode="default")
+        sync.sync_history(self.config)
+        self.set_mode(self.left, "auto")
+        self.interrupt_after_mode_write("auto")
+        # Deleted in Gateway mode, the session is no longer synchronized.
+        self.file(self.right).unlink()
+        sync.sync_history(self.config)
+        self.assertEqual(json.loads((self.root / "sync state" / "state.json").read_text())["pending_modes"], {})
 
     def test_preserves_nested_sessions_forks_and_delivered_communications(self):
         child, grandchild, fork, earlier = [str(uuid.uuid4()) for _ in range(4)]
@@ -1076,7 +1225,9 @@ class HistorySyncTests(unittest.TestCase):
         state = json.loads(path.read_text())
         name = self.file(self.left).name
         for key, value in [("modes", {name: "bypassPermissions"}), ("mode_changes", {name: ["middle"]}),
-                           ("mode_changes", {name: "left"})]:
+                           ("mode_changes", {name: "left"}), ("pending_modes", {name: "right"}),
+                           ("pending_modes", {name: {"side": "middle", "to": "auto"}}),
+                           ("pending_modes", {name: {"side": "right", "to": "bypassPermissions"}})]:
             with self.subTest(key=key, value=value):
                 path.write_text(json.dumps({**state, key: value}))
                 with self.assertRaises(ValueError):
