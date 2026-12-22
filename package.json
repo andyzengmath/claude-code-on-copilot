@@ -33,7 +33,7 @@
     "proxy": "node scripts/proxy.mjs",
     "start": "bash scripts/launch.sh",
     "test:desktop-history": "python3 -B scripts/test-desktop-history-sync.py",
-    "test": "node --test --test-timeout=600000 scripts/test-auth.mjs scripts/test-chat.mjs scripts/test-streaming.mjs scripts/test-crash-safety.mjs scripts/test-runtime.mjs scripts/test-gateway.mjs scripts/test-search.mjs scripts/test-hosted-search.mjs scripts/test-search-providers.mjs scripts/test-proxy-cli.mjs scripts/test-claude-client.mjs scripts/test-launcher.mjs scripts/test-launcher-docker.mjs scripts/test-launcher-node.mjs"
+    "test": "node --test --test-timeout=600000 scripts/test-auth.mjs scripts/test-credentials.mjs scripts/test-chat.mjs scripts/test-streaming.mjs scripts/test-crash-safety.mjs scripts/test-runtime.mjs scripts/test-gateway.mjs scripts/test-search.mjs scripts/test-hosted-search.mjs scripts/test-search-providers.mjs scripts/test-proxy-cli.mjs scripts/test-claude-client.mjs scripts/test-launcher.mjs scripts/test-launcher-docker.mjs scripts/test-launcher-node.mjs"
   },
   "keywords": [
     "claude-code",
