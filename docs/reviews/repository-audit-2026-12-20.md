@@ -1,0 +1,83 @@
+# Audit: the whole repository at `a4ebbb2` (2026-12-20)
+
+Audited on 2026-12-20 at `a4ebbb2`, `main` after PR #18. The fixes are in PRs #21 to #28, #30 and #31, and release 1.1.0 (#32) pins the README's commands to its tag; PR #14's follow-ups on `main` had already fixed two of the findings. Before merging, every fix PR, and the maintainer's PR #20, was reviewed again with the code-review skill.
+
+## Method
+
+The audit ran ql-deep-review at its CRITICAL tier, as in the [first review](hosted-web-search-deep-review.md) and the [re-review](hosted-web-search-re-review.md). The risk score was about 87: the whole repository, with credential, authentication and release code, and 45 files changed since the re-review.
+
+- **Six reviewers, none of whom had seen the code before:**
+  - correctness
+  - security
+  - tests, with mutation testing
+  - architecture
+  - an adversarial critic of what users experience
+  - a second critic on a different model family, focused on protocol translation
+
+  A synthesizer then merged their reports.
+- **Leads.** Seven suspected problems were handed to the reviewers to confirm or refute:
+  - the OAuth app sign-in uses;
+  - the command name the CLI printed under npx;
+  - a slow package test;
+  - launcher failures reported on a Mac;
+  - failure logs that said nothing useful;
+  - the history sync's reach for npx users;
+  - how connection renewal detects Node's own dispatcher.
+- **Evidence checks.**
+  - Every finding cites a file, a line range and an evidence type. None cites a file, line or symbol that doesn't exist at the audited commit, and none was suppressed.
+  - The main reviewer reproduced the disputed findings:
+    - five runtime probes through the gateway fixture;
+    - live Copilot probes of tool calls without arguments and of replayed search history;
+    - a GNU bash 3.2.57 build, to test the macOS launcher claim.
+- **Review before merge.** Each fix PR got a second review with the code-review skill (severity-labelled findings, mutation runs). Its findings were fixed on the same branch before the merge.
+
+## Verdict
+
+**Before fixes: REQUEST_CHANGES.** 51 raw findings merged into 39 issues. One of them, the only high-severity finding (I-1), was refuted at runtime, which left 38: 10 medium, 26 low and 2 informational. None was critical.
+
+**I-1, refuted:** the claim was that `launch.sh` exits on Apple's bash 3.2 when Claude Code gets no arguments, because of `"$@"` under `set -u`. Both a GNU bash 3.2.57 build and the new `macos` CI job (Apple's `/bin/bash` 3.2.57) pass every launcher test. An empty `"$@"` expands cleanly there; only an empty array aborts. The eight launcher failures seen on the maintainer's Mac come from that machine's environment.
+
+**After fixes:** all 38 issues are fixed, or deliberately scoped as listed below.
+
+## Issues and fixes
+
+| Area | Issues | Fix |
+|---|---|---|
+| CI and tests | I-4 no macOS job, history-sync tests never run; I-5 slow package test; I-28 actions not pinned | #21 |
+| macOS history sync | I-29 not reachable through npx; I-30 untested data-safety guards; I-31 interpreter path pinned to a version | #22 |
+| Chat transport | I-36 tool calls without arguments handled two ways; I-37 replayed search history rejected; I-38 matched stop sequence reported as a normal finish; I-39 quadratic SSE decoding | #23 |
+| Error mapping | I-32 catalog failures lost retry headers; I-33 unreadable error bodies became 502; I-34 search's in-stream errors became 502; I-35 queued hosted searches ignored a pause | #24 |
+| Connection renewal | I-17 renewal untested through the proxy; I-18 renewal skipped silently with a proxy agent; I-22 GitHub search timeouts didn't renew. I-19, I-20 and I-21 were fixed by #14's follow-ups. | #25 |
+| Security and release | I-23 borrowed OAuth app not disclosed; I-24 and I-27 releases from a working tree, `npx github:` runs the tip of `main`; I-26 credential files trusted whoever owns them; I-28 base image not pinned | #26; #32 pins the README's commands to the release tag |
+| Logs and versions | I-14 failure logs without cause or request ID; I-15 stale proxies reused silently; I-16 misspelled settings ignored | #27 |
+| CLI, npx and docs | I-7 wrong command names under npx; I-8 npx's prompt captured into the key; I-9 no way to switch accounts; I-10 untested CLI behavior; I-11 Git not listed; I-12 `/setup-copilot` unloadable; I-13 wrong container name; I-25 `bash.exe` from the current folder | #28 |
+| Launcher | I-2 proxy output in Claude Code's screen; I-3 wrong PID in the Windows stop hint | #30 |
+| Test speed | I-6 two long sequential test files on Windows | #31 |
+
+## Found during the reviews before merge
+
+- **#24:** a reused catalog failure repeated Copilot's original `retry-after` instead of the time left. A `retry-after: 0` turned the failure cache off.
+- **#26:**
+  - **Windows alias:** some Windows accounts appear in a file's permissions under an alias, so private files looked shared and were rewritten on every start.
+  - **App override:** `COPILOT_OAUTH_CLIENT_ID` was ignored with a saved sign-in.
+  - **Release workflow:** the tagged commit's own workflow could drop the release check, and intermediate commits of merged branches passed it. Publishing now needs an approved `npm` deployment, only admins can create `v*` tags, and the check accepts only commits `main` pointed to.
+- **#27:**
+  - **Crash at startup:** an Emacs lock file (`.#proxy.mjs`) crashed the build ID, and with it startup.
+  - **Docker path:** misspelled settings went unreported there.
+- **#28:**
+  - **Docker sign-in:** a Docker proxy kept the previous sign-in after `auth --switch`, and the recreate step assumed a checkout. #30 now restarts such a container.
+  - **Line endings:** GitHub's Windows runners checked scripts out with CRLF; `.gitattributes` now keeps them LF.
+- **#30:**
+  - **Log folder:** a log folder that couldn't be written stopped the launcher, where `main` started the proxy. The proxy now logs to a private temporary file, with a warning.
+  - **Docker on every reuse:** the check for a stale Docker proxy ran Docker on every reuse, even of a Node proxy: 33 s per launch with an unreachable Docker endpoint. It also compared the host's file times with the Docker engine's clock, which on Docker Desktop is a VM's, so clock drift restarted the shared container on every launch, or never. The proxy now proves which sign-in it reads, and the launcher asks Docker only when that differs from the auth file it sees.
+  - **Startup warnings:** the warnings of a proxy that the launcher started, such as a misspelled setting, went only to its log. The launcher now prints them.
+- **#20** (the maintainer's PR):
+  - **Cost:** the transcript search re-walked every project folder on every 5-second run, up to 20 s per run, and resolved repository paths.
+  - **Approval modes:** the approval-mode sync could overwrite a deliberate choice, turning a session set back to Manual into Auto.
+
+## Scoped, not changed
+
+- **Windows owner check:** on Windows the credential check covers who a file grants access to, not who owns it; reading the owner takes seconds. The README says to delete credential files you didn't create.
+- **Env proxy agent:** it is not rebuilt after a timeout, since its settings are private. The proxy says so once and suggests a restart.
+- **Import cycle:** `models.mjs` and `upstream.mjs` import each other. It is safe because they use each other only inside functions.
+- **History sync's `effort`:** it still syncs between Desktop modes. Whether it should stay per mode, like the model, needs a check on a Mac.
