@@ -45,18 +45,20 @@ You need:
 - Bash for the launcher: on macOS and Linux, or Git for Windows, whose Bash the `npx` launcher also finds from PowerShell. Without it, follow [Windows (PowerShell)](#windows-powershell) instead;
 - optionally, [Docker](https://www.docker.com/) with the `docker compose` plugin.
 
+Sign in to GitHub once, with a device code. Then `launch` starts Claude Code, and the proxy first if it isn't running:
+
 ```bash
-npx github:andyzengmath/claude-code-on-copilot#v1.1.0 auth      # once: sign in to GitHub with a device code
-npx github:andyzengmath/claude-code-on-copilot#v1.1.0 launch    # starts the proxy if needed, then Claude Code
+npx github:andyzengmath/claude-code-on-copilot#v1.1.0 auth
+npx github:andyzengmath/claude-code-on-copilot#v1.1.0 launch
 ```
 
-Arguments after `launch` go to Claude Code, and `--help` lists the other commands. These commands install the release that `#v1.1.0` names, from GitHub; the package isn't on npm yet. Once it is published, `npx claude-code-on-copilot` will install the latest release instead. From a clone, the same two steps are:
+Arguments after `launch` go to Claude Code, and `--help` lists the other commands. These commands install the release that `#v1.1.0` names, from GitHub; the package isn't on npm yet. Once it is published, `npx claude-code-on-copilot` will install the latest release instead. In zsh with `EXTENDED_GLOB` set, quote the package, as in `npx 'github:andyzengmath/claude-code-on-copilot#v1.1.0' auth`. From a clone, the same two steps are:
 
 ```bash
 git clone https://github.com/andyzengmath/claude-code-on-copilot.git
 cd claude-code-on-copilot
-node scripts/auth.mjs    # once: sign in to GitHub with a device code
-./scripts/launch.sh      # starts the proxy if needed, then Claude Code
+node scripts/auth.mjs
+./scripts/launch.sh
 ```
 
 <p align="center">
@@ -187,13 +189,12 @@ When using a custom port or host in direct mode, set the same base URL in Claude
 
 ### Docker
 
-Create both host credential files **before** starting the container. The following preserves custom paths already exported in your shell:
+Create both host credential files **before** starting the container: run `node scripts/auth.mjs` first if the auth file does not exist, and `--print-api-key` below creates the key file. The following preserves custom paths already exported in your shell:
 
 ```bash
 export COPILOT_AUTH_FILE="${COPILOT_AUTH_FILE:-$HOME/.claude-copilot-auth.json}"
 export COPILOT_PROXY_KEY_FILE="${COPILOT_PROXY_KEY_FILE:-$HOME/.claude-copilot-proxy-key.json}"
-# Run node scripts/auth.mjs first if the auth file does not exist.
-key="$(node scripts/proxy.mjs --print-api-key)"  # also creates the key file
+key="$(node scripts/proxy.mjs --print-api-key)"
 chmod 600 "$COPILOT_AUTH_FILE" "$COPILOT_PROXY_KEY_FILE"
 docker compose up -d --build proxy
 export ANTHROPIC_BASE_URL="http://127.0.0.1:${COPILOT_PROXY_PORT:-18080}"
@@ -285,11 +286,11 @@ Each session's approval mode (Manual, Auto, Accept edits or Plan) follows it bet
 
 ##### One-time setup
 
-Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing:
+Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing. Preview what the sync would do, install it to synchronize every five seconds, and check its status:
 
 ```bash
-npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --dry-run  # preview
-npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --install  # synchronize every five seconds
+npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --dry-run
+npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --install
 npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --status
 ```
 
@@ -307,7 +308,7 @@ npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --install \
 
 It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups. Do this after every update: once a newer version has run, through `npx` or a clone, an older installed copy stops with an error rather than misread the newer state.
 
-If Copilot doesn't offer a model your subscription does, map it for new sessions copied into Gateway mode. For example, while Copilot has no Opus 5.6:
+If Copilot doesn't offer a model your subscription does, map it for new sessions copied into Gateway mode. For example, before Copilot offered Opus 5.6, this mapped it to Opus 5.5:
 
 ```bash
 npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --install --model-map right:claude-opus-5-6=claude-opus-5-5
@@ -339,11 +340,10 @@ python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-his
 
 `last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory. While the service is installed, `stale` is `true` when it hasn't finished a run for over a minute, for example because the Python it runs was removed or a newer version has run: check `sync.err.log` (it stays empty if launchd couldn't start Python), then rerun `--install`. If the command above stops with "Invalid sync state", the installed copy is older than the last version that ran; rerun `--install` to update it.
 
-Overwritten metadata is backed up privately under the installation's `backups/` directory, retaining the latest 20 ordinary backups per session. Conflicting edits are backed up without automatic deletion and neither side is overwritten. Snapshots labeled `left-conflict` and `right-conflict` sit under a `local_<session-UUID>` folder identifying the affected Desktop record. With Desktop closed, choose that record's metadata explicitly:
+Overwritten metadata is backed up privately under the installation's `backups/` directory, retaining the latest 20 ordinary backups per session. Conflicting edits are backed up without automatic deletion and neither side is overwritten. Snapshots labeled `left-conflict` and `right-conflict` sit under a `local_<session-UUID>` folder identifying the affected Desktop record. With Desktop closed, choose that record's metadata explicitly, `left` for the subscription mode's or `right` for Gateway mode's:
 
 ```bash
 npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --resolve 'local_<session-UUID>=left'
-# left = subscription metadata; right = Gateway metadata
 ```
 
 Use the Desktop record ID, not its separate CLI transcript UUID.

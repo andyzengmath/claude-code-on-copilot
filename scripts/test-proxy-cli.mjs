@@ -312,13 +312,15 @@ test("the package command prints its package's version", async (t) => {
 })
 
 // The README's commands install a tagged release, so raising the version must move them to its tag.
-test("the README's npx commands and download link name this version's release", async () => {
+test("the README's npx commands, release tags and download link name this version's release", async () => {
   const readme = await readFile(join(root, "README.md"), "utf8")
-  const specs = readme.match(/github:andyzengmath\/claude-code-on-copilot(?:#[^\s`"',)]*)?/g) ?? []
-  const archives = readme.match(/claude-code-on-copilot\/archive\/[^\s`"',)]*/g) ?? []
-  assert.ok(specs.length > 0 && archives.length > 0)
+  const specs = readme.match(/github:andyzengmath\/claude-code-on-copilot(?:#[\w.+-]*\w)?/gi) ?? []
+  const tags = readme.match(/#v\d[\w.+-]*\w/g) ?? []
+  const downloads = readme.match(/claude-code-on-copilot\/(?:archive|zipball|tarball|zip|tar\.gz)\/[^\s`"',)]*/gi) ?? []
+  assert.ok(specs.length > 0 && downloads.length > 0)
   assert.deepEqual(new Set(specs), new Set([`github:andyzengmath/claude-code-on-copilot#v${VERSION}`]))
-  assert.deepEqual(new Set(archives), new Set([`claude-code-on-copilot/archive/refs/tags/v${VERSION}.zip`]))
+  assert.deepEqual(new Set(tags), new Set([`#v${VERSION}`]))
+  assert.deepEqual(new Set(downloads), new Set([`claude-code-on-copilot/archive/refs/tags/v${VERSION}.zip`]))
 })
 
 test("on Windows, launch runs Git Bash by its full path, never a bash.exe from the current directory or WSL's", {
