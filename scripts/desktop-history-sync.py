@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -22,11 +23,18 @@ import uuid
 FIELDS = {
     "recordKind", "sessionId", "cliSessionId", "cwd", "originCwd",
     "worktreePath", "worktreeName", "createdAt", "lastActivityAt",
-    "title", "titleSource", "titleSetAtMs", "model", "effort", "isArchived",
+    "title", "titleSource", "titleSetAtMs", "effort", "isArchived",
     "completedTurns", "sourceBranch", "branch", "lastAssistantUuid",
     "lastAssistantCliSessionId", "lastTurnEdgeAt", "lastTurnReport",
     "forkedFromSessionId", "forkedAtMessageUuid", "lineageDetached", "peerMessaged",
 }
+# Approval modes that follow a session between profiles. bypassPermissions,
+# which skips every approval, is never carried over.
+MODES = {"default", "acceptEdits", "plan", "auto"}
+# A model ID: a letter or digit, then letters, digits and . _ : @ / [ ] -.
+MODEL_ID = r"[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]*"
+# The model is chosen per profile, since a gateway may not serve every model.
+# A new copy starts on the source's model, translated by config["model_map"].
 HISTORY_FIELDS = {
     "prs": [{
         "provider": str, "host": str, "repo": str, "prNumber": int,
@@ -166,17 +174,38 @@ def validate_namespace(value):
     return directory
 
 
-def transcript_exists(record, root):
+def project_folder(path):
+    # The name of the folder in ~/.claude/projects where Claude Code saves a path's transcripts.
+    return re.sub(r"[^a-zA-Z0-9]", "-", path)
+
+
+def transcript_index(root):
+    # Symlinked folders and transcripts don't count, as in transcript_exists, and
+    # an unreadable folder must not hide the transcripts in the others.
+    names = set()
+    with os.scandir(root) as folders:
+        for folder in folders:
+            with contextlib.suppress(OSError):
+                if folder.is_dir(follow_symlinks=False):
+                    with os.scandir(folder.path) as files:
+                        names.update(file.name for file in files if file.is_file(follow_symlinks=False))
+    return names
+
+
+def transcript_exists(record, root, index):
+    name = record["cliSessionId"] + ".jsonl"
     for field in ("cwd", "originCwd", "worktreePath"):
         folder = record.get(field)
         if not isinstance(folder, str) or not os.path.isabs(folder):
             continue
-        encoded = re.sub(r"[^a-zA-Z0-9]", "-", folder)
-        directory = root / encoded
-        transcript = directory / (record["cliSessionId"] + ".jsonl")
+        directory = root / project_folder(folder)
+        transcript = directory / name
         if not directory.is_symlink() and not transcript.is_symlink() and transcript.is_file():
             return True
-    return False
+    # Its file name is the session's UUID, so a transcript under another folder is
+    # still this session's: Claude Code saves it under the resolved path of a folder
+    # opened through a symlink, and a folder can move or be deleted.
+    return name in index()
 
 
 def project_history(value, schema):
@@ -194,7 +223,7 @@ def project_history(value, schema):
             for key, item in value.items() if key in schema}
 
 
-def projection(record, name, transcripts):
+def projection(record, name, transcripts, index):
     if not isinstance(record, dict) or record.get("recordKind") != "ccd":
         raise ValueError("Not a local Code record")
     if (record.get("sessionId") != name[:-5]
@@ -206,7 +235,7 @@ def projection(record, name, transcripts):
             or record.get("backend", {}).get("kind", "local") != "local"
             or record.get("isRemote") or record.get("environmentId")):
         raise ValueError("Remote sessions are not synchronized")
-    if not transcript_exists(record, transcripts):
+    if not transcript_exists(record, transcripts, index):
         raise ValueError("Local transcript is missing")
     projected = {key: value for key, value in record.items() if key in FIELDS}
     for key, schema in HISTORY_FIELDS.items():
@@ -216,7 +245,7 @@ def projection(record, name, transcripts):
     return projected
 
 
-def snapshot(directory, transcripts):
+def snapshot(directory, transcripts, index):
     records, present, deleted = {}, set(), set()
     for entry in directory.iterdir():
         tombstone = DELETED_NAME.fullmatch(entry.name)
@@ -228,7 +257,7 @@ def snapshot(directory, transcripts):
         try:
             raw = read_bytes(entry)
             record = json.loads(raw)
-            projected = projection(record, entry.name, transcripts)
+            projected = projection(record, entry.name, transcripts, index)
             fingerprint = hashlib.sha256(encode(projected)).hexdigest()
             records[entry.name] = (record, projected, fingerprint, raw)
         except (OSError, ValueError, TypeError, AttributeError):
@@ -240,8 +269,8 @@ def load_state(directory, pair):
     try:
         state = json.loads(read_bytes(directory / "state.json"))
     except FileNotFoundError:
-        return {"version": 1, "pair": pair, "sessions": {}}
-    if (not isinstance(state, dict) or state.get("version") != 1
+        return {"version": 2, "pair": pair, "sessions": {}}
+    if (not isinstance(state, dict) or state.get("version") not in (1, 2)
             or state.get("pair") != pair or not isinstance(state.get("sessions"), dict)):
         raise ValueError("Invalid sync state or changed account pair; preserve the state and investigate")
     for name, row in state["sessions"].items():
@@ -259,6 +288,13 @@ def load_state(directory, pair):
             or not re.fullmatch(r"[0-9a-f]{64}", pending["fingerprint"])
         ):
             raise ValueError("Invalid pending metadata publication")
+    modes, changes = state.get("modes", {}), state.get("mode_changes", {})
+    if (not isinstance(modes, dict) or not isinstance(changes, dict)
+            or any(not RECORD_NAME.fullmatch(name) or not isinstance(mode, str) or mode not in MODES
+                   for name, mode in modes.items())
+            or any(not RECORD_NAME.fullmatch(name) or sides not in (["left"], ["right"], ["left", "right"])
+                   for name, sides in changes.items())):
+        raise ValueError("Invalid approval-mode baseline in sync state")
     return state
 
 
@@ -277,6 +313,12 @@ def backup(directory, name, side, raw):
             candidate.unlink()
 
 
+def approval_mode(record):
+    # Desktop writes a string; anything else is left alone, like an unknown mode.
+    mode = record.get("permissionMode")
+    return mode if isinstance(mode, str) else None
+
+
 def sync_history(config, dry_run=False, resolve=None):
     left = validate_namespace(config["left"])
     right = validate_namespace(config["right"])
@@ -288,6 +330,12 @@ def sync_history(config, dry_run=False, resolve=None):
     directory = Path(config["state_dir"])
     if not directory.is_absolute():
         raise ValueError("The state directory must be an absolute path")
+    model_map = config.get("model_map", {})
+    if (not isinstance(model_map, dict) or any(
+            side not in ("left", "right") or not isinstance(models, dict)
+            or not all(isinstance(key, str) and isinstance(value, str) for key, value in models.items())
+            for side, models in model_map.items())):
+        raise ValueError("model_map must map left or right to {model: model} pairs")
     pair = [str(left), str(right), str(transcripts)]
     result = dict(copied=0, updated=0, conflicts=0, deferred=0, skipped=0)
     resolutions = resolve or {}
@@ -301,13 +349,21 @@ def sync_history(config, dry_run=False, resolve=None):
             if not stack.enter_context(locked(directory / "sync.lock", create=not dry_run)):
                 return {**result, "deferred": 1}
         state = load_state(directory, pair)
+        # Version 2 fingerprints leave out the model. Older copies accept only version 1,
+        # so once this version has run, they stop instead of misreading the baselines.
+        state["version"] = 2
         writable = {
             side: stack.enter_context(locked(root.parents[2] / "running-app.lock"))
             for side, root in (("left", left), ("right", right))
         }
-        lrecords, lpresent, ldeleted = snapshot(left, transcripts)
-        rrecords, rpresent, rdeleted = snapshot(right, transcripts)
+        # Desktop keeps sessions whose old transcripts Claude Code has deleted, so
+        # list the project folders at most once per run, and only if one is needed.
+        index = functools.lru_cache(maxsize=None)(lambda: transcript_index(transcripts))
+        lrecords, lpresent, ldeleted = snapshot(left, transcripts, index)
+        rrecords, rpresent, rdeleted = snapshot(right, transcripts, index)
         result["skipped"] = len(lpresent - lrecords.keys()) + len(rpresent - rrecords.keys())
+        # The side of each session that this run writes, or in a dry run would write.
+        touched = {}
         for name in sorted(lpresent | rpresent | state["sessions"].keys()):
             old = state["sessions"].get(name, {})
             pending = old.get("pending")
@@ -353,7 +409,8 @@ def sync_history(config, dry_run=False, resolve=None):
                     "seen_left": name in lpresent, "seen_right": name in rpresent,
                 }
                 continue
-            lchanged, rchanged = lh != old.get("left"), rh != old.get("right")
+            lchanged = changed_since(lrecord, old.get("left"))
+            rchanged = changed_since(rrecord, old.get("right"))
             chosen = resolutions.get(name)
             if lrecord and rrecord and not chosen and (not old or (lchanged and rchanged)):
                 result["conflicts"] += 1
@@ -382,10 +439,14 @@ def sync_history(config, dry_run=False, resolve=None):
             if not dry_run:
                 if target:
                     backup(directory, name, target_side, target[3])
+                mode = approval_mode(source[0])
                 merged = {key: value for key, value in target[0].items() if key not in FIELDS} if target else {
-                    "permissionMode": "default",
+                    "permissionMode": mode if mode in MODES else "default",
                 }
                 merged.update(source[1])
+                model = source[0].get("model")
+                if not target and isinstance(model, str):
+                    merged["model"] = model_map.get(target_side, {}).get(model, model)
                 if target and "prs" in source[1]:
                     prs = []
                     for pr in source[1]["prs"]:
@@ -417,16 +478,82 @@ def sync_history(config, dry_run=False, resolve=None):
                     raise
                 os.replace(staging, target_dir / name)
                 sync_directory(target_dir)
+            touched[name] = target_side
             result[operation] += 1
             state["sessions"][name] = {
                 "left": source[2], "right": source[2],
                 "seen_left": True, "seen_right": True,
             }
+        sync_modes(state, {"left": lrecords, "right": rrecords}, touched, {"left": left, "right": right},
+                   writable, directory, result, dry_run)
         if not dry_run:
             state["last_run_at"] = time.time()
             state["last_result"] = result
             atomic_write(directory / "state.json", encode(state))
     return result
+
+
+def changed_since(entry, baseline):
+    """Whether a side's snapshot entry no longer matches its baseline fingerprint."""
+    fingerprint = entry[2] if entry else None
+    if fingerprint == baseline or entry is None or "model" not in entry[0]:
+        return fingerprint != baseline
+    # Version 1 fingerprints also covered the model. A side whose record still matches
+    # one, saved before an update or by an interrupted older run, hasn't changed.
+    try:
+        return hashlib.sha256(encode({**entry[1], "model": entry[0]["model"]})).hexdigest() != baseline
+    except ValueError:
+        return True
+
+
+def sync_modes(state, snapshots, touched, roots, writable, directory, result, dry_run):
+    """Carry a session's approval mode to the other profile once it changes on one side only."""
+    modes = state.setdefault("modes", {})
+    # The sides whose mode changed since both sides last agreed, kept until they agree again.
+    changes = state.setdefault("mode_changes", {})
+    for name, row in state["sessions"].items():
+        if row.get("excluded"):
+            continue
+        # Only records the snapshot accepted, read again if this run's metadata pass wrote them.
+        records, raws = {}, {}
+        for side, root in roots.items():
+            if touched.get(name) == side:
+                with contextlib.suppress(OSError, ValueError):
+                    raws[side] = read_bytes(root / name)
+                    records[side] = json.loads(raws[side])
+            elif name in snapshots[side]:
+                records[side], raws[side] = snapshots[side][name][0], snapshots[side][name][3]
+        if len(records) != 2 or not all(isinstance(record, dict) for record in records.values()):
+            continue
+        current = {side: approval_mode(record) for side, record in records.items()}
+        if current["left"] == current["right"] and current["left"] in MODES:
+            modes[name] = current["left"]
+            changes.pop(name, None)
+            continue
+        # Earlier versions started every copy in Manual (default) mode and kept no baseline.
+        baseline = modes.get(name, "default")
+        # A side stays changed even if it returns to the baseline or passes through
+        # bypassPermissions, so that an older change on the other side can't overwrite it.
+        changed = sorted(set(changes.get(name, [])) | {side for side in roots if current[side] != baseline})
+        changes[name] = changed
+        # A session in bypassPermissions (or an unknown mode) on either side is left alone,
+        # and so is one whose metadata is in conflict or still being published.
+        if (len(changed) != 1 or any(mode not in MODES for mode in current.values())
+                or row.get("conflict") or row.get("pending")):
+            continue
+        source = changed[0]
+        target = "right" if source == "left" else "left"
+        if not writable[target]:
+            result["deferred"] += 1
+            continue
+        if not dry_run:
+            backup(directory, name, target, raws[target])
+            atomic_write(roots[target] / name, encode({**records[target], "permissionMode": current[source]}))
+            modes[name] = current[source]
+            changes.pop(name, None)
+        # A session whose metadata this run also wrote is counted once.
+        if name not in touched:
+            result["updated"] += 1
 
 
 def default_state_dir(home):
@@ -532,11 +659,21 @@ def main(argv=None):
         "--resolve", action="append", default=[], metavar="local_UUID=left|right",
         help="Explicitly choose one side of a conflicted session",
     )
+    parser.add_argument(
+        "--model-map", action="append", default=[], metavar="left|right:FROM=TO",
+        help="Start new copies into that side on TO instead of FROM; saved by --install",
+    )
     args = parser.parse_args(argv)
     if bool(args.left) != bool(args.right):
         parser.error("--left and --right must be supplied together")
     if args.dry_run and (args.install or args.uninstall):
         parser.error("--dry-run cannot be combined with --install or --uninstall")
+    model_map = {}
+    for entry in args.model_map:
+        found = re.fullmatch("(left|right):(" + MODEL_ID + ")=(" + MODEL_ID + ")", entry)
+        if not found:
+            parser.error("--model-map takes left|right:FROM=TO, e.g. right:claude-opus-5-6=claude-opus-5-5")
+        model_map.setdefault(found[1], {})[found[2]] = found[3]
     home = Path.home()
     try:
         if args.install or args.uninstall:
@@ -552,6 +689,11 @@ def main(argv=None):
                     "state_dir": str(args.state_dir or default_state_dir(home)),
                     "transcripts": str(args.transcripts or home / ".claude/projects"),
                 }
+                # Choosing the namespaces again keeps the saved model map.
+                if config_file.exists():
+                    saved = json.loads(read_bytes(config_file))
+                    if isinstance(saved, dict) and "model_map" in saved:
+                        config["model_map"] = saved["model_map"]
             elif config_file.exists():
                 config = json.loads(read_bytes(config_file))
             elif args.config:
@@ -562,10 +704,14 @@ def main(argv=None):
                 config["state_dir"] = str(args.state_dir)
             if args.transcripts:
                 config["transcripts"] = str(args.transcripts)
+            for side, models in model_map.items():
+                config.setdefault("model_map", {}).setdefault(side, {}).update(models)
             if args.status:
                 pair = [config["left"], config["right"], config["transcripts"]]
-                result = load_state(Path(config["state_dir"]), pair)
-                result.pop("sessions")
+                state = load_state(Path(config["state_dir"]), pair)
+                # The summary only; sessions and their approval modes have an entry each.
+                result = {key: state[key] for key in ("version", "pair", "last_run_at", "last_result")
+                          if key in state}
                 agent = agent_path(home)
                 result["installed"] = agent.is_file()
                 if result["installed"]:
