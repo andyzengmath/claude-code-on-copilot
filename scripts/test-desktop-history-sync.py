@@ -89,6 +89,23 @@ class HistorySyncTests(unittest.TestCase):
         state = json.loads(state_file.read_text())
         state_file.write_text(json.dumps({"version": 1, "pair": state["pair"], "sessions": state["sessions"]}))
 
+    def interrupt(self, failing):
+        # Runs the sync and stops it at the first file write that failing(file) picks.
+        atomic_write = sync.atomic_write
+
+        def write(file, raw):
+            if failing(file):
+                raise OSError("Interrupted")
+            atomic_write(file, raw)
+
+        with mock.patch.object(sync, "atomic_write", side_effect=write):
+            with self.assertRaises(OSError):
+                sync.sync_history(self.config)
+
+    def interrupt_after_mode_write(self, mode):
+        # Stops the sync once it has set Gateway's mode to mode, before it saves the state.
+        self.interrupt(lambda file: file.name == "state.json" and self.modes()[1] == mode)
+
     @contextlib.contextmanager
     def active(self, profile):
         with (profile / "running-app.lock").open("rb") as file:
@@ -413,33 +430,24 @@ class HistorySyncTests(unittest.TestCase):
 
     def test_a_mode_write_interrupted_before_the_state_is_saved_is_not_made_again(self):
         state_file = self.root / "sync state" / "state.json"
-        atomic_write = sync.atomic_write
-
-        def fail_final_state(file, raw):
-            # The run stops once it has set Gateway's mode, before it saves the state.
-            if file == state_file and self.modes()[1] == "auto":
-                raise OSError("Interrupted after the mode write")
-            atomic_write(file, raw)
-
-        # (side the user changes next, the mode chosen there, both modes after the next run)
-        for directory, mode, expected in [
+        # (modes the user sets next, both modes after the next run)
+        for changes, expected in [
             # Gateway set back to Manual on purpose stays in Manual.
-            (self.right, "default", ["auto", "default"]),
+            ([(self.right, "default")], ["auto", "default"]),
             # A later change on subscription still follows the session.
-            (self.left, "plan", ["plan", "plan"]),
+            ([(self.left, "plan")], ["plan", "plan"]),
         ]:
-            with self.subTest(mode=mode):
+            with self.subTest(then=[mode for _, mode in changes]):
                 self.session = str(uuid.uuid4())
                 self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
                 self.transcript(self.session)
                 self.write(self.left, permissionMode="default")
                 sync.sync_history(self.config)
                 self.set_mode(self.left, "auto")
-                with mock.patch.object(sync, "atomic_write", side_effect=fail_final_state):
-                    with self.assertRaises(OSError):
-                        sync.sync_history(self.config)
+                self.interrupt_after_mode_write("auto")
                 self.assertEqual(self.modes(), ["auto", "auto"])
-                self.set_mode(directory, mode)
+                for directory, mode in changes:
+                    self.set_mode(directory, mode)
                 preview = sync.sync_history(self.config, dry_run=True)
                 self.assertEqual(sync.sync_history(self.config), preview)
                 self.assertEqual(self.modes(), expected)
@@ -447,7 +455,6 @@ class HistorySyncTests(unittest.TestCase):
 
     def test_a_mode_write_interrupted_before_it_is_made_is_retried_or_left_alone(self):
         state_file = self.root / "sync state" / "state.json"
-        atomic_write = sync.atomic_write
         # (where the run stops, Gateway's mode after the next run)
         for stage, expected in [
             # Before it records the write, so the next run makes it.
@@ -464,19 +471,21 @@ class HistorySyncTests(unittest.TestCase):
                 sync.sync_history(self.config)
                 self.set_mode(self.left, "auto")
                 failing = state_file if stage == "state" else self.file(self.right)
-
-                def interrupt(file, raw):
-                    if file == failing:
-                        raise OSError("Interrupted before the mode write")
-                    atomic_write(file, raw)
-
-                with mock.patch.object(sync, "atomic_write", side_effect=interrupt):
-                    with self.assertRaises(OSError):
-                        sync.sync_history(self.config)
+                self.interrupt(lambda file: file == failing)
                 self.assertEqual(self.modes(), ["auto", "default"])
                 sync.sync_history(self.config)
                 self.assertEqual(self.modes(), ["auto", expected])
                 self.assertEqual(json.loads(state_file.read_text())["pending_modes"], {})
+
+    def test_a_pending_mode_write_is_dropped_with_its_excluded_session(self):
+        self.write(self.left, permissionMode="default")
+        sync.sync_history(self.config)
+        self.set_mode(self.left, "auto")
+        self.interrupt_after_mode_write("auto")
+        # Deleted in Gateway mode, the session is no longer synchronized.
+        self.file(self.right).unlink()
+        sync.sync_history(self.config)
+        self.assertEqual(json.loads((self.root / "sync state" / "state.json").read_text())["pending_modes"], {})
 
     def test_preserves_nested_sessions_forks_and_delivered_communications(self):
         child, grandchild, fork, earlier = [str(uuid.uuid4()) for _ in range(4)]
@@ -1158,8 +1167,8 @@ class HistorySyncTests(unittest.TestCase):
         name = self.file(self.left).name
         for key, value in [("modes", {name: "bypassPermissions"}), ("mode_changes", {name: ["middle"]}),
                            ("mode_changes", {name: "left"}), ("pending_modes", {name: "right"}),
-                           ("pending_modes", {name: {"side": "middle", "from": "default", "to": "auto"}}),
-                           ("pending_modes", {name: {"side": "right", "from": "plan", "to": "bypassPermissions"}})]:
+                           ("pending_modes", {name: {"side": "middle", "to": "auto"}}),
+                           ("pending_modes", {name: {"side": "right", "to": "bypassPermissions"}})]:
             with self.subTest(key=key, value=value):
                 path.write_text(json.dumps({**state, key: value}))
                 with self.assertRaises(ValueError):
