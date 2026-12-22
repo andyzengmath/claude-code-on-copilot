@@ -65,6 +65,11 @@ async function run(failure, work) {
   }
 }
 
+// The folder that a PATH entry names: Windows allows the entry in quotes.
+function pathFolder(entry) {
+  return process.platform === "win32" ? entry.replace(/^"(.*)"$/, "$1") : entry
+}
+
 // Under npx, npm puts its own folders ahead of the user's PATH: the npx
 // cache's node_modules/.bin, the current folder's and every parent's, and its
 // node-gyp-bin. A project could then supply the bash, claude, node, docker or
@@ -74,8 +79,7 @@ async function run(failure, work) {
 function userPath(path = "") {
   if (process.env.npm_lifecycle_event !== "npx") return path
   return path.split(delimiter).filter((entry) => {
-    // Windows allows an entry in quotes.
-    const folder = process.platform === "win32" ? entry.replace(/^"(.*)"$/, "$1") : entry
+    const folder = pathFolder(entry)
     return isAbsolute(folder) && !/(?:^|[\\/])(?:node_modules[\\/]\.bin|node-gyp-bin)[\\/]*$/i.test(folder)
   }).join(delimiter)
 }
@@ -106,7 +110,7 @@ function childEnvironment(variables) {
 function findBash() {
   if (process.platform !== "win32") return "bash"
   const pathDirectories = process.env.MSYSTEM
-    ? userPath(process.env.PATH).split(delimiter)
+    ? userPath(process.env.PATH).split(delimiter).map(pathFolder)
       .filter((directory) => isAbsolute(directory) && !/[\\/](?:system32|windowsapps)[\\/]?$/i.test(directory))
     : []
   const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"],

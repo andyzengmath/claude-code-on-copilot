@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process"
 import { createHash, createHmac, randomBytes } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
@@ -413,6 +413,35 @@ test("on Windows, launch runs Git Bash by its full path, never a bash.exe from t
     }).catch((error) => error)
     // Git for Windows' Bash reports msys or, in recent releases, cygwin; WSL's reports linux-gnu.
     assert.match(result.stdout, /^launched by (?:msys|cygwin) bash\n$/, `from ${cwd}: ${result.stderr}`)
+  }
+})
+
+// Windows allows a PATH entry in quotes, as Git's may be where it is installed
+// in a folder of the user's choice.
+test("on Windows, launch runs the Git Bash that a PATH entry in quotes names", {
+  skip: process.platform !== "win32" && "Windows only", timeout: 60000,
+}, async (t) => {
+  if (!gitBin) { t.skip("Git Bash is not installed"); return }
+  const cli = await npxInstall(t)
+  // Git for Windows' bin\bash.exe sets EXEPATH to its own folder.
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "launched by the Git Bash in $EXEPATH"\n')
+  // Git, as another copy in a custom folder: its bin\bash.exe, and the rest of
+  // the installation through junctions. The usual installation remains, where
+  // launch looks when PATH names no Git Bash.
+  const folder = await mkdtemp(join(tmpdir(), "copilot-git-"))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  const custom = join(folder, "custom Git")
+  await mkdir(join(custom, "bin"), { recursive: true })
+  await copyFile(join(gitBin, "bash.exe"), join(custom, "bin", "bash.exe"))
+  for (const entry of await readdir(dirname(gitBin), { withFileTypes: true })) {
+    if (entry.isDirectory() && entry.name !== "bin") await symlink(join(dirname(gitBin), entry.name), join(custom, entry.name), "junction")
+  }
+  const env = Object.fromEntries(Object.entries(inherited).filter(([name]) => !/^path$/i.test(name)))
+  for (const variables of [{}, { npm_lifecycle_event: "npx" }]) {
+    const result = await exec(process.execPath, [cli, "launch"], {
+      env: { ...env, MSYSTEM: "MINGW64", PATH: `"${join(custom, "bin")}"`, ...variables }, timeout: 30000,
+    }).catch((error) => error)
+    assert.match(result.stdout, /^launched by the Git Bash in \S.*[\\/]custom Git[\\/]bin\n$/, `${JSON.stringify(variables)}: ${result.stderr}`)
   }
 })
 
