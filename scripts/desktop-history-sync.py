@@ -295,6 +295,14 @@ def load_state(directory, pair):
             or any(not RECORD_NAME.fullmatch(name) or sides not in (["left"], ["right"], ["left", "right"])
                    for name, sides in changes.items())):
         raise ValueError("Invalid approval-mode baseline in sync state")
+    writes = state.get("pending_modes", {})
+    if (not isinstance(writes, dict)
+            or any(not RECORD_NAME.fullmatch(name) or not isinstance(write, dict)
+                   or write.get("side") not in ("left", "right")
+                   or any(not isinstance(write.get(key), str) or write[key] not in MODES
+                          for key in ("from", "to"))
+                   for name, write in writes.items())):
+        raise ValueError("Invalid pending approval-mode write in sync state")
     return state
 
 
@@ -511,6 +519,9 @@ def sync_modes(state, snapshots, touched, roots, writable, directory, result, dr
     modes = state.setdefault("modes", {})
     # The sides whose mode changed since both sides last agreed, kept until they agree again.
     changes = state.setdefault("mode_changes", {})
+    # A mode write is recorded here before it is made, so that if the run stops before saving
+    # the state, the next run can tell that write from a change the user has made since.
+    pending = state.setdefault("pending_modes", {})
     for name, row in state["sessions"].items():
         if row.get("excluded"):
             continue
@@ -526,6 +537,16 @@ def sync_modes(state, snapshots, touched, roots, writable, directory, result, dr
         if len(records) != 2 or not all(isinstance(record, dict) for record in records.values()):
             continue
         current = {side: approval_mode(record) for side, record in records.items()}
+        write = pending.pop(name, None)
+        if write and current[write["side"]] == write["to"]:
+            # The write was made, so both sides last agreed on its mode.
+            modes[name] = write["to"]
+            changes.pop(name, None)
+        elif write:
+            # The write wasn't made, or the user has changed that side since, perhaps back to the
+            # mode it had: the two look alike. Either way both sides have changed, so neither is
+            # written until they agree.
+            changes[name] = ["left", "right"]
         if current["left"] == current["right"] and current["left"] in MODES:
             modes[name] = current["left"]
             changes.pop(name, None)
@@ -548,7 +569,10 @@ def sync_modes(state, snapshots, touched, roots, writable, directory, result, dr
             continue
         if not dry_run:
             backup(directory, name, target, raws[target])
+            pending[name] = {"side": target, "from": current[target], "to": current[source]}
+            atomic_write(directory / "state.json", encode(state))
             atomic_write(roots[target] / name, encode({**records[target], "permissionMode": current[source]}))
+            del pending[name]
             modes[name] = current[source]
             changes.pop(name, None)
         # A session whose metadata this run also wrote is counted once.
