@@ -480,7 +480,12 @@ def sync_history(config, dry_run=False, resolve=None):
                     # that as the baseline: otherwise a run that stops before its final save leaves
                     # the next one assuming Manual, as for copies made by earlier versions.
                     state.setdefault("modes", {})[name] = merged["permissionMode"]
-                    state.setdefault("mode_changes", {}).pop(name, None)
+                    if mode == merged["permissionMode"]:
+                        state.setdefault("mode_changes", {}).pop(name, None)
+                    else:
+                        # bypassPermissions or an unknown mode isn't carried, so its side counts
+                        # as changed, as the mode pass would record.
+                        state.setdefault("mode_changes", {})[name] = [source_side]
                 try:
                     atomic_write(staging, encode(merged))
                     atomic_write(directory / "state.json", encode(state))
