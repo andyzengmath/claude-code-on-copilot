@@ -308,7 +308,7 @@ npx github:andyzengmath/claude-code-on-copilot history-sync --install \
   --right "$HOME/Library/Application Support/Claude-3p/claude-code-sessions/<gateway-account-UUID>/<gateway-org-UUID>"
 ```
 
-It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups.
+It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups. Do this after every update: once a newer version has run, through `npx` or a clone, an older installed copy stops with an error rather than misread the newer state.
 
 If Copilot doesn't offer a model your subscription does, map it for new sessions copied into Gateway mode. For example, while Copilot has no Opus 5.6:
 
@@ -340,7 +340,7 @@ Session identities, parent/task links, fork relationships, and recorded inter-se
 python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-history-sync.py" --status
 ```
 
-`last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory. While the service is installed, `stale` is `true` when it hasn't finished a run for over a minute, for example because the Python it runs was removed: check `sync.err.log` (it stays empty if launchd couldn't start Python), then rerun `--install`.
+`last_result` reports `copied`, `updated`, `deferred`, `skipped`, and `conflicts`. Deferred work waits for a busy profile or synchronizer to become available; skipped records can be nonlocal, malformed, or missing their transcript. If history is missing, fully quit Desktop, run `--once`, and reopen it. Service logs are `sync.log` and `sync.err.log` under the installation directory. While the service is installed, `stale` is `true` when it hasn't finished a run for over a minute, for example because the Python it runs was removed or a newer version has run: check `sync.err.log` (it stays empty if launchd couldn't start Python), then rerun `--install`.
 
 Overwritten metadata is backed up privately under the installation's `backups/` directory, retaining the latest 20 ordinary backups per session. Conflicting edits are backed up without automatic deletion and neither side is overwritten. Snapshots labeled `left-conflict` and `right-conflict` sit under a `local_<session-UUID>` folder identifying the affected Desktop record. With Desktop closed, choose that record's metadata explicitly:
 

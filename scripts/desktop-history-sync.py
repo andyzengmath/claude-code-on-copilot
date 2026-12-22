@@ -221,7 +221,7 @@ def project_history(value, schema):
             for key, item in value.items() if key in schema}
 
 
-def projection(record, name, transcripts, index, fields=None):
+def projection(record, name, transcripts, index):
     if not isinstance(record, dict) or record.get("recordKind") != "ccd":
         raise ValueError("Not a local Code record")
     if (record.get("sessionId") != name[:-5]
@@ -235,7 +235,7 @@ def projection(record, name, transcripts, index, fields=None):
         raise ValueError("Remote sessions are not synchronized")
     if not transcript_exists(record, transcripts, index):
         raise ValueError("Local transcript is missing")
-    projected = {key: value for key, value in record.items() if key in (FIELDS if fields is None else fields)}
+    projected = {key: value for key, value in record.items() if key in FIELDS}
     for key, schema in HISTORY_FIELDS.items():
         if key in record:
             projected[key] = project_history(record[key], schema)
@@ -267,8 +267,8 @@ def load_state(directory, pair):
     try:
         state = json.loads(read_bytes(directory / "state.json"))
     except FileNotFoundError:
-        return {"version": 1, "pair": pair, "sessions": {}}
-    if (not isinstance(state, dict) or state.get("version") != 1
+        return {"version": 2, "pair": pair, "sessions": {}}
+    if (not isinstance(state, dict) or state.get("version") not in (1, 2)
             or state.get("pair") != pair or not isinstance(state.get("sessions"), dict)):
         raise ValueError("Invalid sync state or changed account pair; preserve the state and investigate")
     for name, row in state["sessions"].items():
@@ -347,6 +347,9 @@ def sync_history(config, dry_run=False, resolve=None):
             if not stack.enter_context(locked(directory / "sync.lock", create=not dry_run)):
                 return {**result, "deferred": 1}
         state = load_state(directory, pair)
+        # Version 2 fingerprints leave out the model. Older copies accept only version 1,
+        # so once this version has run, they stop instead of misreading the baselines.
+        state["version"] = 2
         writable = {
             side: stack.enter_context(locked(root.parents[2] / "running-app.lock"))
             for side, root in (("left", left), ("right", right))
@@ -354,7 +357,6 @@ def sync_history(config, dry_run=False, resolve=None):
         # Desktop keeps sessions whose old transcripts Claude Code has deleted, so
         # list the project folders at most once per run, and only if one is needed.
         index = functools.lru_cache(maxsize=None)(lambda: transcript_index(transcripts))
-        rebase_baselines(state, {"left": left, "right": right}, transcripts, index)
         lrecords, lpresent, ldeleted = snapshot(left, transcripts, index)
         rrecords, rpresent, rdeleted = snapshot(right, transcripts, index)
         result["skipped"] = len(lpresent - lrecords.keys()) + len(rpresent - rrecords.keys())
@@ -405,7 +407,8 @@ def sync_history(config, dry_run=False, resolve=None):
                     "seen_left": name in lpresent, "seen_right": name in rpresent,
                 }
                 continue
-            lchanged, rchanged = lh != old.get("left"), rh != old.get("right")
+            lchanged = changed_since(lrecord, old.get("left"))
+            rchanged = changed_since(rrecord, old.get("right"))
             chosen = resolutions.get(name)
             if lrecord and rrecord and not chosen and (not old or (lchanged and rchanged)):
                 result["conflicts"] += 1
@@ -488,28 +491,17 @@ def sync_history(config, dry_run=False, resolve=None):
     return result
 
 
-# Version 1 fingerprints also covered the model. A side whose record still
-# matches its version 1 baseline has not changed; record its current
-# fingerprint, so that removing a field never looks like an edit.
-PROJECTION = 2
-
-
-def rebase_baselines(state, roots, transcripts, index):
-    if state.get("projection", 1) >= PROJECTION:
-        return
-    legacy = FIELDS | {"model"}
-    for name, row in state["sessions"].items():
-        for side, root in roots.items():
-            if not row.get(side):
-                continue
-            try:
-                record = json.loads(read_bytes(root / name))
-                before = hashlib.sha256(encode(projection(record, name, transcripts, index, legacy))).hexdigest()
-                if before == row[side]:
-                    row[side] = hashlib.sha256(encode(projection(record, name, transcripts, index))).hexdigest()
-            except (OSError, ValueError, TypeError, AttributeError):
-                continue
-    state["projection"] = PROJECTION
+def changed_since(entry, baseline):
+    """Whether a side's snapshot entry no longer matches its baseline fingerprint."""
+    fingerprint = entry[2] if entry else None
+    if fingerprint == baseline or entry is None or "model" not in entry[0]:
+        return fingerprint != baseline
+    # Version 1 fingerprints also covered the model. A side whose record still matches
+    # one, saved before an update or by an interrupted older run, hasn't changed.
+    try:
+        return hashlib.sha256(encode({**entry[1], "model": entry[0]["model"]})).hexdigest() != baseline
+    except ValueError:
+        return True
 
 
 def sync_modes(state, snapshots, touched, roots, writable, directory, result, dry_run):

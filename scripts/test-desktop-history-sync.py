@@ -82,6 +82,12 @@ class HistorySyncTests(unittest.TestCase):
         return [json.loads(self.file(directory).read_text())["permissionMode"]
                 for directory in (self.left, self.right)]
 
+    def save_as_version_1(self):
+        # Version 1 kept only these, with fingerprints that also covered the model.
+        state_file = self.root / "sync state" / "state.json"
+        state = json.loads(state_file.read_text())
+        state_file.write_text(json.dumps({"version": 1, "pair": state["pair"], "sessions": state["sessions"]}))
+
     @contextlib.contextmanager
     def active(self, profile):
         with (profile / "running-app.lock").open("rb") as file:
@@ -169,15 +175,47 @@ class HistorySyncTests(unittest.TestCase):
         with mock.patch.object(sync, "FIELDS", sync.FIELDS | {"model"}):
             self.write(self.left)
             sync.sync_history(self.config)
-        state_file = self.root / "sync state" / "state.json"
-        state = json.loads(state_file.read_text())
-        state.pop("projection", None)
-        state_file.write_text(json.dumps(state))
+        self.save_as_version_1()
         self.write(self.left, title="Changed before the upgrade ran", lastActivityAt=3000)
         result = sync.sync_history(self.config)
         self.assertEqual(result["conflicts"], 0)
         self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Changed before the upgrade ran")
         self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
+        # Older copies accept only version 1, so they stop instead of misreading these baselines.
+        self.assertEqual(json.loads((self.root / "sync state" / "state.json").read_text())["version"], 2)
+
+    def test_a_publication_interrupted_before_the_update_finishes_without_conflict(self):
+        atomic_write = sync.atomic_write
+
+        def fail_final_state(file, raw):
+            if file.name == "state.json" and self.file(self.right).exists():
+                raise OSError("Interrupted after publication")
+            atomic_write(file, raw)
+
+        # Its unfinished publication saved a fingerprint that also covered the model.
+        with mock.patch.object(sync, "FIELDS", sync.FIELDS | {"model"}):
+            self.write(self.left)
+            with mock.patch.object(sync, "atomic_write", side_effect=fail_final_state):
+                with self.assertRaises(OSError):
+                    sync.sync_history(self.config)
+        self.save_as_version_1()
+        self.write(self.left, title="Changed before the upgrade ran", lastActivityAt=3000)
+        self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Changed before the upgrade ran")
+
+    def test_a_side_unreadable_in_the_first_run_after_the_update_keeps_its_baseline(self):
+        with mock.patch.object(sync, "FIELDS", sync.FIELDS | {"model"}):
+            self.write(self.left)
+            sync.sync_history(self.config)
+        self.save_as_version_1()
+        # For example, Desktop was writing Gateway's record during that run.
+        saved = self.file(self.right).read_bytes()
+        self.file(self.right).write_text("{broken")
+        sync.sync_history(self.config)
+        self.file(self.right).write_bytes(saved)
+        self.write(self.left, title="Changed after the update", lastActivityAt=3000)
+        self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Changed after the update")
 
     def test_new_copies_map_models_the_destination_lacks(self):
         config = {**self.config, "model_map": {"right": {"claude-opus-5-6": "claude-opus-5-5"}}}
