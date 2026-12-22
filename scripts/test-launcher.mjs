@@ -587,6 +587,19 @@ exit 1
   assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200)
 })
 
+// Without Docker, only the proxy that the launcher starts warns about a
+// misspelled setting, and it writes the warning to its log.
+test("launcher shows the startup warnings of the proxy it starts with Node", options, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  env.WEB_SEARCH_THIRDPARTY = "0"
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  const warning = /^Warning: the proxy does not read WEB_SEARCH_THIRDPARTY, so it has no effect; did you mean WEB_SEARCH_THIRD_PARTY\?/m
+  assert.match(result.stderr, warning)
+  assert.match(await readFile(proxyLog(env, port), "utf8"), warning)
+})
+
 // Compose passes the container only the variables it maps, so the proxy in
 // Docker cannot see a misspelled setting; the launcher must warn about it.
 test("launcher warns about a misspelled setting before it starts Docker", options, async (t) => {

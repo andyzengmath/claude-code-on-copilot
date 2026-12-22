@@ -344,6 +344,8 @@ else
             echo "  Its log: $LOG_SHOWN" >&2
             exit 1
         fi
+        # Startup warnings, such as a misspelled setting, are for the user, not only for the log.
+        tail -c "+$((LOG_START + 1))" "$PROXY_LOG" | grep '^Warning' >&2 || true
         echo "✓ Proxy started (PID: $PROXY_PID)"
         echo "  It remains available for other sessions. Stop it from Bash with: kill $PROXY_PID"
         # Git Bash's PIDs are its own; PowerShell knows the proxy by its Windows PID.
