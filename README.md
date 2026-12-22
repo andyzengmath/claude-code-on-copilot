@@ -444,7 +444,7 @@ OAuth credentials and the local API key are persisted privately on disk. On Wind
 
 ## Compatibility
 
-By default the proxy uses Copilot's native Messages endpoint whenever the catalog offers it for the model. It never replays a request through another transport, and an explicit legacy Chat Completions adapter remains available. See [Transports](docs/configuration.md#transports). The proxy was last verified with Claude Code 2.1.332 in November 2026.
+By default the proxy uses Copilot's native Messages endpoint whenever the catalog offers it for the model. It never replays a request through another transport, and an explicit legacy Chat Completions adapter remains available. See [Transports](docs/configuration.md#transports). The proxy was last verified with Claude Code 2.1.354 in December 2026.
 
 ### Auto mode
 
