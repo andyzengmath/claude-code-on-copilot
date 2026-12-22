@@ -1,37 +1,18 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
-import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { readFile, writeFile, rm } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
-import { execFile } from "node:child_process"
-import { promisify } from "node:util"
+import { execFileAsync, TOKEN, OTHER_TOKEN, credentials, fixture } from "./test-helpers/credentials.mjs"
 
-const execFileAsync = promisify(execFile)
-const credentialsUrl = new URL("./credentials.mjs", import.meta.url)
 const authUrl = new URL("./auth.mjs", import.meta.url)
 const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
-// All values below are fixtures, never credentials from the user's environment.
-const TOKEN = "test-only-oauth-fixture"
-const OTHER_TOKEN = "test-only-replacement-fixture"
-
-async function credentials() {
-  assert.ok(existsSync(credentialsUrl), "the shared credentials module must exist")
-  return import(credentialsUrl.href)
-}
 
 async function authentication() {
   const source = await readFile(authUrl, "utf8")
   assert.ok(/export async function authenticate\b/.test(source),
     "auth.mjs must export the real workflow without running the CLI on import")
   return import(authUrl.href)
-}
-
-async function fixture(t) {
-  const dir = await mkdtemp(join(tmpdir(), "copilot-auth-test-"))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-  return { dir, filePath: join(dir, "auth fixture & private.json") }
 }
 
 function response(data, status = 200) {

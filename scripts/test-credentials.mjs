@@ -1,29 +1,10 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
-import fsPromises, { mkdtemp, readFile, writeFile, readdir, rm, stat, chmod, mkdir } from "node:fs/promises"
+import fsPromises, { readFile, writeFile, readdir, rm, stat, chmod, mkdir } from "node:fs/promises"
 import { syncBuiltinESMExports } from "node:module"
-import { homedir, tmpdir } from "node:os"
+import { homedir } from "node:os"
 import { join } from "node:path"
-import { execFile } from "node:child_process"
-import { promisify } from "node:util"
-
-const execFileAsync = promisify(execFile)
-const credentialsUrl = new URL("./credentials.mjs", import.meta.url)
-// All values below are fixtures, never credentials from the user's environment.
-const TOKEN = "test-only-oauth-fixture"
-const OTHER_TOKEN = "test-only-replacement-fixture"
-
-async function credentials() {
-  assert.ok(existsSync(credentialsUrl), "the shared credentials module must exist")
-  return import(credentialsUrl.href)
-}
-
-async function fixture(t) {
-  const dir = await mkdtemp(join(tmpdir(), "copilot-auth-test-"))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-  return { dir, filePath: join(dir, "auth fixture & private.json") }
-}
+import { execFileAsync, credentialsUrl, TOKEN, OTHER_TOKEN, credentials, fixture } from "./test-helpers/credentials.mjs"
 
 async function windowsAcl(filePath) {
   // Pass the fixture path through the environment, never interpolate it into a shell command.

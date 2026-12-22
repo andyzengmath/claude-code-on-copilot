@@ -1,3 +1,4 @@
+// Launcher tests of the local key and of reusing a running proxy; the others are in test-launcher-docker.mjs and test-launcher-node.mjs.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHmac, randomUUID } from "node:crypto"

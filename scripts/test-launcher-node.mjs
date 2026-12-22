@@ -1,3 +1,4 @@
+// Launcher tests of the package command and of the Node fallback and its log; the others are in test-launcher.mjs and test-launcher-docker.mjs.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"

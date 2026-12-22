@@ -1,3 +1,4 @@
+// Launcher tests of Docker restarts and of the checks before Docker starts; the others are in test-launcher.mjs and test-launcher-node.mjs.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash, createHmac } from "node:crypto"
