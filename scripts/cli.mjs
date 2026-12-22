@@ -10,10 +10,25 @@ import { fileURLToPath } from "node:url"
 const name = "claude-code-on-copilot"
 const repository = "https://github.com/andyzengmath/claude-code-on-copilot"
 
+// The tag of this version's release on GitHub, which the messages below name.
+// Read here rather than from version.mjs, which also hashes every script.
+function releaseTag() {
+  try {
+    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+    if (typeof version === "string" && /^[0-9A-Za-z.+-]{1,64}$/.test(version)) return `v${version}`
+  } catch {
+    // Deliberately empty: without a readable version, the messages name main.
+  }
+  return undefined
+}
+const release = releaseTag()
+const docs = `${repository}/blob/${release ?? "main"}`
+
 // How the user runs this command, for the messages that name it. npx sets no
 // variable with the package as typed, but records it in the folder whose
 // node_modules holds this package. Until the npm release, the bare name would
-// install whichever package registers it.
+// install whichever package registers it, so the fallback names this
+// version's release on GitHub, as the README's commands do.
 function invokedAs() {
   if (process.env.npm_lifecycle_event !== "npx") return name
   let packages
@@ -24,7 +39,8 @@ function invokedAs() {
   }
   const spec = Array.isArray(packages) && packages.length === 1 ? packages[0] : undefined
   // Printable and without spaces, so that it can be copied as shown.
-  return typeof spec === "string" && /^[\x21-\x7e]+$/.test(spec) ? `npx ${spec}` : `npx github:andyzengmath/${name}`
+  if (typeof spec === "string" && /^[\x21-\x7e]+$/.test(spec)) return `npx ${spec}`
+  return `npx github:andyzengmath/${name}${release ? `#${release}` : ""}`
 }
 const self = invokedAs()
 const usage = `Usage: ${self} [command]
@@ -41,7 +57,7 @@ Commands:
   --version         Show the version
 
 The proxy reads its settings from environment variables:
-${repository}/blob/main/docs/configuration.md`
+${docs}/docs/configuration.md`
 
 async function run(failure, work) {
   try {
@@ -71,7 +87,7 @@ function findBash() {
 async function launch(args) {
   const bash = findBash()
   if (!bash) {
-    throw new Error(`it needs Git Bash, which was not found. Run the proxy with ${self} instead, and start Claude Code as in ${repository}#windows-powershell`)
+    throw new Error(`it needs Git Bash, which was not found. Run the proxy with ${self} instead, and start Claude Code as in ${docs}/README.md#windows-powershell`)
   }
   let script = fileURLToPath(new URL("./launch.sh", import.meta.url))
   // The launcher finds its directory with dirname, which needs forward slashes.

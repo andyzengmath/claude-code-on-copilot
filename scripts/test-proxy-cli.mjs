@@ -263,7 +263,7 @@ test("without a saved sign-in, startup names the sign-in command for the way the
     [cliFile, {}, "claude-code-on-copilot auth"],
     [await npxInstall(t, { _npx: { packages: [typed] } }), npx, `npx ${typed} auth`],
     // Until the npm release, the bare name would install whichever package registers it.
-    [await npxInstall(t), npx, "npx github:andyzengmath/claude-code-on-copilot auth"],
+    [await npxInstall(t), npx, `npx github:andyzengmath/claude-code-on-copilot#v${VERSION} auth`],
     // The package command's launcher starts the proxy script with the package command's sign-in.
     [proxyFile, { COPILOT_SIGN_IN_COMMAND: `npx ${typed} auth` }, `npx ${typed} auth`],
   ]) {
@@ -290,7 +290,10 @@ test("after signing in, the package command names its own launch as the next ste
 
 test("the package command shows its usage for --help, and fails on an unknown command or argument instead of starting", async (t) => {
   const env = await environment(t)
-  assert.match((await exec(process.execPath, [cliFile, "--help"], { env, timeout: 15000 })).stdout, /^Usage: /)
+  const help = (await exec(process.execPath, [cliFile, "--help"], { env, timeout: 15000 })).stdout
+  assert.match(help, /^Usage: /)
+  // The settings of the version that runs, not of main.
+  assert.ok(help.includes(`/blob/v${VERSION}/docs/configuration.md`), help)
   for (const args of [["atuh"], ["auth", "extra"]]) {
     // A sign-in that starts anyway fails on its first request instead of reaching GitHub.
     const typo = await exec(process.execPath, ["--import", fetchFixture, cliFile, ...args], {
@@ -306,6 +309,18 @@ test("the package command prints its package's version", async (t) => {
   const manifest = join(dirname(cli), "..", "package.json")
   await writeFile(manifest, JSON.stringify({ ...JSON.parse(await readFile(manifest, "utf8")), version: "9.8.7-fixture" }))
   assert.equal((await exec(process.execPath, [cli, "--version"], { env: await environment(t), timeout: 15000 })).stdout, "9.8.7-fixture\n")
+})
+
+// The README's commands install a tagged release, so raising the version must move them to its tag.
+test("the README's npx commands, release tags and download link name this version's release", async () => {
+  const readme = await readFile(join(root, "README.md"), "utf8")
+  const specs = readme.match(/github:andyzengmath\/claude-code-on-copilot(?:#[\w.+-]*\w)?/gi) ?? []
+  const tags = readme.match(/#v\d[\w.+-]*\w/g) ?? []
+  const downloads = readme.match(/claude-code-on-copilot\/(?:archive|zipball|tarball|zip|tar\.gz)\/[^\s`"',)]*/gi) ?? []
+  assert.ok(specs.length > 0 && downloads.length > 0)
+  assert.deepEqual(new Set(specs), new Set([`github:andyzengmath/claude-code-on-copilot#v${VERSION}`]))
+  assert.deepEqual(new Set(tags), new Set([`#v${VERSION}`]))
+  assert.deepEqual(new Set(downloads), new Set([`claude-code-on-copilot/archive/refs/tags/v${VERSION}.zip`]))
 })
 
 test("on Windows, launch runs Git Bash by its full path, never a bash.exe from the current directory or WSL's", {
