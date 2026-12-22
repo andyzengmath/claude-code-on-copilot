@@ -86,15 +86,18 @@ BASE_URL="$DIRECT_BASE_URL"
 LEGACY_PROXY=false
 # The build that the last proxy proven healthy reports, if any.
 PROXY_BUILD=""
+# Whether that proxy reads the sign-in that COPILOT_AUTH_FILE holds: "same",
+# "other", or empty when it doesn't say or the launcher can't read the file.
+PROXY_AUTH=""
 
 # The proxy proves that it holds our key by answering a fresh nonce with an
 # HMAC under the key, so the key is never sent to, and Claude Code is never
 # pointed at, a listener that does not already hold it. The key reaches node
 # through its environment: other local users can read command lines, not it.
 healthy() {
-    local status=0
-    PROXY_BUILD="$(PROBE_URL="$1" PROXY_API_KEY="$API_KEY" node -e '
-        const { createHmac, randomBytes, timingSafeEqual } = require("node:crypto");
+    local status=0 answer
+    answer="$(PROBE_URL="$1" PROXY_API_KEY="$API_KEY" PROBE_AUTH_FILE="$COPILOT_AUTH_FILE" node -e '
+        const { createHash, createHmac, randomBytes, timingSafeEqual } = require("node:crypto");
         const http = require("node:http");
         setTimeout(() => process.exit(1), 4500).unref();
         const get = (path) => new Promise((resolve) => {
@@ -111,6 +114,11 @@ healthy() {
             request.on("timeout", () => request.destroy());
             request.on("error", () => process.exit(1));
         });
+        const proves = (value, message) => {
+            const expected = createHmac("sha256", process.env.PROXY_API_KEY).update(message).digest();
+            const proof = Buffer.from(typeof value === "string" ? value : "", "hex");
+            return proof.length === expected.length && timingSafeEqual(proof, expected);
+        };
         (async () => {
             const nonce = randomBytes(16).toString("hex");
             let { status, body } = await get(`/health?nonce=${nonce}`);
@@ -118,14 +126,24 @@ healthy() {
             if (status === 404) ({ status, body } = await get("/health"));
             if (status !== 200 || body?.status !== "ok" || body.provider !== "github-copilot") process.exit(1);
             if (body.api_key_required !== true) process.exit(2);
-            const expected = createHmac("sha256", process.env.PROXY_API_KEY).update(`claude-code-copilot health ${nonce}`).digest();
-            const proof = Buffer.from(typeof body.key_proof === "string" ? body.key_proof : "", "hex");
-            if (proof.length !== expected.length || !timingSafeEqual(proof, expected)) process.exit(1);
-            // Print the build the proxy reports, if any, for warn_if_other_build.
-            if (typeof body.build !== "string") process.exit(0);
-            process.stdout.write(/^[0-9a-f]{12}$/.test(body.build) ? body.build : "unknown", () => process.exit(0));
+            if (!proves(body.key_proof, `claude-code-copilot health ${nonce}`)) process.exit(1);
+            // Print the build the proxy reports, if any, for warn_if_other_build,
+            // and whether it reads the sign-in in the auth file here.
+            const build = typeof body.build !== "string" ? "" : /^[0-9a-f]{12}$/.test(body.build) ? body.build : "unknown";
+            let auth = "";
+            if (typeof body.auth_proof === "string") {
+                try {
+                    const digest = createHash("sha256").update(require("node:fs").readFileSync(process.env.PROBE_AUTH_FILE)).digest("hex");
+                    auth = proves(body.auth_proof, `claude-code-copilot auth ${nonce} ${digest}`) ? "same" : "other";
+                } catch {
+                    // Without the file here, there is nothing to compare.
+                }
+            }
+            process.stdout.write(`${build} ${auth}`, () => process.exit(0));
         })();
     ' 2>/dev/null)" || status=$?
+    PROXY_BUILD="${answer% *}"
+    PROXY_AUTH="${answer##* }"
     if [ "$status" = 2 ]; then LEGACY_PROXY=true; fi
     return "$status"
 }
@@ -147,7 +165,7 @@ shown() {
 
 # A reused proxy keeps running the code it started with, for example from
 # before a git pull or a newer npx install. Say so, and how to restart it:
-# the launcher never stops a proxy that other sessions may be using.
+# the launcher doesn't restart a proxy that other sessions may be using for that.
 warn_if_other_build() {
     local build
     build="$(node --input-type=module -e '
@@ -164,6 +182,12 @@ warn_if_other_build() {
         echo "Warning: the proxy on port $PORT reports no build, so it is older than this launcher (build $build)." >&2
     fi
     echo "  A proxy keeps running the code it started with. To use this version, restart it:" >&2
+    docker_recreate_command
+    echo "    Node:    stop the node process that serves port $PORT, then run this launcher again" >&2
+}
+
+# How to rebuild and recreate this project's Docker proxy with this launcher's settings.
+docker_recreate_command() {
     printf '    Docker:  COPILOT_AUTH_FILE=%q COPILOT_PROXY_KEY_FILE=%q COPILOT_PROXY_PORT=%q \\\n' \
         "$COPILOT_AUTH_FILE" "$COPILOT_PROXY_KEY_FILE" "$PORT" >&2
     # Compose passes the package command's sign-in to the proxy, which names it in errors.
@@ -171,33 +195,49 @@ warn_if_other_build() {
         printf '               COPILOT_SIGN_IN_COMMAND=%q \\\n' "$COPILOT_SIGN_IN_COMMAND" >&2
     fi
     printf '               docker compose -f %q up -d --build --force-recreate --no-deps proxy\n' "$PROJECT_DIR/docker-compose.yml" >&2
-    echo "    Node:    stop the node process that serves port $PORT, then run this launcher again" >&2
 }
 
-# Compose mounts each credential file by itself, so a running container can
-# keep seeing a file after it is replaced, as signing in again replaces the
-# auth file; a restart binds the files again. Restart this project's container
-# if it serves this port and a credential file changed after it started.
-restart_if_credentials_changed() {
-    local id
-    command -v docker > /dev/null 2>&1 || return 0
-    id="$(cd "$PROJECT_DIR" && docker compose ps -q proxy 2>/dev/null | head -n 1)" || return 0
-    [ -n "$id" ] || return 0
-    docker inspect "$id" 2>/dev/null | node -e '
-        const fs = require("node:fs");
-        const [container] = JSON.parse(fs.readFileSync(0, "utf8"));
-        const started = Date.parse(container.State.StartedAt);
+# The proxy proved that it doesn't read the sign-in that COPILOT_AUTH_FILE
+# holds. Compose mounts the auth file by itself, so a running container keeps
+# reading the file that a new sign-in replaced until it restarts. Restart this
+# project's container if it is the proxy on this port and mounts this file;
+# leave any other proxy as it is.
+use_current_sign_in() {
+    local id="" mounted
+    echo "The proxy on port $PORT doesn't read the sign-in in $(shown "$COPILOT_AUTH_FILE"); checking whether it is this project's Docker container..."
+    if command -v docker > /dev/null 2>&1; then
+        id="$(cd "$PROJECT_DIR" && docker compose ps -q proxy 2>/dev/null | head -n 1)" || id=""
+    fi
+    # Succeeds for a running container that publishes this port, and prints
+    # the auth file it mounts if that is another file.
+    if [ -z "$id" ] || ! mounted="$(docker inspect "$id" 2>/dev/null | node -e '
+        const path = require("node:path");
+        const [container] = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
         const serves = (container.NetworkSettings.Ports?.["18080/tcp"] ?? []).some((binding) => binding.HostPort === process.argv[1]);
-        const changed = process.argv.slice(2).some((file) => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs > started);
-        process.exit(container.State.Running && serves && changed ? 0 : 1);
-    ' "$PORT" "$COPILOT_AUTH_FILE" "$COPILOT_PROXY_KEY_FILE" 2>/dev/null || return 0
-    echo "The sign-in or local key file changed after the Docker proxy on port $PORT started; restarting it so that it reads the new file."
+        if (!container.State.Running || !serves) process.exit(1);
+        const source = container.Mounts?.find((mount) => mount.Destination === "/run/secrets/copilot-auth.json")?.Source ?? "";
+        const same = (file) => process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file);
+        if (!source || same(source) !== same(process.argv[2])) process.stdout.write(source || "no auth file");
+    ' "$PORT" "$COPILOT_AUTH_FILE" 2>/dev/null)"; then
+        echo "Warning: no container of this project serves port $PORT, so the launcher leaves that proxy as it is, and Claude Code gets the sign-in it reads. To use the one in $(shown "$COPILOT_AUTH_FILE"), restart that proxy with COPILOT_AUTH_FILE set to it." >&2
+        return 0
+    fi
+    if [ -n "$mounted" ]; then
+        echo "Warning: this project's Docker proxy reads $mounted, so restarting it wouldn't help. To use $(shown "$COPILOT_AUTH_FILE"), recreate it:" >&2
+        docker_recreate_command
+        return 0
+    fi
+    echo "It is, and it still reads the auth file from before a new sign-in replaced it; restarting it..."
     if (cd "$PROJECT_DIR" && docker compose restart proxy) && wait_ready; then
-        echo "✓ Docker proxy restarted"
+        if [ "$PROXY_AUTH" = other ]; then
+            echo "Warning: after its restart, the Docker proxy still doesn't read the sign-in in $(shown "$COPILOT_AUTH_FILE"). See: docker compose logs proxy" >&2
+        else
+            echo "✓ Docker proxy restarted"
+        fi
     elif healthy "$BASE_URL"; then
-        echo "Warning: the Docker proxy could not be restarted, so it may still use the old sign-in." >&2
+        echo "Warning: the Docker proxy could not be restarted, so it still reads the old sign-in." >&2
     else
-        echo "✗ The Docker proxy did not become ready after its restart." >&2
+        echo "✗ The Docker proxy did not become ready after its restart. See: docker compose logs proxy, in $(shown "$PROJECT_DIR")" >&2
         exit 1
     fi
 }
@@ -255,7 +295,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if healthy "$BASE_URL"; then
-    restart_if_credentials_changed
+    if [ "$PROXY_AUTH" = other ]; then use_current_sign_in; fi
     echo "✓ Reusing compatible proxy on port $PORT"
     warn_if_other_build
 elif port_open "$CLIENT_HOST"; then
@@ -268,7 +308,7 @@ else
         BASE_URL="$DOCKER_BASE_URL"
         if healthy "$BASE_URL"; then
             DOCKER_READY=true
-            restart_if_credentials_changed
+            if [ "$PROXY_AUTH" = other ]; then use_current_sign_in; fi
             echo "✓ Reusing compatible proxy on port $PORT"
             warn_if_other_build
         elif port_open 127.0.0.1; then

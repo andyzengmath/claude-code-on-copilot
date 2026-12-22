@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { createHmac, randomUUID } from "node:crypto"
+import { createHash, createHmac, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import net from "node:net"
 import { tmpdir } from "node:os"
@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import test from "node:test"
 import { onlyAllows, savePrivateJson } from "./credentials.mjs"
 import { fixture } from "./test-helpers/gateway.mjs"
+import { BUILD } from "./version.mjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
 const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
@@ -236,52 +237,119 @@ test("launcher does not compare a reused proxy's build ID that is not one", opti
   assert.doesNotMatch(result.stderr, /Warning: the proxy/)
 })
 
-// Compose mounts each credential file by itself, so a running container can
-// keep seeing a file that signing in again has replaced, until it restarts.
-for (const [changed, restarts] of [["auth", true], ["key", true], ["neither", false], ["other port", false]]) {
-  const when = { auth: "the sign-in changed after it started", key: "the local key file changed after it started",
-    neither: "both files are older than it", "other port": "it serves another port" }[changed]
-  test(`before reusing this project's Docker proxy, the launcher ${restarts ? "restarts it" : "leaves it running"} when ${when}`, options, async (t) => {
-    const f = await fixture(t, () => assert.fail("no upstream calls expected"))
-    const port = f.server.address().port
-    const { env, directory } = await setup(t, port, f.key)
-    const now = Date.now()
-    const earlier = new Date(now - 120000)
-    if (changed === "auth") await utimes(env.COPILOT_PROXY_KEY_FILE, earlier, earlier)
-    if (changed === "key") await utimes(env.COPILOT_AUTH_FILE, earlier, earlier)
-    env.TEST_DOCKER_CALLS = join(directory, "docker-calls")
-    env.TEST_DOCKER_INSPECT = join(directory, "inspect.json")
-    await writeFile(env.TEST_DOCKER_INSPECT, JSON.stringify([{
-      State: { Running: true, StartedAt: new Date(changed === "neither" ? now + 60000 : now - 60000).toISOString() },
-      NetworkSettings: { Ports: { "18080/tcp": [{ HostIp: "127.0.0.1", HostPort: String(changed === "other port" ? port + 1 : port) }] } },
-    }]))
-    await writeFile(join(directory, "docker"), `#!/bin/bash
+// A Docker proxy keeps reading the auth file that it mounted after a new
+// sign-in replaced it, until it restarts. The proxy proves which sign-in it
+// reads, and the launcher asks Docker only when that isn't the one here.
+// `reads`: "current", or "old" until a fake restart; `container`: whether
+// Compose lists this project's container; `mounts`: the auth file it mounts.
+async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok" }) {
+  const key = "launcher-fixture-key"
+  let env
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost")
+    if (url.pathname === "/fixture-stop") {
+      res.end()
+      server.close()
+      server.closeAllConnections()
+      return
+    }
+    const nonce = url.searchParams.get("nonce")
+    const digest = reads === "current" || existsSync(env.TEST_RESTARTED)
+      ? createHash("sha256").update(await readFile(env.COPILOT_AUTH_FILE)).digest("hex") : "0".repeat(64)
+    res.writeHead(nonce ? 200 : 400, { "content-type": "application/json" })
+    res.end(JSON.stringify(nonce ? {
+      status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build: BUILD,
+      key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+      auth_proof: createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex"),
+    } : {}))
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) })
+  const port = server.address().port
+  const fixtures = await setup(t, port, key)
+  env = fixtures.env
+  Object.assign(env, {
+    TEST_DOCKER_CALLS: join(fixtures.directory, "docker-calls"),
+    TEST_DOCKER_INSPECT: join(fixtures.directory, "inspect.json"),
+    TEST_DOCKER_PS: container ? "fixture-container" : "",
+    TEST_DOCKER_RESTART: restart,
+    TEST_RESTARTED: join(fixtures.directory, "restarted"),
+    TEST_STOP_URL: `http://127.0.0.1:${port}/fixture-stop`,
+  })
+  await writeFile(env.TEST_DOCKER_INSPECT, JSON.stringify([{
+    State: { Running: true },
+    NetworkSettings: { Ports: { "18080/tcp": [{ HostIp: "127.0.0.1", HostPort: String(port) }] } },
+    Mounts: [{ Type: "bind", Source: mounts ?? env.COPILOT_AUTH_FILE, Destination: "/run/secrets/copilot-auth.json" }],
+  }]))
+  await writeFile(join(fixtures.directory, "docker"), `#!/bin/bash
 printf '%s|%s|%s\\n' "$("$TEST_REAL_NODE" -p 'process.cwd()')" "$COPILOT_AUTH_FILE" "$*" >> "$TEST_DOCKER_CALLS"
 case "$1 $2" in
-  "compose ps") echo fixture-container ;;
+  "compose ps") printf '%s\\n' "$TEST_DOCKER_PS" ;;
   "inspect fixture-container") cat "$TEST_DOCKER_INSPECT" ;;
-  "compose restart") ;;
+  "compose restart")
+    if [[ "$TEST_DOCKER_RESTART" == ok ]]; then : > "$TEST_RESTARTED"; exit 0; fi
+    if [[ "$TEST_DOCKER_RESTART" == gone ]]; then "$TEST_REAL_NODE" -e 'fetch(process.argv[1]).catch(() => {})' "$TEST_STOP_URL"; fi
+    exit 1 ;;
   *) exit 1 ;;
 esac
 `, { mode: 0o755 })
-    const result = await launch(t, env)
-    assert.equal(result.code, 0, result.stderr)
-    assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
-    // Compose finds this project from the checkout's folder, with the launcher's credential paths.
-    const calls = existsSync(env.TEST_DOCKER_CALLS) ? (await readFile(env.TEST_DOCKER_CALLS, "utf8")).trim().split("\n") : []
-    const inProject = (args) => calls.includes(`${resolve(root)}|${env.COPILOT_AUTH_FILE}|${args}`)
-    assert.ok(inProject("compose ps -q proxy"), calls.join("\n"))
-    assert.equal(inProject("compose restart proxy"), restarts, calls.join("\n"))
-    assert.equal(calls.some((call) => /^(?:compose )?(?:up|down|stop|rm|kill)\b/.test(call.split("|").pop())), false, calls.join("\n"))
-    if (restarts) {
-      assert.match(result.stdout, new RegExp(`The sign-in or local key file changed after the Docker proxy on port ${port} started; restarting it so that it reads the new file\\.\\n`))
-      const restarted = result.stdout.indexOf("✓ Docker proxy restarted\n")
-      assert.ok(restarted >= 0 && restarted < result.stdout.indexOf("Starting Claude Code"), result.stdout)
-    } else {
-      assert.doesNotMatch(result.stdout, /restart/i)
-    }
-  })
+  const result = await launch(t, env)
+  const calls = existsSync(env.TEST_DOCKER_CALLS) ? (await readFile(env.TEST_DOCKER_CALLS, "utf8")).trim().split("\n") : []
+  // Compose finds this project from the checkout's folder, with the launcher's credential paths.
+  const ran = (args) => calls.includes(`${resolve(root)}|${env.COPILOT_AUTH_FILE}|${args}`)
+  assert.equal(calls.some((call) => /^(?:compose )?(?:up|down|stop|rm|kill)\b/.test(call.split("|").pop())), false, calls.join("\n"))
+  return { result, calls, ran, port, env }
 }
+
+test("launcher reuses a proxy that proves it reads the current sign-in without asking Docker", options, async (t) => {
+  const { result, calls } = await reuseProvingProxy(t, { reads: "current" })
+  assert.equal(result.code, 0, result.stderr)
+  assert.deepEqual(calls, [])
+  assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
+})
+
+test("launcher restarts this project's Docker proxy that still reads an old sign-in, then reuses it", options, async (t) => {
+  const { result, ran, port, env } = await reuseProvingProxy(t, { reads: "old" })
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(ran("compose ps -q proxy") && ran("compose restart proxy"), result.stderr)
+  assert.match(result.stdout, new RegExp(`^The proxy on port ${port} doesn't read the sign-in in .+; checking whether it is this project's Docker container\\.\\.\\.\\n` +
+    "It is, and it still reads the auth file from before a new sign-in replaced it; restarting it\\.\\.\\.\\n✓ Docker proxy restarted\\n✓ Reusing compatible proxy", "m"))
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
+test("launcher leaves a proxy that reads another sign-in but isn't this project's container, and says so", options, async (t) => {
+  const { result, ran, port } = await reuseProvingProxy(t, { reads: "old", container: false })
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(ran("compose ps -q proxy"), result.stderr)
+  assert.equal(ran("compose restart proxy"), false)
+  assert.match(result.stderr, new RegExp(`Warning: no container of this project serves port ${port}, so the launcher leaves that proxy as it is`))
+})
+
+test("launcher doesn't restart this project's container when it mounts another auth file, and says how to recreate it", options, async (t) => {
+  const other = join(tmpdir(), "another account's auth.json")
+  const { result, ran } = await reuseProvingProxy(t, { reads: "old", mounts: other })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(ran("compose restart proxy"), false)
+  assert.ok(result.stderr.includes(`Warning: this project's Docker proxy reads ${other}, so restarting it wouldn't help.`), result.stderr)
+  assert.match(result.stderr, /docker compose -f \S*docker-compose\.yml up -d --build --force-recreate --no-deps proxy/)
+})
+
+test("launcher keeps using the Docker proxy, with a warning, when its restart fails", options, async (t) => {
+  const { result, ran, env } = await reuseProvingProxy(t, { reads: "old", restart: "fail" })
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(ran("compose restart proxy"))
+  assert.match(result.stderr, /^Warning: the Docker proxy could not be restarted, so it still reads the old sign-in\.$/m)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
+test("launcher stops, and points to the container's log, when the Docker proxy is gone after its restart", options, async (t) => {
+  const { result, ran, env } = await reuseProvingProxy(t, { reads: "old", restart: "gone" })
+  assert.equal(result.code, 1)
+  assert.ok(ran("compose restart proxy"))
+  assert.match(result.stderr, /^✗ The Docker proxy did not become ready after its restart\. See: docker compose logs proxy/m)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
 
 test("the package command's launch passes Claude Code's arguments through the launcher", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
