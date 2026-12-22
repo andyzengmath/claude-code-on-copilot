@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { domainToASCII } from "node:url"
 import { isRoutable } from "./models.mjs"
 import { parseRetryAfterMs, ProxyError } from "./runtime.mjs"
@@ -318,17 +318,25 @@ function refusalPause(response) {
 // Hosted search for one proxy. `client` is the upstream client for
 // /responses. After /responses refuses, rate-limits or times out, hosted
 // search pauses instead of paying for a failing call before every provider search.
+// Like the model catalog, the pause belongs to one sign-in: another account,
+// such as one from `auth --switch`, still searches.
 export function createHostedSearch({ catalog, client, config, logger, warnOnce }) {
-  let pausedUntil = 0
+  // When the pause ends, by a hash of the token, for the last four sign-ins paused.
+  const pausedUntil = new Map()
   // Returns the pause, capped at one hour.
-  function pause(ms) {
+  function pause(account, ms) {
     const duration = Math.min(ms, 3600000)
-    if (duration > 0) pausedUntil = Math.max(pausedUntil, Date.now() + duration)
+    if (duration > 0) {
+      const until = Math.max(pausedUntil.get(account) ?? 0, Date.now() + duration)
+      pausedUntil.delete(account)
+      pausedUntil.set(account, until)
+      while (pausedUntil.size > 4) pausedUntil.delete(pausedUntil.keys().next().value)
+    }
     return duration
   }
-  // Whether hosted search is paused; if so, logs that provider search answers.
-  function paused() {
-    const remaining = pausedUntil - Date.now()
+  // Whether hosted search is paused for this sign-in; if so, logs that provider search answers.
+  function paused(account) {
+    const remaining = (pausedUntil.get(account) ?? 0) - Date.now()
     if (remaining > 0) logger.log(`  search: providers (hosted search paused for ${Math.ceil(remaining / 1000)}s)`)
     return remaining > 0
   }
@@ -339,7 +347,8 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
   // search; `usage` holds the tokens and searches of a hosted answer that was
   // received but rejected.
   return async function hostedSearch({ body, settings, model, token, signal }) {
-    if (paused()) return { message: null }
+    const account = createHash("sha256").update(token).digest("hex")
+    if (paused(account)) return { message: null }
     let upstream
     let data
     let deadline
@@ -369,10 +378,10 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
       upstream = await client.request("/responses", buildHostedSearchRequest(body, settings, config, info), {
         token, headers: {}, signal: AbortSignal.any([signal, deadline.signal]),
         // A search that waited for admission is not sent when another search's
-        // answer paused hosted search meanwhile: throwing here stops the fetch
-        // and releases the admission permit.
+        // answer paused hosted search for its sign-in meanwhile: throwing here
+        // stops the fetch and releases the admission permit.
         onDispatch: () => {
-          if (paused()) {
+          if (paused(account)) {
             skipped = true
             throw new ProxyError(503, "Hosted web search is paused")
           }
@@ -407,7 +416,7 @@ export function createHostedSearch({ catalog, client, config, logger, warnOnce }
       // raised before the request was sent, such as the shared admission
       // gate's cooldown, a full queue, or a queue wait past the deadline, says
       // nothing about hosted search.
-      const duration = pause(Math.max(timedOut ? 60000 : 0, response?.ok === false ? refusalPause(response) : 0))
+      const duration = pause(account, Math.max(timedOut ? 60000 : 0, response?.ok === false ? refusalPause(response) : 0))
       const pauseNote = duration > 0 ? ` for the next ${Math.ceil(duration / 1000)}s` : ""
       if (timedOut) {
         logger.warn(`Hosted web search timed out${deadline.signal.aborted ? ` after ${config.searchTimeoutMs}ms` : ""}; using provider search${pauseNote}`)

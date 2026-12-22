@@ -354,6 +354,53 @@ test("hosted messages stream as standard Anthropic events without splitting char
   assert.deepEqual(reassembled(events.map((event) => event.data)), message)
 })
 
+// After `auth --switch`, the proxy sends another account's token, which the
+// previous account's refusal must not keep from hosted search.
+test("a refused hosted search pauses hosted search only for its sign-in, also for searches waiting for admission", async () => {
+  const waiting = []
+  const sent = []
+  const upstream = (response) => ({ response, text: () => response.text(), dispose() {} })
+  const client = {
+    // Each request waits for admission until the test admits it.
+    request: (path, payload, { token, onDispatch }) => new Promise((resolve, reject) => {
+      waiting.push(() => {
+        try { onDispatch() } catch (error) { reject(error); return }
+        sent.push(token)
+        resolve(upstream(token === "account-a"
+          ? Response.json({ error: { message: "forbidden" } }, { status: 403 })
+          : Response.json(lunaResponse())))
+      })
+    }),
+  }
+  const hostedSearch = createHostedSearch({
+    catalog: { get: async () => [{ ...luna, policy: { state: "enabled" } }] },
+    client, config: { ...config, webSearchModel: luna.id }, logger: { log() {}, warn() {} }, warnOnce() {},
+  })
+  const body = nestedSearch()
+  const search = (token) => hostedSearch({ body, settings: settingsFor(body), model: body.model, token, signal: new AbortController().signal })
+  const settled = () => new Promise((resolve) => setImmediate(resolve))
+  const refused = search("account-a")
+  const queuedA = search("account-a")
+  const queuedB = search("account-b")
+  await settled()
+  assert.equal(waiting.length, 3)
+  waiting[0]()
+  assert.equal((await refused).message, null)
+  waiting[1]()
+  waiting[2]()
+  assert.equal((await queuedA).message, null)
+  assert.ok((await queuedB).message, "the other account's waiting search is sent")
+  assert.deepEqual(sent, ["account-a", "account-b"])
+  // Later searches: the refused account skips hosted search at once, and the other still uses it.
+  assert.equal((await search("account-a")).message, null)
+  const later = search("account-b")
+  await settled()
+  assert.equal(waiting.length, 4)
+  waiting[3]()
+  assert.ok((await later).message)
+  assert.deepEqual(sent, ["account-a", "account-b", "account-b"])
+})
+
 // The deadline also covers waiting for admission. Only a search Copilot had at
 // least half the deadline to answer is marked as stalled, which moves later
 // Copilot requests to new connections.
