@@ -454,6 +454,23 @@ test("a proxy that the launcher starts after its log passed 10 MiB begins a new 
   assert.doesNotMatch(current, /earlier proxy line/)
 })
 
+// The umask that keeps a new log private doesn't change an existing folder or file.
+test("launcher makes an existing proxy log and its folder private", {
+  ...options, skip: process.platform === "win32" ? "POSIX permissions only" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const log = proxyLog(env, port)
+  await mkdir(dirname(log), { recursive: true })
+  await writeFile(log, "an earlier proxy's line\n")
+  await chmod(dirname(log), 0o755)
+  await chmod(log, 0o644)
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal((await stat(dirname(log))).mode & 0o777, 0o700)
+  assert.equal((await stat(log)).mode & 0o777, 0o600)
+})
+
 test("launcher shell tracing cannot print the local API key", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
   const { env } = await setup(t, f.server.address().port, f.key)

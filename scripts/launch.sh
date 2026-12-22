@@ -321,7 +321,10 @@ else
         # Keep one earlier log: a proxy that starts after the file passed 10 MiB begins a new one.
         if [ -f "$PROXY_LOG" ] && [ "$(wc -c < "$PROXY_LOG")" -gt 10485760 ]; then mv -f "$PROXY_LOG" "$PROXY_LOG.1" 2>/dev/null || true; fi
         # Private: the log names the models used and, with COPILOT_LOG_SEARCH_QUERIES=1, the searches.
-        if ! (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG") 2>/dev/null; then
+        if (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG") 2>/dev/null; then
+            # The umask covers only a new folder or file. Git Bash keeps Windows' permissions.
+            [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] || chmod go-rwx "$LOG_DIR" "$PROXY_LOG" 2>/dev/null || true
+        else
             # The file only keeps the proxy's lines out of Claude Code's screen, so it is no reason to stop.
             if ! PROXY_LOG="$(mktemp "${TMPDIR:-/tmp}/claude-code-on-copilot-proxy-$PORT.XXXXXX")"; then
                 echo "✗ Cannot create the proxy's log file in $(shown "$LOG_DIR") or ${TMPDIR:-/tmp}." >&2
