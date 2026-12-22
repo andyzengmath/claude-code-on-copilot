@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import fsPromises, { readFile, writeFile, readdir, rm, stat, chmod, mkdir } from "node:fs/promises"
+import fsPromises, { readFile, writeFile, readdir, rename, rm, stat, chmod, mkdir } from "node:fs/promises"
 import { syncBuiltinESMExports } from "node:module"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -54,11 +54,10 @@ test("readAuthToken reads only the specified fixture and rejects absent/invalid 
 })
 
 // Root, the proxy's user in Docker, doesn't check who can access a credential file.
-const restrictable = process.platform === "win32" ? "POSIX permissions only"
-  : process.getuid?.() === 0 && "root doesn't check who can access a credential file"
+const asRoot = process.getuid?.() === 0 && "root doesn't check who can access a credential file"
 
 test("a credential file other users can read, as older versions wrote it, is restricted when read", {
-  skip: restrictable,
+  skip: process.platform === "win32" ? "POSIX permissions only" : asRoot,
 }, async (t) => {
   const { readAuthToken } = await credentials()
   const { filePath } = await fixture(t)
@@ -69,7 +68,7 @@ test("a credential file other users can read, as older versions wrote it, is res
 })
 
 test("a credential file other users can change is restricted with a warning that they could have changed it", {
-  skip: restrictable,
+  skip: process.platform === "win32" ? "POSIX permissions only" : asRoot,
 }, async (t) => {
   const { getProxyKey } = await credentials()
   const { filePath } = await fixture(t)
@@ -80,6 +79,35 @@ test("a credential file other users can change is restricted with a warning that
   assert.equal((await stat(filePath)).mode & 0o777, 0o600)
   assert.equal(warn.mock.callCount(), 1)
   assert.match(warn.mock.calls[0].arguments[0], /^Warning: restricted .+; other users could have changed it\.$/)
+})
+
+// The proxy reads the sign-in for each request, and a new sign-in or a copy can
+// replace the file, or its permissions can change, while the proxy runs.
+test("a credential file is checked again when it is replaced or its permissions change", { skip: asRoot }, async (t) => {
+  const { getProxyKey, savePrivateJson } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  const expose = (path) => process.platform === "win32"
+    ? execFileAsync(join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe"), [path, "/grant", "*S-1-1-0:(R)"], { windowsHide: true })
+    : chmod(path, 0o644)
+  await savePrivateJson(filePath, { api_key: "fixture-key" })
+  const warn = t.mock.method(console, "warn", () => {})
+  const read = async (key, warnings) => {
+    assert.equal(await getProxyKey({ filePath, create: false }), key)
+    assert.equal(warn.mock.callCount(), warnings)
+    await assertPrivate(filePath)
+  }
+  await read("fixture-key", 0)
+  // Other users get access after a read, and again right after the restriction.
+  await expose(filePath)
+  await read("fixture-key", 1)
+  await expose(filePath)
+  await read("fixture-key", 2)
+  const replacement = join(dir, "replacement.json")
+  await writeFile(replacement, JSON.stringify({ api_key: "replaced-fixture-key" }))
+  await expose(replacement)
+  await rename(replacement, filePath)
+  await read("replaced-fixture-key", 3)
+  assert.ok(warn.mock.calls.every((call) => call.arguments[0].startsWith("Warning: ")))
 })
 
 test("a credential file another user owns is refused, unless root owns it or reads it, as in Docker", {

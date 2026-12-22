@@ -51,17 +51,24 @@ function checkOwner(target, info, label) {
 
 // Older versions wrote the token with default permissions (often 0644), and
 // other users may be able to read or change a file at a custom path. Restrict
-// such a file to the current user once per process, or say how to. Root, the
-// proxy's user in Docker, is exempt, as from the owner check: Docker Desktop
-// shows a file mounted from Windows as mode 0777, owned by root, and the
-// launcher checks the files on the host before Docker starts or restarts.
+// such a file to the current user, or say how to. The proxy reads the sign-in
+// for each request, and on Windows the check runs cacls, which is slow, so it
+// runs again only for another file at the path, or once a change has moved
+// the file's change time, as a change to its mode or, on Windows, its ACL does.
 const accessChecked = new Map()
 function restrictAccess(target, info, data) {
+  // Root, the proxy's user in Docker, is exempt, as from the owner check: Docker
+  // Desktop shows a file mounted from Windows as mode 0777, owned by root, and
+  // the launcher checks the files on the host before Docker starts or restarts.
   if (process.getuid?.() === 0) return
-  if (!accessChecked.has(target)) {
-    accessChecked.set(target, process.platform === "win32" ? restrictWindowsAccess(target, info, data) : restrictMode(target, info.mode))
+  const identity = `${info.dev}:${info.ino}:${info.mode}:${info.ctimeMs}`
+  if (accessChecked.get(target)?.identity !== identity) {
+    accessChecked.set(target, {
+      identity,
+      checked: process.platform === "win32" ? restrictWindowsAccess(target, info, data) : restrictMode(target, info.mode),
+    })
   }
-  return accessChecked.get(target)
+  return accessChecked.get(target).checked
 }
 
 async function restrictMode(target, mode) {
