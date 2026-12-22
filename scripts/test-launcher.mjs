@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { createHmac, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import net from "node:net"
 import { tmpdir } from "node:os"
@@ -80,6 +80,10 @@ exec "$TEST_REAL_NODE" "$@"
 `, { mode: 0o755 })
   await writeFile(join(directory, "docker"), "#!/bin/bash\nexit 1\n", { mode: 0o755 })
   await writeFile(join(directory, "claude"), '#!/bin/bash\nexec "$TEST_REAL_NODE" "$TEST_CLAUDE_APP" "$@"\n', { mode: 0o755 })
+  // The package command runs the first bash on PATH, Homebrew's on a Mac runner.
+  if (process.env.COPILOT_TEST_BASH && process.platform !== "win32") {
+    await symlink(process.env.COPILOT_TEST_BASH, join(directory, "bash"))
+  }
   await writeFile(env.TEST_CLAUDE_APP, `
 import { writeFile } from "node:fs/promises";
 const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
@@ -270,12 +274,23 @@ esac
 
 test("the package command's launch passes Claude Code's arguments through the launcher", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
-  const { env } = await setup(t, f.server.address().port, f.key)
+  const { env, directory } = await setup(t, f.server.address().port, f.key)
+  // Records which bash runs the launcher, which must be the one under test. Every
+  // bash reads BASH_ENV; the launcher's does so before it runs anything else.
+  if (process.platform !== "win32") {
+    env.TEST_LAUNCHER_BASH = join(directory, "bash-versions")
+    env.BASH_ENV = join(directory, "bash-env.sh")
+    await writeFile(env.BASH_ENV, 'printf "%s\\n" "$BASH_VERSION" >> "$TEST_LAUNCHER_BASH"\n')
+  }
   const result = await launch(t, env, ["-p", "fixture with spaces"], { cli: true })
   assert.equal(result.code, 0, result.stderr)
   const client = JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8"))
   assert.equal(client.keyAccepted, true)
   assert.deepEqual(client.args, ["-p", "fixture with spaces"])
+  if (process.platform !== "win32") {
+    assert.equal((await readFile(env.TEST_LAUNCHER_BASH, "utf8")).split("\n")[0],
+      spawnSync(bash, ["-c", 'printf %s "$BASH_VERSION"'], { encoding: "utf8" }).stdout)
+  }
 })
 
 test("without a sign-in, the package command's launch names the package command's sign-in", options, async (t) => {
