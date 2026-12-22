@@ -477,6 +477,27 @@ class HistorySyncTests(unittest.TestCase):
                 self.assertEqual(self.modes(), ["auto", expected])
                 self.assertEqual(json.loads(state_file.read_text())["pending_modes"], {})
 
+    def test_a_mode_write_recorded_before_a_1_1_0_copy_ran_is_ignored(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        # Subscription goes to Manual, and the run stops after setting Gateway to Manual too.
+        self.set_mode(self.left, "default")
+        self.interrupt_after_mode_write("default")
+        # A 1.1.0 copy, which keeps the entry without reading it, then ran twice: it found both
+        # in Manual, then carried subscription's return to Auto over to Gateway.
+        self.set_mode(self.left, "auto")
+        self.set_mode(self.right, "auto")
+        state_file = self.root / "sync state" / "state.json"
+        state = json.loads(state_file.read_text())
+        state["modes"][self.file(self.left).name] = "auto"
+        del state["mode_changes"][self.file(self.left).name]
+        state_file.write_text(json.dumps(state))
+        # The user then sets Gateway to Manual, and this version runs next.
+        self.set_mode(self.right, "default")
+        sync.sync_history(self.config)
+        self.assertEqual(self.modes(), ["default", "default"])
+        self.assertEqual(json.loads(state_file.read_text())["pending_modes"], {})
+
     def test_a_pending_mode_write_is_dropped_with_its_excluded_session(self):
         self.write(self.left, permissionMode="default")
         sync.sync_history(self.config)

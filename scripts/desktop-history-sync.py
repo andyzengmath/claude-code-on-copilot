@@ -541,6 +541,11 @@ def sync_modes(state, snapshots, touched, roots, writable, directory, result, dr
             continue
         current = {side: approval_mode(record) for side, record in records.items()}
         write = mode_writes.pop(name, None)
+        # A 1.1.0 copy that ran since kept the entry without reading it, and may have recorded
+        # later changes, so the entry counts only while mode_changes still holds just the side
+        # whose mode it copies.
+        if write and changes.get(name) != ["left" if write["side"] == "right" else "right"]:
+            write = None
         if write and current[write["side"]] == write["to"]:
             # The write was made, so both sides last agreed on its mode.
             modes[name] = write["to"]
