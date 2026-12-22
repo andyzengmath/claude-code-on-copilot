@@ -65,6 +65,11 @@ async function run(failure, work) {
   }
 }
 
+// The folder that a PATH entry names: Windows allows the entry in quotes.
+function pathFolder(entry) {
+  return process.platform === "win32" ? entry.replace(/^"(.*)"$/, "$1") : entry
+}
+
 // Under npx, npm puts its own folders ahead of the user's PATH: the npx
 // cache's node_modules/.bin, the current folder's and every parent's, and its
 // node-gyp-bin. A project could then supply the bash, claude, node, docker or
@@ -74,14 +79,21 @@ async function run(failure, work) {
 function userPath(path = "") {
   if (process.env.npm_lifecycle_event !== "npx") return path
   return path.split(delimiter).filter((entry) => {
-    // Windows allows an entry in quotes.
-    const folder = process.platform === "win32" ? entry.replace(/^"(.*)"$/, "$1") : entry
+    const folder = pathFolder(entry)
     return isAbsolute(folder) && !/(?:^|[\\/])(?:node_modules[\\/]\.bin|node-gyp-bin)[\\/]*$/i.test(folder)
   }).join(delimiter)
 }
 
-// The environment of a program this command starts, with that PATH under
-// every name it has: Windows calls it Path.
+// The name by which the programs this command starts find PATH: on macOS and
+// Linux, PATH; on Windows, which ignores its case, the first of its spellings
+// in sorted order, the only one that Node.js passes on.
+function pathName(env) {
+  if (process.platform !== "win32") return "PATH"
+  return Object.keys(env).filter((key) => /^path$/i.test(key)).sort()[0] ?? "PATH"
+}
+
+// The environment of a program this command starts, with that PATH, which
+// Windows may spell Path.
 function childEnvironment(variables) {
   const npx = process.env.npm_lifecycle_event === "npx"
   // npm's entry for this folder's node_modules/.bin would split at the
@@ -92,7 +104,12 @@ function childEnvironment(variables) {
   const env = { ...process.env, ...variables }
   const keys = Object.keys(env).filter((key) => /^path$/i.test(key))
   for (const key of keys) env[key] = userPath(env[key])
-  if (npx && !keys.some((key) => env[key])) {
+  // PATH is checked under the name that programs read: if it is empty,
+  // Node.js looks for them in the current folder. On Windows, the other
+  // spellings are left out, as Node.js would leave them.
+  const name = pathName(env)
+  if (process.platform === "win32") for (const key of keys) if (key !== name) delete env[key]
+  if (npx && !env[name]) {
     throw new Error("PATH lists no folder once npx's node_modules/.bin folders and empty or relative entries are left out, so the programs that this command starts couldn't be found. Run npx from a shell whose PATH lists your folders.")
   }
   return env
@@ -102,11 +119,11 @@ function childEnvironment(variables) {
 // the current directory first, and the bash.exe in System32 or WindowsApps is
 // WSL's, which would run the launcher in Linux, apart from this Node.js and the
 // saved credentials. Git Bash sets MSYSTEM and puts its own bash on PATH,
-// which is searched without npm's folders.
-function findBash() {
+// which is searched as the launcher will see it, in `env`, without npm's folders.
+function findBash(env) {
   if (process.platform !== "win32") return "bash"
   const pathDirectories = process.env.MSYSTEM
-    ? userPath(process.env.PATH).split(delimiter)
+    ? (env[pathName(env)] ?? "").split(delimiter).map(pathFolder)
       .filter((directory) => isAbsolute(directory) && !/[\\/](?:system32|windowsapps)[\\/]?$/i.test(directory))
     : []
   const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"],
@@ -118,7 +135,7 @@ function findBash() {
 async function launch(args) {
   // The launcher names the sign-in command, and passes it to a proxy it starts.
   const env = childEnvironment({ COPILOT_SIGN_IN_COMMAND: `${self} auth` })
-  const bash = findBash()
+  const bash = findBash(env)
   if (!bash) {
     throw new Error(`it needs Git Bash, which was not found. Run the proxy with ${self} instead, and start Claude Code as in ${docs}/README.md#windows-powershell`)
   }

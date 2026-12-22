@@ -286,6 +286,10 @@ def load_state(directory, pair):
             or not re.fullmatch(r"\.history-sync-[0-9a-f]{32}\.pending", pending["staging"])
             or not isinstance(pending.get("fingerprint"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", pending["fingerprint"])
+            # A first copy's approval mode and uncopied-mode marker, which older versions didn't write.
+            or ("mode" in pending and (not isinstance(pending["mode"], str) or pending["mode"] not in MODES))
+            or ("mode_changes" in pending
+                and ("mode" not in pending or pending["mode_changes"] not in (["left"], ["right"])))
         ):
             raise ValueError("Invalid pending metadata publication")
     modes, changes = state.get("modes", {}), state.get("mode_changes", {})
@@ -324,6 +328,16 @@ def approval_mode(record):
     # Desktop writes a string; anything else is left alone, like an unknown mode.
     mode = record.get("permissionMode")
     return mode if isinstance(mode, str) else None
+
+
+def adopt_copied_mode(state, name, pending):
+    """Make a published first copy's approval mode, and any uncopied-mode marker, the session's."""
+    if "mode" in pending:
+        state.setdefault("modes", {})[name] = pending["mode"]
+        if "mode_changes" in pending:
+            state.setdefault("mode_changes", {})[name] = list(pending["mode_changes"])
+        else:
+            state.setdefault("mode_changes", {}).pop(name, None)
 
 
 def sync_history(config, dry_run=False, resolve=None):
@@ -384,6 +398,7 @@ def sync_history(config, dry_run=False, resolve=None):
                     # Renaming consumes the staged file, proving publication occurred.
                     old.update(left=pending["fingerprint"], right=pending["fingerprint"],
                                seen_left=True, seen_right=True)
+                    adopt_copied_mode(state, name, pending)
                 else:
                     if not stat.S_ISREG(staged_stat.st_mode):
                         raise ValueError("Unsafe staged metadata file")
@@ -473,19 +488,17 @@ def sync_history(config, dry_run=False, resolve=None):
                     "staging": ".history-sync-" + uuid.uuid4().hex + ".pending",
                     "fingerprint": source[2],
                 }
-                staging = target_dir / pending["staging"]
-                observed["pending"] = pending
                 if not target:
-                    # A new copy also publishes the approval mode it starts in, so the journal saves
-                    # that as the baseline: otherwise a run that stops before its final save leaves
-                    # the next one assuming Manual, as for copies made by earlier versions.
-                    state.setdefault("modes", {})[name] = merged["permissionMode"]
-                    if mode == merged["permissionMode"]:
-                        state.setdefault("mode_changes", {}).pop(name, None)
-                    else:
+                    # A new copy also publishes the approval mode it starts in. That becomes the
+                    # baseline only once the copy is published, in this run or when recovery finds the
+                    # staged file consumed, so that a failed rename leaves no false baseline behind.
+                    pending["mode"] = merged["permissionMode"]
+                    if mode != merged["permissionMode"]:
                         # bypassPermissions or an unknown mode isn't carried, so its side counts
                         # as changed, as the mode pass would record.
-                        state.setdefault("mode_changes", {})[name] = [source_side]
+                        pending["mode_changes"] = [source_side]
+                staging = target_dir / pending["staging"]
+                observed["pending"] = pending
                 try:
                     atomic_write(staging, encode(merged))
                     atomic_write(directory / "state.json", encode(state))
@@ -498,6 +511,7 @@ def sync_history(config, dry_run=False, resolve=None):
                     raise
                 os.replace(staging, target_dir / name)
                 sync_directory(target_dir)
+                adopt_copied_mode(state, name, pending)
             touched[name] = target_side
             result[operation] += 1
             state["sessions"][name] = {

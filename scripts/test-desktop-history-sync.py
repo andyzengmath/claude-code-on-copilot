@@ -1214,6 +1214,39 @@ class HistorySyncTests(unittest.TestCase):
                                  "Changed after interruption")
                 self.assertFalse(list(self.right.glob(".history-sync-*.pending")))
 
+    def test_a_first_copy_whose_rename_failed_leaves_no_mode_baseline(self):
+        replace = sync.os.replace
+        # (the side the session starts on, whether the record restored on the other differs from it)
+        for start, conflicting in [("left", False), ("right", False), ("left", True), ("right", True)]:
+            with self.subTest(start=start, conflicting=conflicting):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode="plan")
+
+                def fail_publication(staged, destination):
+                    if Path(destination) == self.file(target):
+                        raise OSError(errno.ENOSPC, "Disk full")
+                    replace(staged, destination)
+
+                with mock.patch.object(sync.os, "replace", side_effect=fail_publication):
+                    with self.assertRaises(OSError):
+                        sync.sync_history(self.config)
+                # Before the retry, the user restores the session there from a backup, in Auto.
+                self.write(target, permissionMode="auto", **({"title": "Restored"} if conflicting else {}))
+                resolve = None
+                if conflicting:
+                    self.assertEqual(sync.sync_history(self.config)["conflicts"], 1)
+                    # The user then keeps the metadata of the record in Plan.
+                    resolve = {self.file(source).name: start}
+                preview = sync.sync_history(self.config, dry_run=True, resolve=resolve)
+                self.assertEqual(sync.sync_history(self.config, resolve=resolve), preview)
+                # The two sides never agreed on a mode, so neither is raised.
+                self.assertEqual(json.loads(self.file(source).read_text())["permissionMode"], "plan")
+                restored = json.loads(self.file(target).read_text())
+                self.assertEqual((restored["permissionMode"], restored["title"]), ("auto", "Original conversation"))
+
     def test_failed_update_does_not_resurrect_a_subsequently_deleted_mirror(self):
         self.write(self.left)
         sync.sync_history(self.config)
@@ -1261,6 +1294,31 @@ class HistorySyncTests(unittest.TestCase):
         path.write_text(json.dumps(state))
         with self.assertRaises(ValueError):
             sync.sync_history(self.config)
+
+    def test_checks_the_approval_mode_of_a_pending_first_copy(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        path = self.root / "sync state/state.json"
+        state = json.loads(path.read_text())
+        row = state["sessions"][self.file(self.left).name]
+        # Nothing is staged under this name, so the next run finds the publication done.
+        pending = {"side": "right", "staging": ".history-sync-" + "0" * 32 + ".pending", "fingerprint": row["left"]}
+        for fields, valid in [
+            # Older versions wrote neither field.
+            ({}, True),
+            ({"mode": "plan", "mode_changes": ["left"]}, True),
+            ({"mode": "bypassPermissions"}, False),
+            ({"mode_changes": ["left"]}, False),
+            ({"mode": "plan", "mode_changes": ["middle"]}, False),
+        ]:
+            with self.subTest(fields=fields):
+                row["pending"] = {**pending, **fields}
+                path.write_text(json.dumps(state))
+                if valid:
+                    sync.sync_history(self.config)
+                else:
+                    with self.assertRaises(ValueError):
+                        sync.sync_history(self.config)
 
     def test_rejects_invalid_approval_mode_state(self):
         self.write(self.left)

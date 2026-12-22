@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process"
 import { createHash, createHmac, randomBytes } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
@@ -416,6 +416,43 @@ test("on Windows, launch runs Git Bash by its full path, never a bash.exe from t
   }
 })
 
+// Windows allows a PATH entry in quotes, as Git's may be where it is installed
+// in a folder of the user's choice.
+test("on Windows, launch runs the Git Bash that a PATH entry in quotes names", {
+  skip: process.platform !== "win32" && "Windows only", timeout: 60000,
+}, async (t) => {
+  if (!gitBin) { t.skip("Git Bash is not installed"); return }
+  const cli = await npxInstall(t)
+  // Git for Windows' bin\bash.exe sets EXEPATH to its own folder.
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "launched by the Git Bash in $EXEPATH"\n')
+  // Git, as another copy in a custom folder: its bin\bash.exe, and the rest of
+  // the installation through junctions. The usual installation remains, where
+  // launch looks when PATH names no Git Bash.
+  const folder = await mkdtemp(join(tmpdir(), "copilot-git-"))
+  const junctions = []
+  t.after(async () => {
+    // The junctions lead into the real Git installation: remove them, not what they lead to, first.
+    for (const junction of junctions) await rmdir(junction).catch(() => {})
+    await rm(folder, { recursive: true, force: true })
+  })
+  const custom = join(folder, "custom Git")
+  await mkdir(join(custom, "bin"), { recursive: true })
+  await copyFile(join(gitBin, "bash.exe"), join(custom, "bin", "bash.exe"))
+  for (const entry of await readdir(dirname(gitBin), { withFileTypes: true })) {
+    if (entry.isDirectory() && entry.name !== "bin") {
+      await symlink(join(dirname(gitBin), entry.name), join(custom, entry.name), "junction")
+      junctions.push(join(custom, entry.name))
+    }
+  }
+  const env = Object.fromEntries(Object.entries(inherited).filter(([name]) => !/^path$/i.test(name)))
+  for (const variables of [{}, { npm_lifecycle_event: "npx" }]) {
+    const result = await exec(process.execPath, [cli, "launch"], {
+      env: { ...env, MSYSTEM: "MINGW64", PATH: `"${join(custom, "bin")}"`, ...variables }, timeout: 30000,
+    }).catch((error) => error)
+    assert.match(result.stdout, /^launched by the Git Bash in \S.*[\\/]custom Git[\\/]bin\n$/, `${JSON.stringify(variables)}: ${result.stderr}`)
+  }
+})
+
 // Under npx, npm's entry for the current folder's node_modules/.bin would split
 // at the PATH delimiter, and put a piece of that folder's path first on PATH.
 test("under npx, the package command won't launch from a folder whose path contains the PATH delimiter", { timeout: 60000 }, async (t) => {
@@ -444,6 +481,25 @@ test("under npx, the package command fails clearly when PATH lists no folder but
   }).then(() => assert.fail("launch succeeded"), (error) => error)
   assert.equal(failure.code, 1)
   assert.doesNotMatch(failure.stdout, /the launcher ran/)
+  assert.match(failure.stderr, /^Launch failed: PATH lists no folder once npx's node_modules\/\.bin folders and empty or relative entries are left out/m)
+})
+
+// On macOS and Linux, programs read PATH by that name only, and with an empty
+// one, Node.js runs a program from the current folder, here a project's bash.
+test("under npx, the package command checks PATH itself, not another spelling, on macOS and Linux", {
+  skip: process.platform === "win32" && "Windows passes one spelling of PATH", timeout: 60000,
+}, async (t) => {
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "the launcher ran"\n')
+  const project = await mkdtemp(join(tmpdir(), "copilot-project-"))
+  t.after(() => rm(project, { recursive: true, force: true }))
+  await writeFile(join(project, "bash"), "#!/bin/sh\necho \"the project's bash ran\"\n", { mode: 0o755 })
+  const env = Object.fromEntries(Object.entries(await environment(t)).filter(([name]) => !/^path$/i.test(name)))
+  const failure = await exec(process.execPath, [cli, "launch"], {
+    cwd: project, env: { ...env, npm_lifecycle_event: "npx", PATH: "", Path: "/opt/bin" }, timeout: 30000,
+  }).then(({ stdout }) => assert.fail(`launch succeeded: ${stdout}`), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.equal(failure.stdout, "")
   assert.match(failure.stderr, /^Launch failed: PATH lists no folder once npx's node_modules\/\.bin folders and empty or relative entries are left out/m)
 })
 
