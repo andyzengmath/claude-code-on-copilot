@@ -192,6 +192,29 @@ test("launcher checks the sign-in file before it restarts the Docker proxy", opt
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 
+// The proxy that answers once a start is ready can read another sign-in, such
+// as one that took the port first. Here docker compose up starts the real proxy,
+// with the launcher's key, but reading another sign-in.
+test("launcher stops, without starting Claude Code, when the proxy it starts via Docker proves another sign-in", options, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  env.TEST_PROXY_AUTH_FILE = join(directory, "another-auth.json")
+  await savePrivateJson(env.TEST_PROXY_AUTH_FILE, { access_token: "another-fixture-token" })
+  env.TEST_PROXY_SCRIPT = join(root, "scripts", "proxy.mjs")
+  await writeFile(join(directory, "docker"), `#!/bin/bash
+if [[ "$1" == info || ( "$1" == compose && "$2" == version ) ]]; then exit 0; fi
+if [[ "$1" == compose && "$2" == up ]]; then
+  "$TEST_REAL_NODE" --import "$TEST_PROXY_HOOK" "$TEST_PROXY_SCRIPT" < /dev/null > /dev/null 2>&1 &
+  exit 0
+fi
+exit 1
+`, { mode: 0o755 })
+  const result = await launch(t, env)
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, new RegExp(`^✗ The proxy on port ${port} reads another sign-in, and it isn't this project's Docker container`, "m"))
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
 // Compose passes the container only the variables it maps, so the proxy in
 // Docker cannot see a misspelled setting; the launcher must warn about it.
 test("launcher warns about a misspelled setting before it starts Docker", options, async (t) => {

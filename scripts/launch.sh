@@ -342,6 +342,9 @@ else
             if (cd "$PROJECT_DIR" && docker compose up -d --build --no-deps proxy); then
                 if wait_ready; then
                     DOCKER_READY=true
+                    # As with a proxy it reuses: the one that answers can read another
+                    # sign-in, such as a proxy that took the port first.
+                    if [ "$PROXY_AUTH" = other ]; then use_current_sign_in; fi
                     echo "✓ Proxy running in Docker"
                 else
                     echo "✗ Docker proxy did not become ready within 30 seconds." >&2
@@ -408,6 +411,7 @@ else
             echo "  Its log: $LOG_SHOWN" >&2
             exit 1
         fi
+        if [ "$PROXY_AUTH" = other ]; then use_current_sign_in; fi
         # Startup warnings, such as a misspelled setting, are for the user, not only for the log.
         tail -c "+$((LOG_START + 1))" "$PROXY_LOG" | grep '^Warning' >&2 || true
         echo "✓ Proxy started (PID: $PROXY_PID)"
