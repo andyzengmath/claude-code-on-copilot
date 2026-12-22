@@ -1,9 +1,11 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import childProcess from "node:child_process"
 import fsPromises, { readFile, writeFile, readdir, rename, rm, stat, chmod, mkdir } from "node:fs/promises"
 import { syncBuiltinESMExports } from "node:module"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { promisify } from "node:util"
 import { execFileAsync, credentialsUrl, TOKEN, OTHER_TOKEN, credentials, fixture } from "./test-helpers/credentials.mjs"
 
 async function windowsAcl(filePath) {
@@ -105,6 +107,51 @@ test("a credential file is checked again when it is replaced or its permissions 
   await rename(replacement, filePath)
   await read("replaced-fixture-key", 3)
   assert.ok(warn.mock.calls.every((call) => call.arguments[0].startsWith("Warning: ")))
+})
+
+// On Windows the check runs cacls, which is slow, and a file that other users
+// can access but that can't be restricted would warn on every request.
+test("an unchanged credential file is checked once, not on every read", async (t) => {
+  const { savePrivateJson } = await credentials()
+  const { filePath } = await fixture(t)
+  let checks = 0
+  let restore
+  if (process.platform === "win32") {
+    await savePrivateJson(filePath, { access_token: TOKEN })
+    // Counts cacls runs, through the form that util.promisify takes from execFile.
+    const { execFile } = childProcess
+    childProcess.execFile = Object.assign((...args) => execFile(...args), {
+      [promisify.custom]: (file, ...args) => {
+        if (/cacls\.exe$/i.test(file)) checks++
+        return execFile[promisify.custom](file, ...args)
+      },
+    })
+    restore = () => { childProcess.execFile = execFile }
+  } else {
+    await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
+    await chmod(filePath, 0o644)
+    const intercepted = t.mock.method(fsPromises, "chmod", async () => {
+      checks++
+      throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" })
+    })
+    restore = () => intercepted.mock.restore()
+  }
+  syncBuiltinESMExports()
+  const warn = t.mock.method(console, "warn", () => {})
+  try {
+    // A copy of the module of its own, which takes execFile as it is now.
+    const { readAuthToken } = await import(`${credentialsUrl.href}?checks`)
+    // On Windows, the first cacls run can move the change time once.
+    for (let read = 0; read < 3; read++) assert.equal(await readAuthToken(filePath), TOKEN)
+    const settled = checks
+    assert.ok(settled > 0)
+    for (let read = 0; read < 3; read++) assert.equal(await readAuthToken(filePath), TOKEN)
+    assert.equal(checks, settled)
+    assert.equal(warn.mock.callCount(), process.platform === "win32" ? 0 : 1)
+  } finally {
+    restore()
+    syncBuiltinESMExports()
+  }
 })
 
 test("a credential file another user owns is refused, unless root owns it or reads it, as in Docker", {
