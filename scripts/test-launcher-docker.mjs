@@ -91,6 +91,28 @@ test("launcher reuses a proxy that proves it reads the current sign-in without a
   assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
 })
 
+// The launcher stops only when it can prove that the proxy reads another
+// sign-in. With an auth file that it can't read, it has nothing to compare.
+test("launcher reuses a proxy whose sign-in it can't compare, as when it can't read the auth file", {
+  ...options, skip: process.getuid?.() === 0 ? "root can read any file" : options.skip,
+}, async (t) => {
+  const { result, calls, env } = await reuseProvingProxy(t, {
+    reads: "old",
+    prepare: async (env) => {
+      if (process.platform === "win32") {
+        const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")
+        assert.equal(spawnSync(icacls, [env.COPILOT_AUTH_FILE, "/deny", "*S-1-1-0:(RD)"], { windowsHide: true }).status, 0)
+      } else {
+        await chmod(env.COPILOT_AUTH_FILE, 0)
+      }
+    },
+  })
+  assert.equal(result.code, 0, result.stderr)
+  assert.deepEqual(calls, [])
+  assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
 // A restart that reports a failure may still have given the proxy the current sign-in.
 for (const restart of ["ok", "late"]) {
   test(`launcher restarts this project's Docker proxy that still reads an old sign-in, then reuses it${restart === "late" ? ", also when the restart reports a failure" : ""}`, options, async (t) => {
