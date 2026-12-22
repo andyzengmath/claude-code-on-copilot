@@ -256,8 +256,8 @@ test("when the proxy it starts fails, the launcher shows what the proxy logged d
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 
-// The proxy that answers once a start is ready can read another sign-in, such
-// as one that took the port first: Claude Code would use another account.
+// The proxy the launcher starts can still answer with another sign-in, for
+// example when the auth file changed while it started: Claude Code would use another account.
 test("launcher stops, without starting Claude Code, when the proxy it starts with Node proves another sign-in", options, async (t) => {
   const port = await availablePort()
   const { env, directory } = await setup(t, port)
@@ -265,7 +265,7 @@ test("launcher stops, without starting Claude Code, when the proxy it starts wit
   await savePrivateJson(env.TEST_PROXY_AUTH_FILE, { access_token: "another-fixture-token" })
   const result = await launch(t, env)
   assert.equal(result.code, 1)
-  assert.match(result.stderr, new RegExp(`^✗ The proxy on port ${port} reads another sign-in, and it isn't this project's Docker container`, "m"))
+  assert.match(result.stderr, new RegExp(`^✗ The proxy that the launcher started on port ${port} doesn't read the sign-in in .+, so the launcher stops it rather than start Claude Code with another account\\.`, "m"))
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
   // The proxy it started doesn't stay behind.
   assert.match(result.stdout, /^Stopping launcher-owned proxy\.\.\.$/m)

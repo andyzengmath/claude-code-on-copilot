@@ -290,7 +290,7 @@ test("a proxy that runs as root restricts a credential file, and says nothing on
   }
   assert.equal(attempts, 2)
   assert.equal(warn.mock.callCount(), 2)
-  assert.match(warn.mock.calls[1].arguments[0], /^Warning: other users can change \S+read-only\.json, and it could not be restricted \(EROFS\)\./)
+  assert.match(warn.mock.calls[1].arguments[0], /^Warning: other users can change \S+read-only\.json, and it could not be restricted \(EROFS\)\. It is on a read-only filesystem: restrict it where it is stored\.$/)
 })
 
 test("private JSON replacement is complete and leaves directory permissions and unrelated files intact", async (t) => {

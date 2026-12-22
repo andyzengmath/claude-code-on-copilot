@@ -82,7 +82,8 @@ async function restrictMode(handle, target, mode) {
     // Docker starts or restarts; Docker Desktop shows a file mounted from
     // Windows as mode 0777. Any other file that can't be restricted is reported.
     if (error.code === "EROFS" && target.startsWith("/run/secrets/")) return
-    console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
+    const remedy = error.code === "EROFS" ? "It is on a read-only filesystem: restrict it where it is stored." : "Run: chmod 600 on that file."
+    console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). ${remedy}`)
   }
 }
 

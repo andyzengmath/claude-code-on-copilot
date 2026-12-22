@@ -417,7 +417,12 @@ else
             echo "  Its log: $LOG_SHOWN" >&2
             exit 1
         fi
-        if [ "$PROXY_AUTH" = other ]; then use_current_sign_in; fi
+        # The proxy it started answers with another sign-in, for example because the
+        # auth file changed while it started: stop it rather than use another account.
+        if [ "$PROXY_AUTH" = other ]; then
+            echo "✗ The proxy that the launcher started on port $PORT doesn't read the sign-in in $(shown "$COPILOT_AUTH_FILE"), so the launcher stops it rather than start Claude Code with another account. Run the launcher again." >&2
+            exit 1
+        fi
         # Startup warnings, such as a misspelled setting, are for the user, not only for the log.
         tail -c "+$((LOG_START + 1))" "$PROXY_LOG" | grep '^Warning' >&2 || true
         echo "✓ Proxy started (PID: $PROXY_PID)"
