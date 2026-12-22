@@ -31,6 +31,8 @@ FIELDS = {
 # Approval modes that follow a session between profiles. bypassPermissions,
 # which skips every approval, is never carried over.
 MODES = {"default", "acceptEdits", "plan", "auto"}
+# A model ID: a letter or digit, then letters, digits and . _ : @ / [ ] -.
+MODEL_ID = r"[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]*"
 # The model is chosen per profile, since a gateway may not serve every model.
 # A new copy starts on the source's model, translated by config["model_map"].
 HISTORY_FIELDS = {
@@ -664,6 +666,12 @@ def main(argv=None):
         parser.error("--left and --right must be supplied together")
     if args.dry_run and (args.install or args.uninstall):
         parser.error("--dry-run cannot be combined with --install or --uninstall")
+    model_map = {}
+    for entry in args.model_map:
+        found = re.fullmatch("(left|right):(" + MODEL_ID + ")=(" + MODEL_ID + ")", entry)
+        if not found:
+            parser.error("--model-map takes left|right:FROM=TO, e.g. right:claude-opus-5-6=claude-opus-5-5")
+        model_map.setdefault(found[1], {})[found[2]] = found[3]
     home = Path.home()
     try:
         if args.install or args.uninstall:
@@ -679,6 +687,11 @@ def main(argv=None):
                     "state_dir": str(args.state_dir or default_state_dir(home)),
                     "transcripts": str(args.transcripts or home / ".claude/projects"),
                 }
+                # Choosing the namespaces again keeps the saved model map.
+                if config_file.exists():
+                    saved = json.loads(read_bytes(config_file))
+                    if isinstance(saved, dict) and "model_map" in saved:
+                        config["model_map"] = saved["model_map"]
             elif config_file.exists():
                 config = json.loads(read_bytes(config_file))
             elif args.config:
@@ -689,12 +702,8 @@ def main(argv=None):
                 config["state_dir"] = str(args.state_dir)
             if args.transcripts:
                 config["transcripts"] = str(args.transcripts)
-            for entry in args.model_map:
-                side, _, models = entry.partition(":")
-                source_model, _, target_model = models.partition("=")
-                if side not in ("left", "right") or not source_model or not target_model:
-                    raise ValueError("--model-map takes left|right:FROM=TO")
-                config.setdefault("model_map", {}).setdefault(side, {})[source_model] = target_model
+            for side, models in model_map.items():
+                config.setdefault("model_map", {}).setdefault(side, {}).update(models)
             if args.status:
                 pair = [config["left"], config["right"], config["transcripts"]]
                 result = load_state(Path(config["state_dir"]), pair)

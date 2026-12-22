@@ -316,7 +316,7 @@ If Copilot doesn't offer a model your subscription does, map it for new sessions
 npx github:andyzengmath/claude-code-on-copilot history-sync --install --model-map right:claude-opus-5-6=claude-opus-5-5
 ```
 
-`right` is Gateway mode and `left` is subscription mode. `--install` saves the mapping; it applies only when a session is first copied into that mode.
+`right` is Gateway mode and `left` is subscription mode. `--install` saves the mapping, and rerunning it, with or without `--left` and `--right`, keeps saved mappings; a mapping applies only when a session is first copied into that mode. To stop mapping a model, map it to itself, for example `--model-map right:claude-opus-5-6=claude-opus-5-6`.
 
 ##### Switching with CC Switch
 

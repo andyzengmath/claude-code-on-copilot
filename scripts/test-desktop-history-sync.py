@@ -2,6 +2,7 @@ import contextlib
 import errno
 import fcntl
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -837,6 +838,31 @@ class HistorySyncTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.file(self.right).read_text())["model"], "claude-opus-5-5")
+
+    def test_cli_rejects_malformed_model_maps(self):
+        config = self.root / "config.json"
+        config.write_text(json.dumps(self.config))
+        for entry in ["right:a=", "gateway:a=b", "right: claude-opus-5-6 = claude-opus-5-5",
+                      "right:a=b=c", "right:a\nb=c"]:
+            with self.subTest(entry=entry), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as exited:
+                    sync.main(["--config", str(config), "--dry-run", "--model-map", entry])
+                self.assertEqual(exited.exception.code, 2)
+                self.assertIn("--model-map takes left|right:FROM=TO", stderr.getvalue())
+
+    def test_install_with_explicit_namespaces_keeps_the_saved_model_map(self):
+        config = self.root / "config.json"
+        config.write_text(json.dumps({**self.config, "model_map": {"right": {"claude-opus-5-6": "claude-opus-5-5"}}}))
+        with mock.patch.object(sync.sys, "platform", "darwin"), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(sync, "install_service", return_value={}) as install:
+                self.assertEqual(sync.main([
+                    "--install", "--config", str(config), "--left", str(self.left), "--right", str(self.right),
+                    "--state-dir", self.config["state_dir"], "--transcripts", self.config["transcripts"],
+                    "--model-map", "right:claude-sonnet-5-6=claude-sonnet-5-5",
+                ]), 0)
+        self.assertEqual(install.call_args[0][0]["model_map"], {"right": {
+            "claude-opus-5-6": "claude-opus-5-5", "claude-sonnet-5-6": "claude-sonnet-5-5",
+        }})
 
     def test_status_flags_an_installed_service_without_a_recent_run(self):
         home = self.root / "home"
