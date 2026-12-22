@@ -243,33 +243,44 @@ test("a credential file another user owns is refused, unless root owns it or rea
 })
 
 // A proxy running as root restricts a credential file like any other. In Docker
-// it can't: Compose mounts the files read-only under /run/secrets, which Docker
+// it can't: Compose mounts the two files read-only at /run/secrets, which Docker
 // Desktop shows as mode 0777, owned by root, whatever their permissions on
 // Windows, and the launcher checks them on the host. Any other read-only file
-// that other users can access is reported, once.
+// that other users can access, even under /run/secrets, is reported, once.
 test("a proxy that runs as root restricts a credential file, and says nothing only about Docker's read-only mounts", {
   skip: process.platform === "win32" && "POSIX permissions only",
 }, async (t) => {
-  const { readAuthToken } = await credentials()
+  const { readAuthToken, getProxyKey } = await credentials()
   const { dir, filePath } = await fixture(t)
-  const mounted = "/run/secrets/copilot-auth.json"
   const readOnly = join(dir, "read-only.json")
+  const readOnlyKey = join(dir, "read-only-key.json")
+  const key = "k".repeat(64)
   for (const file of [filePath, readOnly]) {
     await writeFile(file, JSON.stringify({ access_token: TOKEN }))
     await chmod(file, 0o644)
   }
+  await writeFile(readOnlyKey, JSON.stringify({ api_key: key }))
+  await chmod(readOnlyKey, 0o644)
   t.mock.method(process, "getuid", () => 0)
   const warn = t.mock.method(console, "warn", () => {})
   assert.equal(await readAuthToken(filePath), TOKEN)
   assert.equal((await stat(filePath)).mode & 0o777, 0o600)
   assert.equal(warn.mock.callCount(), 1)
   assert.match(warn.mock.calls[0].arguments[0], /^Warning: restricted /)
-  // The mount, as the container sees it, and a file on another read-only filesystem.
+  // The two mounts and another file under /run/secrets, as the container sees
+  // them, and a file on another read-only filesystem.
+  const otherSecret = "/run/secrets/other-auth.json"
+  const secrets = {
+    "/run/secrets/copilot-auth.json": readOnly,
+    "/run/secrets/copilot-proxy-key.json": readOnlyKey,
+    [otherSecret]: readOnly,
+  }
   const originalOpen = fsPromises.open
   let attempts = 0
   const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
-    const handle = await originalOpen(file === mounted ? readOnly : file, ...options)
-    if (file === mounted || file === readOnly) {
+    const secret = Object.hasOwn(secrets, file)
+    const handle = await originalOpen(secret ? secrets[file] : file, ...options)
+    if (secret || file === readOnly) {
       const realStat = handle.stat.bind(handle)
       handle.stat = async (...args) => Object.assign(await realStat(...args), { mode: 0o100777, uid: 0, gid: 0 })
       handle.chmod = async () => {
@@ -281,16 +292,19 @@ test("a proxy that runs as root restricts a credential file, and says nothing on
   })
   syncBuiltinESMExports()
   try {
-    assert.equal(await readAuthToken(mounted), TOKEN)
+    assert.equal(await readAuthToken("/run/secrets/copilot-auth.json"), TOKEN)
+    assert.equal(await getProxyKey({ filePath: "/run/secrets/copilot-proxy-key.json", create: false }), key)
     assert.equal(warn.mock.callCount(), 1)
-    for (let read = 0; read < 2; read++) assert.equal(await readAuthToken(readOnly), TOKEN)
+    for (let read = 0; read < 2; read++) {
+      for (const file of [otherSecret, readOnly]) assert.equal(await readAuthToken(file), TOKEN)
+    }
   } finally {
     interceptedOpen.mock.restore()
     syncBuiltinESMExports()
   }
-  assert.equal(attempts, 2)
-  assert.equal(warn.mock.callCount(), 2)
-  assert.equal(warn.mock.calls[1].arguments[0], `Warning: other users can change ${readOnly}, and it could not be restricted (EROFS). It is on a read-only filesystem: restrict it where it is stored.`)
+  assert.equal(attempts, 4)
+  assert.deepEqual(warn.mock.calls.slice(1).map((call) => call.arguments[0]), [otherSecret, readOnly].map((file) =>
+    `Warning: other users can change ${file}, and it could not be restricted (EROFS). It is on a read-only filesystem: restrict it where it is stored.`))
 })
 
 test("private JSON replacement is complete and leaves directory permissions and unrelated files intact", async (t) => {
