@@ -53,8 +53,12 @@ test("readAuthToken reads only the specified fixture and rejects absent/invalid 
   assert.equal(await readAuthToken(filePath), TOKEN)
 })
 
+// Root, the proxy's user in Docker, doesn't check who can access a credential file.
+const restrictable = process.platform === "win32" ? "POSIX permissions only"
+  : process.getuid?.() === 0 && "root doesn't check who can access a credential file"
+
 test("a credential file other users can read, as older versions wrote it, is restricted when read", {
-  skip: process.platform === "win32" && "POSIX permissions only",
+  skip: restrictable,
 }, async (t) => {
   const { readAuthToken } = await credentials()
   const { filePath } = await fixture(t)
@@ -65,7 +69,7 @@ test("a credential file other users can read, as older versions wrote it, is res
 })
 
 test("a credential file other users can change is restricted with a warning that they could have changed it", {
-  skip: process.platform === "win32" && "POSIX permissions only",
+  skip: restrictable,
 }, async (t) => {
   const { getProxyKey } = await credentials()
   const { filePath } = await fixture(t)
@@ -117,6 +121,37 @@ test("a credential file another user owns is refused, unless root owns it or rea
     interceptedOpen.mock.restore()
     syncBuiltinESMExports()
   }
+})
+
+// Docker Desktop shows a file mounted from Windows as mode 0777, owned by
+// root, whatever its permissions there; the launcher checks it on the host.
+test("a proxy that runs as root, as in Docker, reads a credential file without checking who can access it", {
+  skip: process.platform === "win32" && "POSIX permissions only",
+}, async (t) => {
+  const { readAuthToken } = await credentials()
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
+  await chmod(filePath, 0o644)
+  t.mock.method(process, "getuid", () => 0)
+  const originalOpen = fsPromises.open
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const handle = await originalOpen(file, ...options)
+    if (file === filePath) {
+      const realStat = handle.stat.bind(handle)
+      handle.stat = async (...args) => Object.assign(await realStat(...args), { mode: 0o100777, uid: 0, gid: 0 })
+    }
+    return handle
+  })
+  syncBuiltinESMExports()
+  const warn = t.mock.method(console, "warn", () => {})
+  try {
+    assert.equal(await readAuthToken(filePath), TOKEN)
+  } finally {
+    interceptedOpen.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal(warn.mock.callCount(), 0)
+  assert.equal((await stat(filePath)).mode & 0o777, 0o644)
 })
 
 test("private JSON replacement is complete and leaves directory permissions and unrelated files intact", async (t) => {
