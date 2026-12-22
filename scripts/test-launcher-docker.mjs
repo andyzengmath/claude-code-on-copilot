@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test from "node:test"
 import { onlyAllows, savePrivateJson } from "./credentials.mjs"
-import { availablePort, launch, options, root, setup } from "./test-helpers/launcher.mjs"
+import { availablePort, bash, launch, options, root, setup } from "./test-helpers/launcher.mjs"
 import { BUILD } from "./version.mjs"
 
 // A Docker proxy keeps reading the auth file that it mounted after a new
@@ -75,7 +75,8 @@ case "$1 $2" in
   *) exit 1 ;;
 esac
 `, { mode: 0o755 })
-  await prepare?.(env)
+  // `prepare` can return false to skip the launch, when the setup it needs isn't possible here.
+  if (await prepare?.(env) === false) return null
   const result = await launch(t, env)
   const calls = existsSync(env.TEST_DOCKER_CALLS) ? (await readFile(env.TEST_DOCKER_CALLS, "utf8")).trim().split("\n") : []
   // Compose finds this project from the checkout's folder, with the launcher's credential paths and project name.
@@ -96,7 +97,7 @@ test("launcher reuses a proxy that proves it reads the current sign-in without a
 test("launcher reuses a proxy whose sign-in it can't compare, as when it can't read the auth file", {
   ...options, skip: process.getuid?.() === 0 ? "root can read any file" : options.skip,
 }, async (t) => {
-  const { result, calls, env } = await reuseProvingProxy(t, {
+  const outcome = await reuseProvingProxy(t, {
     reads: "old",
     prepare: async (env) => {
       if (process.platform === "win32") {
@@ -105,8 +106,14 @@ test("launcher reuses a proxy whose sign-in it can't compare, as when it can't r
       } else {
         await chmod(env.COPILOT_AUTH_FILE, 0)
       }
+      // An administrator's processes started from Git Bash, as on CI's Windows
+      // runners, hold the backup privilege, with which Node reads through the rule.
+      return spawnSync(bash, ["-c", 'exec "$TEST_REAL_NODE" -e "require(\'node:fs\').readFileSync(process.argv[1])" "$COPILOT_AUTH_FILE"'],
+        { env, stdio: "ignore", windowsHide: true }).status !== 0
     },
   })
+  if (!outcome) { t.skip("this account's processes can read a file it denies itself"); return }
+  const { result, calls, env } = outcome
   assert.equal(result.code, 0, result.stderr)
   assert.deepEqual(calls, [])
   assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
