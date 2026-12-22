@@ -200,9 +200,7 @@ exit 1
   assert.equal(`${result.stdout}${result.stderr}`.includes("padded fixture token"), false)
 })
 
-test("launcher restricts an auth file other users can read before it starts Docker", {
-  ...options, skip: process.getuid?.() === 0 ? "root doesn't check who can access a credential file" : options.skip,
-}, async (t) => {
+test("launcher restricts an auth file other users can read before it starts Docker", options, async (t) => {
   const port = await availablePort()
   const { env, directory } = await setup(t, port)
   const system32 = join(process.env.SystemRoot || "C:\\Windows", "System32")

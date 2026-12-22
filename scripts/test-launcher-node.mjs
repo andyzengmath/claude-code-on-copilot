@@ -296,9 +296,7 @@ test("launcher shows the startup warnings of the proxy it starts with Node", opt
 
 // The launcher shows the lines of the proxy's log that start with "Warning",
 // and the README says to delete a credential file that others could change.
-test("launcher shows that the proxy it starts with Node restricted an auth file other users could read", {
-  ...options, skip: process.getuid?.() === 0 ? "root doesn't check who can access a credential file" : options.skip,
-}, async (t) => {
+test("launcher shows that the proxy it starts with Node restricted an auth file other users could read", options, async (t) => {
   const { env } = await setup(t, await availablePort())
   if (process.platform === "win32") {
     const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")

@@ -58,10 +58,6 @@ function checkOwner(target, info, label) {
 // time. A file that the check changed is checked again, as it is left.
 const accessChecked = new Map()
 function restrictAccess(target, info, data) {
-  // Root, the proxy's user in Docker, is exempt, as from the owner check: Docker
-  // Desktop shows a file mounted from Windows as mode 0777, owned by root, and
-  // the launcher checks the files on the host before Docker starts or restarts.
-  if (process.getuid?.() === 0) return
   const identity = `${info.dev}:${info.ino}:${process.platform === "win32" ? info.ctimeMs : info.mode}`
   const cached = accessChecked.get(target)
   if (cached?.identity === identity) return cached.checked
@@ -80,6 +76,10 @@ async function restrictMode(target, mode) {
     console.warn(`Warning: restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
     return true
   } catch (error) {
+    // A read-only mount, as of Docker's credential files, can only be fixed at
+    // its source, where the launcher checks it before Docker starts or
+    // restarts; Docker Desktop shows a file mounted from Windows as mode 0777.
+    if (error.code === "EROFS") return
     console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
   }
 }
