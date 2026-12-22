@@ -308,11 +308,13 @@ npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --install \
 
 It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups. Do this after every update: once a newer version has run, through `npx` or a clone, an older installed copy stops with an error rather than misread the newer state.
 
-If Copilot doesn't offer a model your subscription does, map it for new sessions copied into Gateway mode. For example, before Copilot offered Opus 5.6, this mapped it to Opus 5.5:
+If Copilot doesn't offer a model your subscription does, map it to one that Copilot offers, for new sessions copied into Gateway mode. Replace the placeholders with model IDs:
 
 ```bash
-npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --install --model-map right:claude-opus-5-6=claude-opus-5-5
+npx github:andyzengmath/claude-code-on-copilot#v1.1.0 history-sync --install --model-map 'right:<subscription-model>=<copilot-model>'
 ```
+
+For example, before Copilot offered Opus 5.6, `right:claude-opus-5-6=claude-opus-5-5` mapped it to Opus 5.5.
 
 `right` is Gateway mode and `left` is subscription mode. `--install` saves the mapping, and rerunning it, with or without `--left` and `--right`, keeps saved mappings; a mapping applies only when a session is first copied into that mode. To stop mapping a model, map it to itself, for example `--model-map right:claude-opus-5-6=claude-opus-5-6`.
 
