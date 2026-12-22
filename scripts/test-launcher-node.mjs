@@ -80,6 +80,24 @@ test("launcher Node fallback stays available for other sessions after the initia
   assert.equal(response.status, 200)
 })
 
+// Closing a terminal sends SIGHUP to the job it runs: the launcher's process group.
+test("the proxy that the launcher starts with Node survives the SIGHUP that closing the launcher's terminal sends", {
+  ...options, skip: process.platform === "win32" ? "POSIX process groups and signals" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const result = await launch(t, env, [], { detached: true })
+  assert.equal(result.code, 0, result.stderr)
+  try {
+    process.kill(-result.pid, "SIGHUP")
+  } catch (error) {
+    // Nothing is left in the launcher's process group.
+    if (error.code !== "ESRCH") throw error
+  }
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })).status, 200)
+})
+
 // Where the launcher logs a proxy that it starts on `port`.
 function proxyLog(env, port) {
   return join(process.platform === "win32" ? env.LOCALAPPDATA : env.XDG_STATE_HOME, "claude-code-on-copilot", `proxy-${port}.log`)

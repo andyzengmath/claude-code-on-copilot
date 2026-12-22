@@ -393,8 +393,14 @@ else
         LOG_SHOWN="$(shown "$PROXY_LOG")"
         LOG_START="$(wc -c < "$PROXY_LOG")"
         echo "Starting proxy with Node.js..."
+        # Other sessions may use this proxy, so it runs in a process group of its
+        # own, which the SIGHUP that closing this terminal sends to the launcher's
+        # job, and Ctrl+C or Ctrl+Z there, don't reach. nohup wouldn't do: Node.js
+        # resets an ignored SIGHUP at startup. $! is still node's PID.
+        set -m
         node "$SCRIPT_DIR/proxy.mjs" < /dev/null >> "$PROXY_LOG" 2>&1 &
         PROXY_PID=$!
+        set +m
         if ! wait_ready; then
             echo "✗ Proxy failed to start or did not become ready within 30 seconds." >&2
             # What the proxy logged during this attempt says why.
