@@ -438,6 +438,22 @@ test("when the proxy it starts fails, the launcher shows what the proxy logged d
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 
+// The proxy logs every request, and with COPILOT_LOG_SEARCH_QUERIES=1 every search.
+test("a proxy that the launcher starts after its log passed 10 MiB begins a new log and keeps one earlier", options, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const log = proxyLog(env, port)
+  await mkdir(dirname(log), { recursive: true, mode: 0o700 })
+  const earlier = Buffer.alloc(10 * 1024 * 1024 + 1, "earlier proxy line\n")
+  await writeFile(log, earlier, { mode: 0o600 })
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok((await readFile(`${log}.1`)).equals(earlier), "the earlier log was not kept as .1")
+  const current = await readFile(log, "utf8")
+  assert.match(current, /listening on/)
+  assert.doesNotMatch(current, /earlier proxy line/)
+})
+
 test("launcher shell tracing cannot print the local API key", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
   const { env } = await setup(t, f.server.address().port, f.key)
