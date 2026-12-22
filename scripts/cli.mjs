@@ -65,14 +65,34 @@ async function run(failure, work) {
   }
 }
 
+// Under npx, npm puts its own folders ahead of the user's PATH: the npx
+// cache's node_modules/.bin, the current folder's and every parent's, and its
+// node-gyp-bin. A project could then supply the bash, claude, node, docker or
+// python3 that this command starts, which would run before Claude Code's
+// trust prompt, with the local key. So those folders are left out.
+function userPath(path = "") {
+  if (process.env.npm_lifecycle_event !== "npx") return path
+  return path.split(delimiter).filter((folder) => !/(?:^|[\\/])(?:node_modules[\\/]\.bin|node-gyp-bin)[\\/]*$/i.test(folder))
+    .join(delimiter)
+}
+
+// The environment of a program this command starts, with that PATH under
+// every name it has: Windows calls it Path.
+function childEnvironment(variables) {
+  const env = { ...process.env, ...variables }
+  for (const key of Object.keys(env)) if (/^path$/i.test(key)) env[key] = userPath(env[key])
+  return env
+}
+
 // Git for Windows' Bash, by its full path. Windows looks for a bare "bash" in
 // the current directory first, and the bash.exe in System32 or WindowsApps is
 // WSL's, which would run the launcher in Linux, apart from this Node.js and the
-// saved credentials. Git Bash sets MSYSTEM and puts its own bash on PATH.
+// saved credentials. Git Bash sets MSYSTEM and puts its own bash on PATH,
+// which is searched without npm's folders.
 function findBash() {
   if (process.platform !== "win32") return "bash"
   const pathDirectories = process.env.MSYSTEM
-    ? (process.env.PATH ?? "").split(delimiter)
+    ? userPath(process.env.PATH).split(delimiter)
       .filter((directory) => isAbsolute(directory) && !/[\\/](?:system32|windowsapps)[\\/]?$/i.test(directory))
     : []
   const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"],
@@ -90,7 +110,7 @@ async function launch(args) {
   // The launcher finds its directory with dirname, which needs forward slashes.
   if (process.platform === "win32") script = script.replaceAll("\\", "/")
   // The launcher names the sign-in command, and passes it to a proxy it starts.
-  const env = { ...process.env, COPILOT_SIGN_IN_COMMAND: `${self} auth` }
+  const env = childEnvironment({ COPILOT_SIGN_IN_COMMAND: `${self} auth` })
   const child = spawn(bash, [script, ...args], { stdio: "inherit", env })
   // Ctrl+C and a closed terminal reach the launcher and Claude Code directly.
   process.on("SIGINT", () => {})
@@ -124,7 +144,7 @@ if (command === "--help" || command === "-h") {
   if (process.platform === "darwin") {
     await run("History sync failed", async () => {
       const script = fileURLToPath(new URL("./desktop-history-sync.py", import.meta.url))
-      const child = spawn("python3", ["-B", script, ...rest], { stdio: "inherit" })
+      const child = spawn("python3", ["-B", script, ...rest], { stdio: "inherit", env: childEnvironment() })
       const [code, signal] = await once(child, "exit")
       process.exitCode = code ?? 128 + (constants.signals[signal] ?? 0)
     })

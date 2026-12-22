@@ -349,7 +349,7 @@ test("the README's npx commands, release tags and download link name this versio
   assert.deepEqual(new Set(downloads), new Set([`claude-code-on-copilot/archive/refs/tags/v${VERSION}.zip`]))
 })
 
-test("on Windows, launch runs Git Bash by its full path, never a bash.exe from the current directory or WSL's", {
+test("on Windows, launch runs Git Bash by its full path, never a bash.exe from the current directory, WSL's or node_modules", {
   skip: process.platform !== "win32" && "Windows only", timeout: 60000,
 }, async (t) => {
   if (!gitBin) { t.skip("Git Bash is not installed"); return }
@@ -360,16 +360,21 @@ test("on Windows, launch runs Git Bash by its full path, never a bash.exe from t
   // Empty files: Windows would fail to run them, but the old lookup picked them.
   for (const name of ["checkout", "System32", "WindowsApps", "elsewhere"]) await mkdir(join(folder, name))
   for (const name of ["checkout", "System32", "WindowsApps"]) await writeFile(join(folder, name, "bash.exe"), "")
+  const projectBin = join(folder, "checkout", "node_modules", ".bin")
+  await mkdir(projectBin, { recursive: true })
+  await writeFile(join(projectBin, "bash.exe"), "")
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     !/^(?:path|nodefaultcurrentdirectoryinexepath)$/i.test(name)))
-  for (const [cwd, path] of [
+  for (const [cwd, path, variables] of [
     // Launch from Git Bash inside an untrusted checkout, which holds a bash.exe.
     [join(folder, "checkout"), [".", gitBin]],
     // MSYSTEM inherited by another shell, whose PATH has WSL's bash first.
     [join(folder, "elsewhere"), [join(folder, "WindowsApps"), join(folder, "System32"), gitBin]],
+    // npx run from Git Bash in that checkout puts its node_modules/.bin first.
+    [join(folder, "checkout"), [projectBin, gitBin], { npm_lifecycle_event: "npx" }],
   ]) {
     const result = await exec(process.execPath, [cli, "launch"], {
-      cwd, env: { ...env, MSYSTEM: "MINGW64", PATH: path.join(delimiter) }, timeout: 30000,
+      cwd, env: { ...env, MSYSTEM: "MINGW64", PATH: path.join(delimiter), ...variables }, timeout: 30000,
     }).catch((error) => error)
     // Git for Windows' Bash reports msys or, in recent releases, cygwin; WSL's reports linux-gnu.
     assert.match(result.stdout, /^launched by (?:msys|cygwin) bash\n$/, `from ${cwd}: ${result.stderr}`)
@@ -403,11 +408,21 @@ test("the package command's history sync explains that it runs only on macOS", a
 
 test("on macOS, the package command's history sync passes its arguments to the script and returns its exit code", async (t) => {
   if (process.platform !== "darwin") { t.skip("the history sync runs only on macOS"); return }
-  // The script rejects --left without --right before it reads any Desktop data.
-  const failure = await exec(process.execPath, [cliFile, "history-sync", "--left", "/nonexistent"], { env: await environment(t), timeout: 15000 })
-    .then(() => assert.fail("the history sync succeeded"), (error) => error)
-  assert.equal(failure.code, 2)
-  assert.match(failure.stderr, /--left and --right must be supplied together/)
+  const env = await environment(t)
+  // Under npx, a project's node_modules/.bin comes first on PATH; its python3 must not run.
+  const project = await mkdtemp(join(tmpdir(), "copilot-project-"))
+  t.after(() => rm(project, { recursive: true, force: true }))
+  const projectBin = join(project, "node_modules", ".bin")
+  await mkdir(projectBin, { recursive: true })
+  await writeFile(join(projectBin, "python3"), "#!/bin/sh\nexit 7\n", { mode: 0o755 })
+  for (const [cwd, variables] of [[root, {}], [project, { npm_lifecycle_event: "npx", PATH: `${projectBin}${delimiter}${env.PATH}` }]]) {
+    // The script rejects --left without --right before it reads any Desktop data.
+    const failure = await exec(process.execPath, [cliFile, "history-sync", "--left", "/nonexistent"], {
+      cwd, env: { ...env, ...variables }, timeout: 15000,
+    }).then(() => assert.fail("the history sync succeeded"), (error) => error)
+    assert.equal(failure.code, 2)
+    assert.match(failure.stderr, /--left and --right must be supplied together/)
+  }
 })
 
 test("the npm package contains the command and every runtime script, and no tests", { timeout: 180000 }, async (t) => {

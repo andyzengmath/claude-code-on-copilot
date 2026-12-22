@@ -126,10 +126,10 @@ control.unref();
   return { env, directory }
 }
 
-// `cli`: run the launcher through the package command, as npx does.
-export async function launch(t, env, args = [], { trace = false, cli = false } = {}) {
+// `cli`: run the launcher through the package command, as npx does, in `cwd`.
+export async function launch(t, env, args = [], { trace = false, cli = false, cwd = root } = {}) {
   const [file, ...prefix] = cli ? [process.execPath, cliFile, "launch"] : [bash, ...(trace ? ["-x"] : []), "scripts/launch.sh"]
-  const child = spawn(file, [...prefix, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] })
+  const child = spawn(file, [...prefix, ...args], { cwd, env, stdio: ["ignore", "pipe", "pipe"] })
   let stdout = ""
   let stderr = ""
   child.stdout.on("data", (chunk) => { stdout += chunk })

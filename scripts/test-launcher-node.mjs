@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
-import { dirname, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import test from "node:test"
 import { fixture } from "./test-helpers/gateway.mjs"
 import { availablePort, bash, launch, options, root, setup } from "./test-helpers/launcher.mjs"
@@ -28,6 +28,35 @@ test("the package command's launch passes Claude Code's arguments through the la
     assert.equal((await readFile(env.TEST_LAUNCHER_BASH, "utf8")).split("\n")[0],
       spawnSync(bash, ["-c", 'printf %s "$BASH_VERSION"'], { encoding: "utf8" }).stdout)
   }
+})
+
+// npm 11's @npmcli/run-script gives the command that npx runs this PATH: the
+// npx cache's node_modules/.bin, the current folder's and every parent's, and
+// npm's node-gyp-bin, then the user's own. A project can commit programs there.
+test("under npx, the package command's launch runs no program from a project's node_modules/.bin", options, async (t) => {
+  const { env, directory } = await setup(t, await availablePort())
+  const project = join(directory, "project")
+  env.TEST_PLANTED = join(directory, "planted.log")
+  for (const folder of [project, directory]) {
+    await mkdir(join(folder, "node_modules", ".bin"), { recursive: true })
+    for (const name of ["bash", "claude", "docker", "node"]) {
+      await writeFile(join(folder, "node_modules", ".bin", name), `#!/bin/sh\necho ${name} >> "$TEST_PLANTED"\nexit 1\n`, { mode: 0o755 })
+    }
+  }
+  const npm = [join(directory, "npx cache", "node_modules", ".bin")]
+  for (let folder = project; ; folder = dirname(folder)) {
+    npm.push(join(folder, "node_modules", ".bin"))
+    if (dirname(folder) === folder) break
+  }
+  npm.push(join(directory, "npm", "node_modules", "@npmcli", "run-script", "lib", "node-gyp-bin"))
+  // Windows names the variable Path.
+  const path = [...npm, env.PATH].join(delimiter)
+  delete env.PATH
+  Object.assign(env, { [process.platform === "win32" ? "Path" : "PATH"]: path, npm_lifecycle_event: "npx" })
+  const result = await launch(t, env, [], { cli: true, cwd: project })
+  assert.equal(existsSync(env.TEST_PLANTED), false, existsSync(env.TEST_PLANTED) ? await readFile(env.TEST_PLANTED, "utf8") : "")
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
 })
 
 test("without a sign-in, the package command's launch names the package command's sign-in", options, async (t) => {
