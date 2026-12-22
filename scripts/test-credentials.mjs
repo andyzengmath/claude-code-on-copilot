@@ -243,16 +243,18 @@ test("a credential file another user owns is refused, unless root owns it or rea
 })
 
 // A proxy running as root restricts a credential file like any other. In Docker
-// it can't, as the files are read-only mounts, which Docker Desktop shows as
-// mode 0777, owned by root, whatever their permissions on Windows; there the
-// launcher checks them on the host, and a warning would be a false alarm.
-test("a proxy that runs as root restricts a credential file, but says nothing about one on a read-only mount, as in Docker", {
+// it can't: Compose mounts the files read-only under /run/secrets, which Docker
+// Desktop shows as mode 0777, owned by root, whatever their permissions on
+// Windows, and the launcher checks them on the host. Any other read-only file
+// that other users can access is reported, once.
+test("a proxy that runs as root restricts a credential file, and says nothing only about Docker's read-only mounts", {
   skip: process.platform === "win32" && "POSIX permissions only",
 }, async (t) => {
   const { readAuthToken } = await credentials()
   const { dir, filePath } = await fixture(t)
-  const mounted = join(dir, "mounted.json")
-  for (const file of [filePath, mounted]) {
+  const mounted = "/run/secrets/copilot-auth.json"
+  const readOnly = join(dir, "read-only.json")
+  for (const file of [filePath, readOnly]) {
     await writeFile(file, JSON.stringify({ access_token: TOKEN }))
     await chmod(file, 0o644)
   }
@@ -262,11 +264,12 @@ test("a proxy that runs as root restricts a credential file, but says nothing ab
   assert.equal((await stat(filePath)).mode & 0o777, 0o600)
   assert.equal(warn.mock.callCount(), 1)
   assert.match(warn.mock.calls[0].arguments[0], /^Warning: restricted /)
+  // The mount, as the container sees it, and a file on another read-only filesystem.
   const originalOpen = fsPromises.open
   let attempts = 0
   const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
-    const handle = await originalOpen(file, ...options)
-    if (file === mounted) {
+    const handle = await originalOpen(file === mounted ? readOnly : file, ...options)
+    if (file === mounted || file === readOnly) {
       const realStat = handle.stat.bind(handle)
       handle.stat = async (...args) => Object.assign(await realStat(...args), { mode: 0o100777, uid: 0, gid: 0 })
       handle.chmod = async () => {
@@ -279,12 +282,15 @@ test("a proxy that runs as root restricts a credential file, but says nothing ab
   syncBuiltinESMExports()
   try {
     assert.equal(await readAuthToken(mounted), TOKEN)
+    assert.equal(warn.mock.callCount(), 1)
+    for (let read = 0; read < 2; read++) assert.equal(await readAuthToken(readOnly), TOKEN)
   } finally {
     interceptedOpen.mock.restore()
     syncBuiltinESMExports()
   }
-  assert.equal(attempts, 1)
-  assert.equal(warn.mock.callCount(), 1)
+  assert.equal(attempts, 2)
+  assert.equal(warn.mock.callCount(), 2)
+  assert.match(warn.mock.calls[1].arguments[0], /^Warning: other users can change \S+read-only\.json, and it could not be restricted \(EROFS\)\./)
 })
 
 test("private JSON replacement is complete and leaves directory permissions and unrelated files intact", async (t) => {

@@ -77,10 +77,11 @@ async function restrictMode(handle, target, mode) {
     console.warn(`Warning: restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
     return true
   } catch (error) {
-    // A read-only mount, as of Docker's credential files, can only be fixed at
-    // its source, where the launcher checks it before Docker starts or
-    // restarts; Docker Desktop shows a file mounted from Windows as mode 0777.
-    if (error.code === "EROFS") return
+    // Docker's credential mounts, read-only under /run/secrets, can only be
+    // fixed at their source, which the launcher checks on the host before
+    // Docker starts or restarts; Docker Desktop shows a file mounted from
+    // Windows as mode 0777. Any other file that can't be restricted is reported.
+    if (error.code === "EROFS" && target.startsWith("/run/secrets/")) return
     console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
   }
 }
