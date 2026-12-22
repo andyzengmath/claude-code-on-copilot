@@ -553,7 +553,8 @@ def sync_modes(state, snapshots, touched, roots, writable, directory, result, dr
         elif write:
             # The write wasn't made, or the user has changed that side since, perhaps back to the
             # mode it had: the two look alike. Either way both sides have changed, so neither is
-            # written until they agree.
+            # written until they agree. That holds even a write that would lower permissions,
+            # since making it now could override a mode the user chose.
             changes[name] = ["left", "right"]
         if current["left"] == current["right"] and current["left"] in MODES:
             modes[name] = current["left"]
