@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import test from "node:test"
-import { savePrivateJson } from "./credentials.mjs"
+import { onlyAllows, savePrivateJson } from "./credentials.mjs"
 import { fixture } from "./test-helpers/gateway.mjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
@@ -494,21 +494,58 @@ exit 1
     dockerStart) >= 0, result.stderr)
 })
 
-test("launcher restricts an auth file other users can read before it starts Docker", {
-  ...options, skip: process.platform === "win32" ? "POSIX permissions only" : options.skip,
-}, async (t) => {
+// The proxy in Docker runs as root, which the owner check exempts, so the
+// launcher reads the sign-in itself, with the same checks, before Docker starts.
+test("launcher refuses an invalid sign-in file before it starts Docker or a proxy", options, async (t) => {
+  const { env, directory } = await setup(t, await availablePort())
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: " padded fixture token " })
+  env.TEST_DOCKER_CALLS = join(directory, "docker-calls")
+  await writeFile(join(directory, "docker"), `#!/bin/bash
+printf '%s\\n' "$*" >> "$TEST_DOCKER_CALLS"
+if [[ "$1" == info || ( "$1" == compose && "$2" == version ) ]]; then exit 0; fi
+exit 1
+`, { mode: 0o755 })
+  const result = await launch(t, env)
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /^✗ Invalid authentication credential file: .+; access_token must be a nonempty printable ASCII string without surrounding whitespace\.$/m)
+  assert.equal(existsSync(env.TEST_DOCKER_CALLS), false, "the launcher ran docker")
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+  assert.equal(result.stdout.includes("Starting proxy"), false)
+  assert.equal(`${result.stdout}${result.stderr}`.includes("padded fixture token"), false)
+})
+
+test("launcher restricts an auth file other users can read before it starts Docker", options, async (t) => {
   const port = await availablePort()
   const { env, directory } = await setup(t, port)
-  await chmod(env.COPILOT_AUTH_FILE, 0o644)
-  env.TEST_DOCKER_MODE = join(directory, "docker-mode")
-  // Compose mounts the file read-only, so its mode when Docker starts is what the container gets.
+  const system32 = join(process.env.SystemRoot || "C:\\Windows", "System32")
+  if (process.platform === "win32") {
+    assert.equal(spawnSync(join(system32, "icacls.exe"), [env.COPILOT_AUTH_FILE, "/grant", "*S-1-1-0:(R)"], { windowsHide: true }).status, 0)
+  } else {
+    await chmod(env.COPILOT_AUTH_FILE, 0o644)
+  }
+  env.TEST_DOCKER_ACCESS = join(directory, "docker-access")
+  // Compose mounts the file read-only, so who can read it when Docker starts is what the container gets.
   await writeFile(join(directory, "docker"), `#!/bin/bash
 if [[ "$1" == info || ( "$1" == compose && "$2" == version ) ]]; then exit 0; fi
-"$TEST_REAL_NODE" -e 'process.stdout.write((require("node:fs").statSync(process.env.COPILOT_AUTH_FILE).mode & 0o777).toString(8))' > "$TEST_DOCKER_MODE"
+"$TEST_REAL_NODE" -e '
+const file = process.env.COPILOT_AUTH_FILE;
+process.stdout.write(process.platform === "win32"
+  ? require("node:child_process").execFileSync(require("node:path").join(process.env.SystemRoot, "System32", "cacls.exe"), [file, "/S"], { encoding: "utf8" })
+  : (require("node:fs").statSync(file).mode & 0o777).toString(8));
+' > "$TEST_DOCKER_ACCESS"
 exit 1
 `, { mode: 0o755 })
   const result = await launch(t, env)
   assert.equal(result.code, 0, result.stderr)
-  assert.equal(await readFile(env.TEST_DOCKER_MODE, "utf8"), "600")
-  assert.match(result.stdout, /Restricted .+ to owner-only access/)
+  const access = await readFile(env.TEST_DOCKER_ACCESS, "utf8")
+  if (process.platform === "win32") {
+    const sid = spawnSync(join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true })
+      .stdout.match(/"(S-\d+(?:-\d+)+)"\s*$/m)?.[1]
+    const dacl = access.match(/"(D:[^"]*)"\s*$/m)?.[1]
+    assert.ok(sid && dacl && onlyAllows(dacl, sid), `${dacl} for ${sid}`)
+    assert.match(result.stderr, /Rewrote .+ so that only you can access it/)
+  } else {
+    assert.equal(access, "600")
+    assert.match(result.stderr, /Restricted .+ to owner-only access/)
+  }
 })

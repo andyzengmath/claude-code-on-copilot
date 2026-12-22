@@ -58,16 +58,18 @@ if [ ! -f "$COPILOT_AUTH_FILE" ]; then
     fi
     exit 1
 fi
-# Older versions wrote the token readable by other users. Compose mounts it
-# read-only, so a proxy in Docker cannot restrict it as Node mode does.
-if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* ]] && node -e '
-    process.exit(process.platform !== "win32" && require("node:fs").statSync(process.argv[1]).mode & 0o077 ? 0 : 1)
-' "$COPILOT_AUTH_FILE" 2>/dev/null; then
-    if chmod go-rwx "$COPILOT_AUTH_FILE"; then
-        echo "Restricted $COPILOT_AUTH_FILE to owner-only access; other users could read it."
-    else
-        echo "Warning: other users can read $COPILOT_AUTH_FILE, and it could not be restricted. Run: chmod 600 on that file." >&2
-    fi
+# Check the sign-in here, as the proxy checks it, before Docker can start: in
+# Docker the proxy runs as root, which the owner check exempts, and it cannot
+# restrict a file that Compose mounts read-only.
+if ! node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const { readAuthToken } = await import(pathToFileURL(process.argv[1]));
+    await readAuthToken(process.argv[2]).catch((error) => {
+        console.error(`✗ ${error.message}`);
+        process.exit(1);
+    });
+' "$SCRIPT_DIR/credentials.mjs" "$COPILOT_AUTH_FILE"; then
+    exit 1
 fi
 
 CLIENT_HOST="$HOST"
