@@ -196,6 +196,34 @@ test("WEB_SEARCH_PROVIDER is read when WEBSEARCH_PROVIDER is not set, and errors
   })
 })
 
+// Compose gives the proxy in Docker only WEBSEARCH_PROVIDER, so it has to choose
+// between the two names as the proxy does, also when WEBSEARCH_PROVIDER is empty.
+test("Docker Compose gives the proxy the search provider that the proxy would read itself", { timeout: 120000 }, async (t) => {
+  // Neither the developer's Compose settings nor a .env file may change the result.
+  const env = Object.fromEntries(Object.entries(inherited).filter(([name]) => !/^compose_/i.test(name)))
+  if (await exec("docker", ["compose", "version"], { env, timeout: 30000 }).then(() => false, () => true)) {
+    t.skip("Docker Compose is not available")
+    return
+  }
+  const directory = await mkdtemp(join(tmpdir(), "copilot-compose-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  for (const name of ["auth.json", "key.json", "empty.env"]) await writeFile(join(directory, name), "")
+  const scenarios = [{}, { WEB_SEARCH_PROVIDER: "exa" }, { WEBSEARCH_PROVIDER: "", WEB_SEARCH_PROVIDER: "exa" },
+    { WEBSEARCH_PROVIDER: "github", WEB_SEARCH_PROVIDER: "exa" }]
+  // `config` only renders the file: it creates nothing and needs no Docker daemon.
+  const rendered = await Promise.all(scenarios.map(async (scenario) => {
+    const { stdout } = await exec("docker", ["compose", "--project-name", "copilot-config-test", "--file", join(root, "docker-compose.yml"),
+      "--env-file", join(directory, "empty.env"), "config", "--format", "json"], {
+      env: { ...env, ...scenario, COPILOT_AUTH_FILE: join(directory, "auth.json"), COPILOT_PROXY_KEY_FILE: join(directory, "key.json") },
+      timeout: 60000,
+    })
+    return JSON.parse(stdout).services.proxy.environment
+  }))
+  for (const [index, scenario] of scenarios.entries()) {
+    assert.equal(readConfig(rendered[index]).websearchProvider, readConfig(scenario).websearchProvider, JSON.stringify(scenario))
+  }
+})
+
 test("on 127.0.0.1 the proxy also holds [::1], so clients using localhost cannot reach another process", { timeout: 20000 }, async (t) => {
   if (!await hasIPv6Loopback()) { t.skip("this host has no IPv6 loopback"); return }
   const { key, port } = await startProxy(t, await environment(t))
