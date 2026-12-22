@@ -73,6 +73,15 @@ class HistorySyncTests(unittest.TestCase):
         self.file(directory).write_text(json.dumps(record))
         return record
 
+    def set_mode(self, directory, mode):
+        record = json.loads(self.file(directory).read_text())
+        record["permissionMode"] = mode
+        self.file(directory).write_text(json.dumps(record))
+
+    def modes(self):
+        return [json.loads(self.file(directory).read_text())["permissionMode"]
+                for directory in (self.left, self.right)]
+
     @contextlib.contextmanager
     def active(self, profile):
         with (profile / "running-app.lock").open("rb") as file:
@@ -222,6 +231,70 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(result["conflicts"], 0)
         self.assertEqual(json.loads(self.file(self.right).read_text())["permissionMode"], "auto")
         self.assertEqual(json.loads(self.file(self.left).read_text())["permissionMode"], "auto")
+
+    def test_a_mode_changed_on_both_sides_waits_until_both_agree(self):
+        self.write(self.left, permissionMode="default")
+        sync.sync_history(self.config)
+        self.set_mode(self.left, "auto")
+        self.set_mode(self.right, "plan")
+        sync.sync_history(self.config)
+        # Setting Gateway back to Manual must not let subscription's earlier Auto win.
+        self.set_mode(self.right, "default")
+        sync.sync_history(self.config)
+        self.assertEqual(self.modes(), ["auto", "default"])
+        # Once both sides agree, a change on one side follows the session again, both ways.
+        self.set_mode(self.right, "auto")
+        sync.sync_history(self.config)
+        self.set_mode(self.right, "plan")
+        sync.sync_history(self.config)
+        self.assertEqual(self.modes(), ["plan", "plan"])
+        self.set_mode(self.left, "acceptEdits")
+        sync.sync_history(self.config)
+        self.assertEqual(self.modes(), ["acceptEdits", "acceptEdits"])
+
+    def test_modes_set_separately_before_this_version_wait_until_both_agree(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        # Earlier versions kept each profile's own mode and no mode baseline.
+        state_file = self.root / "sync state" / "state.json"
+        state = json.loads(state_file.read_text())
+        state.pop("modes", None)
+        state.pop("mode_changes", None)
+        state_file.write_text(json.dumps(state))
+        self.set_mode(self.right, "plan")
+        sync.sync_history(self.config)
+        self.set_mode(self.right, "default")
+        sync.sync_history(self.config)
+        self.assertEqual(self.modes(), ["auto", "default"])
+
+    def test_leaving_bypass_permissions_for_manual_is_not_overwritten(self):
+        self.write(self.left, permissionMode="default")
+        sync.sync_history(self.config)
+        # Subscription goes to bypassPermissions, Gateway to Auto, then subscription back to Manual.
+        for directory, mode in [(self.left, "bypassPermissions"), (self.right, "auto"), (self.left, "default")]:
+            self.set_mode(directory, mode)
+            sync.sync_history(self.config)
+        self.assertEqual(self.modes(), ["default", "auto"])
+        # Once both agree, leaving bypassPermissions for another mode carries that mode over.
+        self.set_mode(self.right, "default")
+        sync.sync_history(self.config)
+        for mode in ("bypassPermissions", "plan"):
+            self.set_mode(self.left, mode)
+            sync.sync_history(self.config)
+        self.assertEqual(self.modes(), ["plan", "plan"])
+
+    def test_mode_changes_during_a_metadata_conflict_are_remembered(self):
+        self.write(self.left, permissionMode="default")
+        sync.sync_history(self.config)
+        self.write(self.left, permissionMode="default", title="Left edit", lastActivityAt=3000)
+        self.write(self.right, permissionMode="default", title="Right edit", lastActivityAt=3000)
+        self.assertEqual(sync.sync_history(self.config)["conflicts"], 1)
+        # While the conflict waits, Gateway switches to Plan, and subscription to Auto and back.
+        for directory, mode in [(self.right, "plan"), (self.left, "auto"), (self.left, "default")]:
+            self.set_mode(directory, mode)
+            sync.sync_history(self.config)
+        sync.sync_history(self.config, resolve={self.file(self.left).name: "left"})
+        self.assertEqual(self.modes(), ["default", "plan"])
 
     def test_preserves_nested_sessions_forks_and_delivered_communications(self):
         child, grandchild, fork, earlier = [str(uuid.uuid4()) for _ in range(4)]
@@ -866,6 +939,19 @@ class HistorySyncTests(unittest.TestCase):
         path.write_text(json.dumps(state))
         with self.assertRaises(ValueError):
             sync.sync_history(self.config)
+
+    def test_rejects_invalid_approval_mode_state(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        path = self.root / "sync state/state.json"
+        state = json.loads(path.read_text())
+        name = self.file(self.left).name
+        for key, value in [("modes", {name: "bypassPermissions"}), ("mode_changes", {name: ["middle"]}),
+                           ("mode_changes", {name: "left"})]:
+            with self.subTest(key=key, value=value):
+                path.write_text(json.dumps({**state, key: value}))
+                with self.assertRaises(ValueError):
+                    sync.sync_history(self.config)
 
     def test_rejects_relative_storage_and_transcript_paths_before_installation(self):
         for field in ("state_dir", "transcripts"):

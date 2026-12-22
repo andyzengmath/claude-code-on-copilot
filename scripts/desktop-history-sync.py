@@ -286,9 +286,12 @@ def load_state(directory, pair):
             or not re.fullmatch(r"[0-9a-f]{64}", pending["fingerprint"])
         ):
             raise ValueError("Invalid pending metadata publication")
-    modes = state.get("modes", {})
-    if (not isinstance(modes, dict)
-            or any(not RECORD_NAME.fullmatch(name) or mode not in MODES for name, mode in modes.items())):
+    modes, changes = state.get("modes", {}), state.get("mode_changes", {})
+    if (not isinstance(modes, dict) or not isinstance(changes, dict)
+            or any(not RECORD_NAME.fullmatch(name) or not isinstance(mode, str) or mode not in MODES
+                   for name, mode in modes.items())
+            or any(not RECORD_NAME.fullmatch(name) or sides not in (["left"], ["right"], ["left", "right"])
+                   for name, sides in changes.items())):
         raise ValueError("Invalid approval-mode baseline in sync state")
     return state
 
@@ -500,10 +503,12 @@ def rebase_baselines(state, roots, transcripts, index):
 
 
 def sync_modes(state, roots, writable, directory, result, dry_run):
-    """Carry a session's approval mode to the other profile once it changes on one side."""
+    """Carry a session's approval mode to the other profile once it changes on one side only."""
     modes = state.setdefault("modes", {})
+    # The sides whose mode changed since both sides last agreed, kept until they agree again.
+    changes = state.setdefault("mode_changes", {})
     for name, row in state["sessions"].items():
-        if row.get("excluded") or row.get("conflict") or row.get("pending"):
+        if row.get("excluded"):
             continue
         try:
             raws = {side: read_bytes(root / name) for side, root in roots.items()}
@@ -513,20 +518,20 @@ def sync_modes(state, roots, writable, directory, result, dry_run):
         if not all(isinstance(record, dict) for record in records.values()):
             continue
         current = {side: record.get("permissionMode") for side, record in records.items()}
-        # A session in bypassPermissions (or an unknown mode) on either side is left alone.
-        if any(mode not in MODES for mode in current.values()):
-            continue
-        if current["left"] == current["right"]:
+        if current["left"] == current["right"] and current["left"] in MODES:
             modes[name] = current["left"]
+            changes.pop(name, None)
             continue
-        baseline = modes.get(name)
-        if baseline is None:
-            # Earlier versions started every copy in Manual (default) mode and
-            # kept no baseline, so the other side holds the session's own choice.
-            changed = [side for side in roots if current[side] != "default"]
-        else:
-            changed = [side for side in roots if current[side] != baseline]
-        if len(changed) != 1:
+        # Earlier versions started every copy in Manual (default) mode and kept no baseline.
+        baseline = modes.get(name, "default")
+        # A side stays changed even if it returns to the baseline or passes through
+        # bypassPermissions, so that an older change on the other side can't overwrite it.
+        changed = sorted(set(changes.get(name, [])) | {side for side in roots if current[side] != baseline})
+        changes[name] = changed
+        # A session in bypassPermissions (or an unknown mode) on either side is left alone,
+        # and so is one whose metadata is in conflict or still being published.
+        if (len(changed) != 1 or any(mode not in MODES for mode in current.values())
+                or row.get("conflict") or row.get("pending")):
             continue
         source = changed[0]
         target = "right" if source == "left" else "left"
@@ -537,6 +542,7 @@ def sync_modes(state, roots, writable, directory, result, dry_run):
             backup(directory, name, target, raws[target])
             atomic_write(roots[target] / name, encode({**records[target], "permissionMode": current[source]}))
             modes[name] = current[source]
+            changes.pop(name, None)
         result["updated"] += 1
 
 
