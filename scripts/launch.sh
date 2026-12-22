@@ -366,27 +366,29 @@ else
             LOG_DIR="$(cygpath -u "$LOCALAPPDATA")/claude-code-on-copilot"
             LOG_SETTING=LOCALAPPDATA
         else
+            # Without HOME either, as in some services, the temporary file below takes over.
             case "${XDG_STATE_HOME:-}" in
                 /*) LOG_DIR="$XDG_STATE_HOME/claude-code-on-copilot" ;;
-                *) LOG_DIR="$HOME/.local/state/claude-code-on-copilot" ;;
+                *) LOG_DIR="${HOME:+$HOME/.local/state/claude-code-on-copilot}" ;;
             esac
             LOG_SETTING=XDG_STATE_HOME
         fi
         # One file per port: proxies on other ports can run at the same time.
         PROXY_LOG="$LOG_DIR/proxy-$PORT.log"
         # Keep one earlier log: a proxy that starts after the file passed 10 MiB begins a new one.
-        if [ -f "$PROXY_LOG" ] && [ "$(wc -c < "$PROXY_LOG")" -gt 10485760 ]; then mv -f "$PROXY_LOG" "$PROXY_LOG.1" 2>/dev/null || true; fi
+        if [ -n "$LOG_DIR" ] && [ -f "$PROXY_LOG" ] && [ "$(wc -c < "$PROXY_LOG")" -gt 10485760 ]; then mv -f "$PROXY_LOG" "$PROXY_LOG.1" 2>/dev/null || true; fi
         # Private: the log names the models used and, with COPILOT_LOG_SEARCH_QUERIES=1, the searches.
-        if (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG") 2>/dev/null; then
+        if [ -n "$LOG_DIR" ] && (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG") 2>/dev/null; then
             # The umask covers only a new folder or file. Git Bash keeps Windows' permissions.
             [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] || chmod go-rwx "$LOG_DIR" "$PROXY_LOG" 2>/dev/null || true
         else
             # The file only keeps the proxy's lines out of Claude Code's screen, so it is no reason to stop.
+            if [ -n "$LOG_DIR" ]; then LOG_PROBLEM="cannot write to $(shown "$LOG_DIR")"; else LOG_PROBLEM="HOME is not set"; fi
             if ! PROXY_LOG="$(mktemp "${TMPDIR:-/tmp}/claude-code-on-copilot-proxy-$PORT.XXXXXX")"; then
-                echo "✗ Cannot create the proxy's log file in $(shown "$LOG_DIR") or ${TMPDIR:-/tmp}." >&2
+                echo "✗ Cannot create the proxy's log file in ${TMPDIR:-/tmp}, and $LOG_PROBLEM." >&2
                 exit 1
             fi
-            echo "Warning: cannot write to $(shown "$LOG_DIR"), so the proxy logs to $(shown "$PROXY_LOG"); set $LOG_SETTING to choose another folder." >&2
+            echo "Warning: $LOG_PROBLEM, so the proxy logs to $(shown "$PROXY_LOG"); set $LOG_SETTING to choose another folder." >&2
         fi
         LOG_SHOWN="$(shown "$PROXY_LOG")"
         LOG_START="$(wc -c < "$PROXY_LOG")"

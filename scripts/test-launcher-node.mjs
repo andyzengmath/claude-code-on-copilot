@@ -124,6 +124,27 @@ test("launcher ignores a relative XDG_STATE_HOME for the proxy's log", {
   assert.match(await readFile(join(directory, ".local", "state", "claude-code-on-copilot", `proxy-${port}.log`), "utf8"), /listening on/)
 })
 
+// Services and cleared environments can lack HOME.
+test("without HOME or XDG_STATE_HOME, the launcher logs the proxy it starts to a private temporary file", {
+  ...options, skip: process.platform === "win32" ? "Git Bash sets HOME itself" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  const tmp = join(directory, "tmp")
+  await mkdir(tmp)
+  delete env.HOME
+  delete env.XDG_STATE_HOME
+  env.TMPDIR = tmp
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  const name = (await readdir(tmp)).find((file) => file.startsWith(`claude-code-on-copilot-proxy-${port}.`))
+  assert.ok(name, "no temporary log")
+  const log = join(tmp, name)
+  assert.match(await readFile(log, "utf8"), /listening on/)
+  assert.ok(result.stderr.includes(`Warning: HOME is not set, so the proxy logs to ${log}; set XDG_STATE_HOME to choose another folder.\n`), result.stderr)
+  assert.equal((await stat(log)).mode & 0o777, 0o600)
+})
+
 // The file only keeps the proxy's lines out of Claude Code's screen, so it must not stop the launch.
 test("when the log folder can't be written, the launcher logs to a private temporary file instead", {
   ...options, skip: process.platform !== "win32" && process.getuid?.() === 0 ? "root can write to a read-only folder" : options.skip,
