@@ -469,6 +469,17 @@ class HistorySyncTests(unittest.TestCase):
                 self.assertEqual(sync.sync_history(self.config), preview)
                 self.assertEqual(self.modes(), expected)
 
+    def test_an_interrupted_first_copy_whose_mode_changed_still_takes_a_later_rename(self):
+        self.write(self.left)
+        # The run stops once it has published the copy, in Auto, before its final save.
+        self.interrupt(lambda file: file.name == "state.json" and self.file(self.right).exists())
+        # Gateway is set to Manual, which keeps the copy's metadata, and subscription is renamed.
+        self.set_mode(self.right, "default")
+        self.write(self.left, title="Renamed")
+        self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Renamed")
+        self.assertEqual(self.modes(), ["auto", "default"])
+
     def test_an_interrupted_first_copy_keeps_a_mode_it_cannot_carry_marked_as_changed(self):
         for start in ("bypassPermissions", "dontAsk", ["plan"]):
             with self.subTest(start=start):
@@ -1300,6 +1311,20 @@ class HistorySyncTests(unittest.TestCase):
                                  ["Original conversation", title])
                 backups = self.root / "sync state" / "backups" / ("local_" + self.session)
                 self.assertEqual(len(list(backups.glob("*conflict*.json"))), 2 * int(other))
+
+    def test_a_restored_record_that_cannot_be_read_at_first_still_keeps_another_title_as_a_conflict(self):
+        self.write(self.left, permissionMode="plan")
+        self.fail_rename_into(self.right)
+        # Gateway's folder is restored from a backup, removing the staged file, but the record can't
+        # be read until the next run, when it has another title.
+        for staged in self.right.glob(".history-sync-*.pending"):
+            staged.unlink()
+        self.file(self.right).write_text("{broken")
+        sync.sync_history(self.config)
+        self.write(self.right, permissionMode="auto", title="Restored")
+        self.assertEqual(sync.sync_history(self.config)["conflicts"], 1)
+        self.assertEqual([json.loads(self.file(d).read_text())["title"] for d in (self.left, self.right)],
+                         ["Original conversation", "Restored"])
 
     def test_an_abandoned_first_copy_is_held_even_if_the_run_stops_after_removing_it(self):
         self.write(self.left, permissionMode="plan")

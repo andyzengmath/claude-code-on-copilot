@@ -416,10 +416,11 @@ def sync_history(config, dry_run=False, resolve=None):
                         else:
                             state.setdefault("mode_changes", {})[name] = ["left", "right"]
                             if name in (lpresent if pending["side"] == "left" else rpresent):
-                                # Its metadata is just as uncertain, so the two records compare as if
-                                # never synced: records that differ are a conflict, with backups.
-                                old.pop("left")
-                                old.pop("right")
+                                # Its metadata is just as uncertain. The source then counts as changed,
+                                # so a destination that differs from the published copy, perhaps restored
+                                # with another title, is a conflict with backups, while one that still
+                                # matches it takes the source's later edits.
+                                old.pop("right" if pending["side"] == "left" else "left")
                 else:
                     if not stat.S_ISREG(staged_stat.st_mode):
                         raise ValueError("Unsafe staged metadata file")
