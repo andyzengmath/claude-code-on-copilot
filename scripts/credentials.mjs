@@ -52,31 +52,33 @@ function checkOwner(target, info, label) {
 // Older versions wrote the token with default permissions (often 0644), and
 // other users may be able to read or change a file at a custom path. Restrict
 // such a file to the current user, or say how to. The proxy reads the sign-in
-// for each request, and on Windows the check runs cacls, which is slow, so it
-// runs again only for another file at the path, or once a change has moved
-// the file's change time, as a change to its mode or, on Windows, its ACL does.
+// for each request, and on Windows the check runs cacls, which is slow, so its
+// result holds for the file it checked: the same inode with the same mode or,
+// on Windows, where an ACL change moves only the change time, the same change
+// time. A file that the check changed is checked again, as it is left.
 const accessChecked = new Map()
 function restrictAccess(target, info, data) {
   // Root, the proxy's user in Docker, is exempt, as from the owner check: Docker
   // Desktop shows a file mounted from Windows as mode 0777, owned by root, and
   // the launcher checks the files on the host before Docker starts or restarts.
   if (process.getuid?.() === 0) return
-  const identity = `${info.dev}:${info.ino}:${info.mode}:${info.ctimeMs}`
-  if (accessChecked.get(target)?.identity !== identity) {
-    accessChecked.set(target, {
-      identity,
-      checked: process.platform === "win32" ? restrictWindowsAccess(target, info, data) : restrictMode(target, info.mode),
-    })
-  }
-  return accessChecked.get(target).checked
+  const identity = `${info.dev}:${info.ino}:${process.platform === "win32" ? info.ctimeMs : info.mode}`
+  const cached = accessChecked.get(target)
+  if (cached?.identity === identity) return cached.checked
+  const checked = (process.platform === "win32" ? restrictWindowsAccess(target, info, data) : restrictMode(target, info.mode))
+    .then((changed) => { if (changed && accessChecked.get(target)?.checked === checked) accessChecked.delete(target) })
+  accessChecked.set(target, { identity, checked })
+  return checked
 }
 
+// Returns true if it restricted the file.
 async function restrictMode(target, mode) {
   if ((mode & 0o077) === 0) return
   const writable = (mode & 0o022) !== 0
   try {
     await chmod(target, 0o600)
     console.warn(`Warning: restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
+    return true
   } catch (error) {
     console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
   }
@@ -84,7 +86,7 @@ async function restrictMode(target, mode) {
 
 // On Windows the file should allow no one but the current user, as new
 // credential files do. cacls /S prints the DACL as SDDL, which names SIDs
-// rather than localized account names.
+// rather than localized account names. Returns true if it rewrote the file.
 async function restrictWindowsAccess(target, info, data) {
   let dacl
   let sid
@@ -105,6 +107,7 @@ async function restrictWindowsAccess(target, info, data) {
     // inherited access, so the contents move to a file private from creation.
     if (await replacePrivately(target, data, info)) {
       console.warn(`Warning: rewrote ${target} so that only you can access it; until now, other users could read or change it.`)
+      return true
     }
   } catch (error) {
     console.warn(`Warning: other users can access ${target}, and it could not be restricted (${error.code || "error"}). Remove their access in the file's Security properties.`)
