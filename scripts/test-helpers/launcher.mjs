@@ -126,10 +126,11 @@ control.unref();
   return { env, directory }
 }
 
-// `cli`: run the launcher through the package command, as npx does.
-export async function launch(t, env, args = [], { trace = false, cli = false } = {}) {
+// `cli`: run the launcher through the package command, as npx does, in `cwd`.
+// `detached`: in a process group of its own, as a shell runs a job (not on Windows).
+export async function launch(t, env, args = [], { trace = false, cli = false, cwd = root, detached = false } = {}) {
   const [file, ...prefix] = cli ? [process.execPath, cliFile, "launch"] : [bash, ...(trace ? ["-x"] : []), "scripts/launch.sh"]
-  const child = spawn(file, [...prefix, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] })
+  const child = spawn(file, [...prefix, ...args], { cwd, env, detached, stdio: ["ignore", "pipe", "pipe"] })
   let stdout = ""
   let stderr = ""
   child.stdout.on("data", (chunk) => { stdout += chunk })
@@ -148,6 +149,6 @@ export async function launch(t, env, args = [], { trace = false, cli = false } =
       child.once("exit", resolve)
     })
     // `closed`: when the launcher's output ends, which a process it leaves running can delay.
-    return { code, stdout, stderr, closed }
+    return { code, stdout, stderr, closed, pid: child.pid }
   } finally { clearTimeout(timer) }
 }

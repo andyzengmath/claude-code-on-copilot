@@ -6,22 +6,15 @@ import { existsSync, readFileSync } from "node:fs"
 import { constants } from "node:os"
 import { delimiter, isAbsolute, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { packageVersion } from "./package-version.mjs"
 
 const name = "claude-code-on-copilot"
 const repository = "https://github.com/andyzengmath/claude-code-on-copilot"
 
-// The tag of this version's release on GitHub, which the messages below name.
-// Read here rather than from version.mjs, which also hashes every script.
-function releaseTag() {
-  try {
-    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
-    if (typeof version === "string" && /^[0-9A-Za-z.+-]{1,64}$/.test(version)) return `v${version}`
-  } catch {
-    // Deliberately empty: without a readable version, the messages name main.
-  }
-  return undefined
-}
-const release = releaseTag()
+// The tag of this version's release on GitHub, which the messages below name;
+// without a readable version, they name main.
+const version = packageVersion()
+const release = version && `v${version}`
 const docs = `${repository}/blob/${release ?? "main"}`
 
 // How the user runs this command, for the messages that name it. npx sets no
@@ -38,8 +31,12 @@ function invokedAs() {
     // Deliberately empty: without a readable record, the fallback below applies.
   }
   const spec = Array.isArray(packages) && packages.length === 1 ? packages[0] : undefined
-  // Printable and without spaces, so that it can be copied as shown.
-  if (typeof spec === "string" && /^[\x21-\x7e]+$/.test(spec)) return `npx ${spec}`
+  // The command reaches the proxy's log, Docker's settings and error
+  // responses, so it is shown as typed only if it can't hold a credential, as
+  // a Git URL can: an npm package name with an optional version or tag, or
+  // GitHub shorthand with an optional #ref. Both can be copied as shown.
+  if (typeof spec === "string" && (/^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(?:@[\w.+-]+)?$/.test(spec) ||
+      /^(?:github:)?[\w-]+\/[\w.-]+(?:#[\w./+-]+)?$/.test(spec))) return `npx ${spec}`
   return `npx github:andyzengmath/${name}${release ? `#${release}` : ""}`
 }
 const self = invokedAs()
@@ -68,14 +65,34 @@ async function run(failure, work) {
   }
 }
 
+// Under npx, npm puts its own folders ahead of the user's PATH: the npx
+// cache's node_modules/.bin, the current folder's and every parent's, and its
+// node-gyp-bin. A project could then supply the bash, claude, node, docker or
+// python3 that this command starts, which would run before Claude Code's
+// trust prompt, with the local key. So those folders are left out.
+function userPath(path = "") {
+  if (process.env.npm_lifecycle_event !== "npx") return path
+  return path.split(delimiter).filter((folder) => !/(?:^|[\\/])(?:node_modules[\\/]\.bin|node-gyp-bin)[\\/]*$/i.test(folder))
+    .join(delimiter)
+}
+
+// The environment of a program this command starts, with that PATH under
+// every name it has: Windows calls it Path.
+function childEnvironment(variables) {
+  const env = { ...process.env, ...variables }
+  for (const key of Object.keys(env)) if (/^path$/i.test(key)) env[key] = userPath(env[key])
+  return env
+}
+
 // Git for Windows' Bash, by its full path. Windows looks for a bare "bash" in
 // the current directory first, and the bash.exe in System32 or WindowsApps is
 // WSL's, which would run the launcher in Linux, apart from this Node.js and the
-// saved credentials. Git Bash sets MSYSTEM and puts its own bash on PATH.
+// saved credentials. Git Bash sets MSYSTEM and puts its own bash on PATH,
+// which is searched without npm's folders.
 function findBash() {
   if (process.platform !== "win32") return "bash"
   const pathDirectories = process.env.MSYSTEM
-    ? (process.env.PATH ?? "").split(delimiter)
+    ? userPath(process.env.PATH).split(delimiter)
       .filter((directory) => isAbsolute(directory) && !/[\\/](?:system32|windowsapps)[\\/]?$/i.test(directory))
     : []
   const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"],
@@ -93,7 +110,7 @@ async function launch(args) {
   // The launcher finds its directory with dirname, which needs forward slashes.
   if (process.platform === "win32") script = script.replaceAll("\\", "/")
   // The launcher names the sign-in command, and passes it to a proxy it starts.
-  const env = { ...process.env, COPILOT_SIGN_IN_COMMAND: `${self} auth` }
+  const env = childEnvironment({ COPILOT_SIGN_IN_COMMAND: `${self} auth` })
   const child = spawn(bash, [script, ...args], { stdio: "inherit", env })
   // Ctrl+C and a closed terminal reach the launcher and Claude Code directly.
   process.on("SIGINT", () => {})
@@ -107,7 +124,7 @@ const [command, ...rest] = process.argv.slice(2)
 if (command === "--help" || command === "-h") {
   console.log(usage)
 } else if (command === "--version") {
-  console.log(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version)
+  console.log(version ?? "unknown")
 } else if (Number(process.versions.node.split(".")[0]) < 22) {
   console.error(`Node.js 22 or newer is required; this is ${process.version}.`)
   process.exitCode = 1
@@ -127,7 +144,7 @@ if (command === "--help" || command === "-h") {
   if (process.platform === "darwin") {
     await run("History sync failed", async () => {
       const script = fileURLToPath(new URL("./desktop-history-sync.py", import.meta.url))
-      const child = spawn("python3", ["-B", script, ...rest], { stdio: "inherit" })
+      const child = spawn("python3", ["-B", script, ...rest], { stdio: "inherit", env: childEnvironment() })
       const [code, signal] = await once(child, "exit")
       process.exitCode = code ?? 128 + (constants.signals[signal] ?? 0)
     })

@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
-import { dirname, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import test from "node:test"
 import { fixture } from "./test-helpers/gateway.mjs"
 import { availablePort, bash, launch, options, root, setup } from "./test-helpers/launcher.mjs"
@@ -30,6 +30,37 @@ test("the package command's launch passes Claude Code's arguments through the la
   }
 })
 
+// npm 11's @npmcli/run-script gives the command that npx runs this PATH: the
+// npx cache's node_modules/.bin, the current folder's and every parent's, and
+// npm's node-gyp-bin, then the user's own. A project can commit programs there.
+// npx also finds there the node that starts the package command, before any of
+// its code runs; this test starts it with this Node.js.
+test("under npx, the package command's launch runs no program from a project's node_modules/.bin", options, async (t) => {
+  const { env, directory } = await setup(t, await availablePort())
+  const project = join(directory, "project")
+  env.TEST_PLANTED = join(directory, "planted.log")
+  for (const folder of [project, directory]) {
+    await mkdir(join(folder, "node_modules", ".bin"), { recursive: true })
+    for (const name of ["bash", "claude", "docker", "node"]) {
+      await writeFile(join(folder, "node_modules", ".bin", name), `#!/bin/sh\necho ${name} >> "$TEST_PLANTED"\nexit 1\n`, { mode: 0o755 })
+    }
+  }
+  const npm = [join(directory, "npx cache", "node_modules", ".bin")]
+  for (let folder = project; ; folder = dirname(folder)) {
+    npm.push(join(folder, "node_modules", ".bin"))
+    if (dirname(folder) === folder) break
+  }
+  npm.push(join(directory, "npm", "node_modules", "@npmcli", "run-script", "lib", "node-gyp-bin"))
+  // Windows names the variable Path.
+  const path = [...npm, env.PATH].join(delimiter)
+  delete env.PATH
+  Object.assign(env, { [process.platform === "win32" ? "Path" : "PATH"]: path, npm_lifecycle_event: "npx" })
+  const result = await launch(t, env, [], { cli: true, cwd: project })
+  assert.equal(existsSync(env.TEST_PLANTED), false, existsSync(env.TEST_PLANTED) ? await readFile(env.TEST_PLANTED, "utf8") : "")
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
 test("without a sign-in, the package command's launch names the package command's sign-in", options, async (t) => {
   const { env } = await setup(t, await availablePort())
   await rm(env.COPILOT_AUTH_FILE)
@@ -49,6 +80,24 @@ test("launcher Node fallback stays available for other sessions after the initia
   assert.equal(result.code, 0, result.stderr)
   const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })
   assert.equal(response.status, 200)
+})
+
+// Closing a terminal sends SIGHUP to the job it runs: the launcher's process group.
+test("the proxy that the launcher starts with Node survives the SIGHUP that closing the launcher's terminal sends", {
+  ...options, skip: process.platform === "win32" ? "POSIX process groups and signals" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  const result = await launch(t, env, [], { detached: true })
+  assert.equal(result.code, 0, result.stderr)
+  try {
+    process.kill(-result.pid, "SIGHUP")
+  } catch (error) {
+    // Nothing is left in the launcher's process group.
+    if (error.code !== "ESRCH") throw error
+  }
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })).status, 200)
 })
 
 // Where the launcher logs a proxy that it starts on `port`.
@@ -93,6 +142,27 @@ test("launcher ignores a relative XDG_STATE_HOME for the proxy's log", {
   assert.equal(result.code, 0, result.stderr)
   assert.equal(existsSync(join(root, relative)), false)
   assert.match(await readFile(join(directory, ".local", "state", "claude-code-on-copilot", `proxy-${port}.log`), "utf8"), /listening on/)
+})
+
+// Services and cleared environments can lack HOME.
+test("without HOME or XDG_STATE_HOME, the launcher logs the proxy it starts to a private temporary file", {
+  ...options, skip: process.platform === "win32" ? "Git Bash sets HOME itself" : options.skip,
+}, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  const tmp = join(directory, "tmp")
+  await mkdir(tmp)
+  delete env.HOME
+  delete env.XDG_STATE_HOME
+  env.TMPDIR = tmp
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  const name = (await readdir(tmp)).find((file) => file.startsWith(`claude-code-on-copilot-proxy-${port}.`))
+  assert.ok(name, "no temporary log")
+  const log = join(tmp, name)
+  assert.match(await readFile(log, "utf8"), /listening on/)
+  assert.ok(result.stderr.includes(`Warning: HOME is not set, so the proxy logs to ${log}; set XDG_STATE_HOME to choose another folder.\n`), result.stderr)
+  assert.equal((await stat(log)).mode & 0o777, 0o600)
 })
 
 // The file only keeps the proxy's lines out of Claude Code's screen, so it must not stop the launch.
@@ -224,4 +294,21 @@ test("launcher shows the startup warnings of the proxy it starts with Node", opt
   const warning = /^Warning: the proxy does not read WEB_SEARCH_THIRDPARTY, so it has no effect; did you mean WEB_SEARCH_THIRD_PARTY\?/m
   assert.match(result.stderr, warning)
   assert.match(await readFile(proxyLog(env, port), "utf8"), warning)
+})
+
+// The launcher shows the lines of the proxy's log that start with "Warning",
+// and the README says to delete a credential file that others could change.
+test("launcher shows that the proxy it starts with Node restricted an auth file other users could read", options, async (t) => {
+  const { env } = await setup(t, await availablePort())
+  if (process.platform === "win32") {
+    const icacls = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe")
+    assert.equal(spawnSync(icacls, [env.COPILOT_AUTH_FILE, "/grant", "*S-1-1-0:(R)"], { windowsHide: true }).status, 0)
+  } else {
+    await chmod(env.COPILOT_AUTH_FILE, 0o644)
+  }
+  const result = await launch(t, env)
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.stderr, process.platform === "win32"
+    ? /^Warning: rewrote .+ so that only you can access it; until now, other users could read or change it\.$/m
+    : /^Warning: restricted .+ to owner-only access; other users could read it\.$/m)
 })
