@@ -69,18 +69,32 @@ async function run(failure, work) {
 // cache's node_modules/.bin, the current folder's and every parent's, and its
 // node-gyp-bin. A project could then supply the bash, claude, node, docker or
 // python3 that this command starts, which would run before Claude Code's
-// trust prompt, with the local key. So those folders are left out.
+// trust prompt, with the local key. So those folders are left out, and so are
+// empty and relative entries, which name folders in the current one.
 function userPath(path = "") {
   if (process.env.npm_lifecycle_event !== "npx") return path
-  return path.split(delimiter).filter((folder) => !/(?:^|[\\/])(?:node_modules[\\/]\.bin|node-gyp-bin)[\\/]*$/i.test(folder))
-    .join(delimiter)
+  return path.split(delimiter).filter((entry) => {
+    // Windows allows an entry in quotes.
+    const folder = process.platform === "win32" ? entry.replace(/^"(.*)"$/, "$1") : entry
+    return isAbsolute(folder) && !/(?:^|[\\/])(?:node_modules[\\/]\.bin|node-gyp-bin)[\\/]*$/i.test(folder)
+  }).join(delimiter)
 }
 
 // The environment of a program this command starts, with that PATH under
 // every name it has: Windows calls it Path.
 function childEnvironment(variables) {
+  const npx = process.env.npm_lifecycle_event === "npx"
+  // npm's entry for this folder's node_modules/.bin would split at the
+  // delimiter, and put a piece of this folder's path ahead of the user's PATH.
+  if (npx && process.cwd().includes(delimiter)) {
+    throw new Error(`the path of the current folder, ${process.cwd()}, contains "${delimiter}", which separates the folders in PATH, so npx's entry for its node_modules/.bin splits into other folders that could supply programs. Run npx from a folder whose path has no "${delimiter}".`)
+  }
   const env = { ...process.env, ...variables }
-  for (const key of Object.keys(env)) if (/^path$/i.test(key)) env[key] = userPath(env[key])
+  const keys = Object.keys(env).filter((key) => /^path$/i.test(key))
+  for (const key of keys) env[key] = userPath(env[key])
+  if (npx && !keys.some((key) => env[key])) {
+    throw new Error("PATH lists no folder once npx's node_modules/.bin folders and empty or relative entries are left out, so the programs that this command starts couldn't be found. Run npx from a shell whose PATH lists your folders.")
+  }
   return env
 }
 
@@ -102,6 +116,8 @@ function findBash() {
 }
 
 async function launch(args) {
+  // The launcher names the sign-in command, and passes it to a proxy it starts.
+  const env = childEnvironment({ COPILOT_SIGN_IN_COMMAND: `${self} auth` })
   const bash = findBash()
   if (!bash) {
     throw new Error(`it needs Git Bash, which was not found. Run the proxy with ${self} instead, and start Claude Code as in ${docs}/README.md#windows-powershell`)
@@ -109,8 +125,6 @@ async function launch(args) {
   let script = fileURLToPath(new URL("./launch.sh", import.meta.url))
   // The launcher finds its directory with dirname, which needs forward slashes.
   if (process.platform === "win32") script = script.replaceAll("\\", "/")
-  // The launcher names the sign-in command, and passes it to a proxy it starts.
-  const env = childEnvironment({ COPILOT_SIGN_IN_COMMAND: `${self} auth` })
   const child = spawn(bash, [script, ...args], { stdio: "inherit", env })
   // Ctrl+C and a closed terminal reach the launcher and Claude Code directly.
   process.on("SIGINT", () => {})

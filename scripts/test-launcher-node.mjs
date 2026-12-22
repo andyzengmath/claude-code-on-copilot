@@ -6,6 +6,7 @@ import { existsSync } from "node:fs"
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { delimiter, dirname, join } from "node:path"
 import test from "node:test"
+import { savePrivateJson } from "./credentials.mjs"
 import { fixture } from "./test-helpers/gateway.mjs"
 import { availablePort, bash, launch, options, root, setup } from "./test-helpers/launcher.mjs"
 
@@ -53,6 +54,27 @@ test("under npx, the package command's launch runs no program from a project's n
   npm.push(join(directory, "npm", "node_modules", "@npmcli", "run-script", "lib", "node-gyp-bin"))
   // Windows names the variable Path.
   const path = [...npm, env.PATH].join(delimiter)
+  delete env.PATH
+  Object.assign(env, { [process.platform === "win32" ? "Path" : "PATH"]: path, npm_lifecycle_event: "npx" })
+  const result = await launch(t, env, [], { cli: true, cwd: project })
+  assert.equal(existsSync(env.TEST_PLANTED), false, existsSync(env.TEST_PLANTED) ? await readFile(env.TEST_PLANTED, "utf8") : "")
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+})
+
+// An empty or relative PATH entry names a folder in the current one, a project's.
+test("under npx, the package command's launch runs no program from a folder that PATH names relative to the project", options, async (t) => {
+  const { env, directory } = await setup(t, await availablePort())
+  const project = join(directory, "project")
+  env.TEST_PLANTED = join(directory, "planted.log")
+  for (const folder of [project, join(project, "tools")]) {
+    await mkdir(folder, { recursive: true })
+    for (const name of ["bash", "claude", "docker", "node"]) {
+      await writeFile(join(folder, name), `#!/bin/sh\necho ${name} >> "$TEST_PLANTED"\nexit 1\n`, { mode: 0o755 })
+    }
+  }
+  // Windows names the variable Path.
+  const path = ["tools", "", env.PATH].join(delimiter)
   delete env.PATH
   Object.assign(env, { [process.platform === "win32" ? "Path" : "PATH"]: path, npm_lifecycle_event: "npx" })
   const result = await launch(t, env, [], { cli: true, cwd: project })
@@ -232,6 +254,21 @@ test("when the proxy it starts fails, the launcher shows what the proxy logged d
   assert.doesNotMatch(result.stderr, /an earlier proxy's line/)
   assert.equal(await readFile(log, "utf8"), "an earlier proxy's line\nfixture proxy startup failure\n")
   assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
+// The proxy the launcher starts can still answer with another sign-in, for
+// example when the auth file changed while it started: Claude Code would use another account.
+test("launcher stops, without starting Claude Code, when the proxy it starts with Node proves another sign-in", options, async (t) => {
+  const port = await availablePort()
+  const { env, directory } = await setup(t, port)
+  env.TEST_PROXY_AUTH_FILE = join(directory, "another-auth.json")
+  await savePrivateJson(env.TEST_PROXY_AUTH_FILE, { access_token: "another-fixture-token" })
+  const result = await launch(t, env)
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, new RegExp(`^✗ The proxy that the launcher started on port ${port} doesn't read the sign-in in .+, so the launcher stops it rather than start Claude Code with another account\\.`, "m"))
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+  // The proxy it started doesn't stay behind.
+  assert.match(result.stdout, /^Stopping launcher-owned proxy\.\.\.$/m)
 })
 
 // The proxy logs every request, and with COPILOT_LOG_SEARCH_QUERIES=1 every search.

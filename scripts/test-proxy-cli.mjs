@@ -416,6 +416,37 @@ test("on Windows, launch runs Git Bash by its full path, never a bash.exe from t
   }
 })
 
+// Under npx, npm's entry for the current folder's node_modules/.bin would split
+// at the PATH delimiter, and put a piece of that folder's path first on PATH.
+test("under npx, the package command won't launch from a folder whose path contains the PATH delimiter", { timeout: 60000 }, async (t) => {
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "the launcher ran"\n')
+  const parent = await mkdtemp(join(tmpdir(), "copilot-delimiter-"))
+  t.after(() => rm(parent, { recursive: true, force: true }))
+  const folder = join(parent, `a${delimiter}b`, "project")
+  await mkdir(folder, { recursive: true })
+  const failure = await exec(process.execPath, [cli, "launch"], {
+    cwd: folder, env: { ...await environment(t), npm_lifecycle_event: "npx" }, timeout: 30000,
+  }).then(() => assert.fail("launch succeeded"), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.doesNotMatch(failure.stdout, /the launcher ran/)
+  // macOS reports the temporary folder by its real path, under /private.
+  assert.match(failure.stderr, new RegExp(`^Launch failed: the path of the current folder, \\S.*a${delimiter}b[\\\\/]project, contains "${delimiter}", which separates the folders in PATH`, "m"))
+})
+
+// Empty and relative entries name folders in the current one, a project's.
+test("under npx, the package command fails clearly when PATH lists no folder but npm's and relative ones", { timeout: 60000 }, async (t) => {
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "the launcher ran"\n')
+  const env = Object.fromEntries(Object.entries(await environment(t)).filter(([name]) => !/^path$/i.test(name)))
+  const failure = await exec(process.execPath, [cli, "launch"], {
+    env: { ...env, npm_lifecycle_event: "npx", PATH: [join(root, "node_modules", ".bin"), "", "bin"].join(delimiter) }, timeout: 30000,
+  }).then(() => assert.fail("launch succeeded"), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.doesNotMatch(failure.stdout, /the launcher ran/)
+  assert.match(failure.stderr, /^Launch failed: PATH lists no folder once npx's node_modules\/\.bin folders and empty or relative entries are left out/m)
+})
+
 test("the package command's launch exits with the launcher's exit code", {
   skip: process.platform === "win32" && !gitBin && "Git Bash is not installed", timeout: 60000,
 }, async (t) => {
