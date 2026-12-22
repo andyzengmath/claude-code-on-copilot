@@ -201,11 +201,13 @@ docker_recreate_command() {
 # The proxy proved that it doesn't read the sign-in that COPILOT_AUTH_FILE
 # holds. Compose mounts the auth file by itself, so a running container keeps
 # reading the file that a new sign-in replaced until it restarts. Restart this
-# project's container if it is the proxy on this port and mounts this file;
-# leave any other proxy as it is.
+# project's container if it is the proxy on this port and mounts this file.
+# Otherwise, or if that doesn't help, stop with the steps to fix it, rather
+# than start Claude Code with another account; any other proxy stays as it is.
 use_current_sign_in() {
-    local id="" mounted
-    echo "The proxy on port $PORT doesn't read the sign-in in $(shown "$COPILOT_AUTH_FILE"); checking whether it is this project's Docker container..."
+    local id="" mounted file stale
+    file="$(shown "$COPILOT_AUTH_FILE")"
+    echo "The proxy on port $PORT doesn't read the sign-in in $file; checking whether it is this project's Docker container..."
     if command -v docker > /dev/null 2>&1; then
         id="$(cd "$PROJECT_DIR" && docker compose ps -q proxy 2>/dev/null | head -n 1)" || id=""
     fi
@@ -220,28 +222,34 @@ use_current_sign_in() {
         const same = (file) => process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file);
         if (!source || same(source) !== same(process.argv[2])) process.stdout.write(source || "no auth file");
     ' "$PORT" "$COPILOT_AUTH_FILE" 2>/dev/null)"; then
-        echo "Warning: no container of this project serves port $PORT, so the launcher leaves that proxy as it is, and Claude Code gets the sign-in it reads. To use the one in $(shown "$COPILOT_AUTH_FILE"), restart that proxy with COPILOT_AUTH_FILE set to it." >&2
-        return 0
+        echo "✗ The proxy on port $PORT reads another sign-in, and it isn't this project's Docker container, so the launcher leaves it as it is." >&2
+        echo "  Restart or recreate that proxy with COPILOT_AUTH_FILE set to $file, or set COPILOT_AUTH_FILE to the file it reads; then run the launcher again." >&2
+        exit 1
     fi
     if [ -n "$mounted" ]; then
-        echo "Warning: this project's Docker proxy reads $mounted, so restarting it wouldn't help. To use $(shown "$COPILOT_AUTH_FILE"), recreate it:" >&2
+        echo "✗ This project's Docker proxy reads $mounted, so restarting it wouldn't help." >&2
+        echo "  Run the launcher again with COPILOT_AUTH_FILE set to that file, or recreate the proxy with $file first:" >&2
         docker_recreate_command
-        return 0
+        exit 1
     fi
     check_sign_in
     echo "It is, and it still reads the auth file from before a new sign-in replaced it; restarting it..."
     if (cd "$PROJECT_DIR" && docker compose restart proxy) && wait_ready; then
-        if [ "$PROXY_AUTH" = other ]; then
-            echo "Warning: after its restart, the Docker proxy still doesn't read the sign-in in $(shown "$COPILOT_AUTH_FILE"). See: docker compose logs proxy" >&2
-        else
-            echo "✓ Docker proxy restarted"
-        fi
+        stale="✗ After its restart, the Docker proxy still doesn't read the sign-in in $file. See: docker compose logs proxy, in $(shown "$PROJECT_DIR")"
     elif healthy "$BASE_URL"; then
-        echo "Warning: the Docker proxy could not be restarted, so it still reads the old sign-in." >&2
+        stale="✗ The Docker proxy could not be restarted, so it still reads the auth file from before a new sign-in replaced it."
     else
         echo "✗ The Docker proxy did not become ready after its restart. See: docker compose logs proxy, in $(shown "$PROJECT_DIR")" >&2
         exit 1
     fi
+    if [ "$PROXY_AUTH" != other ]; then
+        echo "✓ Docker proxy restarted"
+        return 0
+    fi
+    echo "$stale" >&2
+    echo "  Recreate it, then run the launcher again:" >&2
+    docker_recreate_command
+    exit 1
 }
 
 # Detect an occupied port even when HTTP health is broken, old, or not HTTP at all.
