@@ -106,6 +106,19 @@ class HistorySyncTests(unittest.TestCase):
         # Stops the sync once it has set Gateway's mode to mode, before it saves the state.
         self.interrupt(lambda file: file.name == "state.json" and self.modes()[1] == mode)
 
+    def fail_rename_into(self, directory):
+        # Runs the sync with the rename that would publish the session into directory failing.
+        replace = sync.os.replace
+
+        def fail_publication(staged, destination):
+            if Path(destination) == self.file(directory):
+                raise OSError(errno.ENOSPC, "Disk full")
+            replace(staged, destination)
+
+        with mock.patch.object(sync.os, "replace", side_effect=fail_publication):
+            with self.assertRaises(OSError):
+                sync.sync_history(self.config)
+
     @contextlib.contextmanager
     def active(self, profile):
         with (profile / "running-app.lock").open("rb") as file:
@@ -434,12 +447,13 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(json.loads(self.file(self.right).read_text()),
                          {**json.loads(target), "permissionMode": "plan"})
 
-    def test_a_first_copy_interrupted_before_the_state_is_saved_keeps_its_mode_as_the_baseline(self):
+    def test_an_interrupted_first_copy_sets_the_baseline_only_while_the_copy_still_shows(self):
         # (side the user changes after the interrupted copy, the mode chosen there, both modes afterwards)
         for directory, mode, expected in [
-            # Gateway set to Manual follows the session to subscription.
-            (self.right, "default", ["default", "default"]),
-            # And so does subscription set to Plan, the other way.
+            # Gateway set to Manual no longer shows the copy's mode, and the sync can't tell that from
+            # a record restored there, so both wait until they agree.
+            (self.right, "default", ["auto", "default"]),
+            # Gateway still shows the copy, so subscription set to Plan follows the session.
             (self.left, "plan", ["plan", "plan"]),
         ]:
             with self.subTest(mode=mode):
@@ -1214,38 +1228,57 @@ class HistorySyncTests(unittest.TestCase):
                                  "Changed after interruption")
                 self.assertFalse(list(self.right.glob(".history-sync-*.pending")))
 
-    def test_a_first_copy_whose_rename_failed_leaves_no_mode_baseline(self):
-        replace = sync.os.replace
-        # (the side the session starts on, whether the record restored on the other differs from it)
-        for start, conflicting in [("left", False), ("right", False), ("left", True), ("right", True)]:
-            with self.subTest(start=start, conflicting=conflicting):
+    def test_a_first_copy_whose_rename_failed_raises_no_mode(self):
+        # M365's rows: (the mode the session is copied in, the mode the user then sets there), from
+        # either side, with the session restored on the other side as it is or with another title,
+        # which the user then resolves in favor of the session's own record.
+        cases = [(initial, chosen, start, conflicting)
+                 for initial, chosen in [("plan", "plan"), ("plan", "default"), ("auto", "default"),
+                                         ("bypassPermissions", "default")]
+                 for start in ("left", "right") for conflicting in (False, True)]
+        for initial, chosen, start, conflicting in cases:
+            with self.subTest(initial=initial, chosen=chosen, start=start, conflicting=conflicting):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode=initial)
+                self.fail_rename_into(target)
+                # Before the retry, the user sets the session's mode, and restores the session on the
+                # other side from a backup, in Auto.
+                self.set_mode(source, chosen)
+                self.write(target, permissionMode="auto", **({"title": "Restored"} if conflicting else {}))
+                resolve = None
+                if conflicting:
+                    self.assertEqual(sync.sync_history(self.config)["conflicts"], 1)
+                    resolve = {self.file(source).name: start}
+                preview = sync.sync_history(self.config, dry_run=True, resolve=resolve)
+                self.assertEqual(sync.sync_history(self.config, resolve=resolve), preview)
+                # The two sides never agreed on a mode, so neither is raised: both wait until they agree.
+                self.assertEqual(json.loads(self.file(source).read_text())["permissionMode"], chosen)
+                restored = json.loads(self.file(target).read_text())
+                self.assertEqual((restored["permissionMode"], restored["title"]), ("auto", "Original conversation"))
+
+    def test_a_first_copy_whose_folder_was_restored_after_a_failed_rename_raises_no_mode(self):
+        # (the side the session starts on, its title in the restored folder)
+        for start, title in [("left", "Original conversation"), ("right", "Original conversation"),
+                             ("left", "Restored"), ("right", "Restored")]:
+            with self.subTest(start=start, title=title):
                 self.session = str(uuid.uuid4())
                 self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
                 self.transcript(self.session)
                 source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
                 self.write(source, permissionMode="plan")
-
-                def fail_publication(staged, destination):
-                    if Path(destination) == self.file(target):
-                        raise OSError(errno.ENOSPC, "Disk full")
-                    replace(staged, destination)
-
-                with mock.patch.object(sync.os, "replace", side_effect=fail_publication):
-                    with self.assertRaises(OSError):
-                        sync.sync_history(self.config)
-                # Before the retry, the user restores the session there from a backup, in Auto.
-                self.write(target, permissionMode="auto", **({"title": "Restored"} if conflicting else {}))
-                resolve = None
-                if conflicting:
-                    self.assertEqual(sync.sync_history(self.config)["conflicts"], 1)
-                    # The user then keeps the metadata of the record in Plan.
-                    resolve = {self.file(source).name: start}
-                preview = sync.sync_history(self.config, dry_run=True, resolve=resolve)
-                self.assertEqual(sync.sync_history(self.config, resolve=resolve), preview)
-                # The two sides never agreed on a mode, so neither is raised.
+                self.fail_rename_into(target)
+                # The user restores the other side's folder from a backup that has the session in Auto.
+                # That removes the staged file, as a successful rename would.
+                for staged in target.glob(".history-sync-*.pending"):
+                    staged.unlink()
+                self.write(target, permissionMode="auto", title=title)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
                 self.assertEqual(json.loads(self.file(source).read_text())["permissionMode"], "plan")
-                restored = json.loads(self.file(target).read_text())
-                self.assertEqual((restored["permissionMode"], restored["title"]), ("auto", "Original conversation"))
+                self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], "auto")
 
     def test_failed_update_does_not_resurrect_a_subsequently_deleted_mirror(self):
         self.write(self.left)
