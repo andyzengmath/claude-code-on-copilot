@@ -50,7 +50,7 @@ The audit ran ql-deep-review at its CRITICAL tier, as in the [first review](host
 | Connection renewal | I-17 renewal untested through the proxy; I-18 renewal skipped silently with a proxy agent; I-22 GitHub search timeouts didn't renew. #14's follow-ups fixed I-19 and I-20, and #14 itself I-21. | #25 |
 | Security and release | I-23 borrowed OAuth app not disclosed; I-24 `npx github:` runs the tip of `main`; I-27 releases from a working tree; I-26 credential files trusted whoever owns them; I-28 base image not pinned | #26; #32 pins the README's commands to the release tag |
 | Logs and versions | I-14 failure logs without cause or request ID; I-15 stale proxies reused silently; I-16 misspelled settings ignored | #27 |
-| CLI, npx and docs | I-7 wrong command names under npx; I-8 npx's prompt captured into the key; I-9 no way to switch accounts; I-10 untested CLI behavior; I-11 Git not listed; I-12 `/setup-copilot` unloadable; I-13 wrong container name; I-25 `bash.exe` from the current folder | #28 |
+| CLI, npx and docs | I-7 wrong command names under npx; I-8 npx's prompt captured into the key; I-9 no way to switch accounts; I-10 untested CLI behavior; I-11 Git not listed; I-12 `/setup-copilot` unloadable; I-13 wrong container name; I-25 `bash.exe` from the current folder | #28; #35 extends I-25 to npx's `PATH` |
 | Launcher | I-2 proxy output in Claude Code's screen; I-3 wrong PID in the Windows stop hint | #30 |
 | Test speed | I-6 two long sequential test files on Windows | #31 |
 
@@ -85,3 +85,23 @@ The audit ran ql-deep-review at its CRITICAL tier, as in the [first review](host
 - **Env proxy agent:** it is not rebuilt after a timeout, since its settings are private. The proxy says so once and suggests a restart.
 - **Import cycle:** `models.mjs` and `upstream.mjs` import each other. It is safe because they use each other only inside functions.
 - **History sync's `effort`:** it still syncs between Desktop modes. Whether it should stay per mode, like the model, needs a check on a Mac.
+
+## After the release: the review of 1.1.0
+
+Two reviewers that hadn't worked on the release reviewed all of 1.1.0 (`a4ebbb2..v1.1.0`) with the code-review skill: one briefed with the requesting-code-review template, and Microsoft 365 Copilot's Code agent (GPT-6.3 Astra, effort xhigh). The main reviewer confirmed each of their 18 findings against the code. They were fixed in #33 to #35, each reviewed again with the code-review skill before its merge, and released in 1.1.1 (#36).
+
+- **Security (#35):**
+  - **npx and `PATH`.** npm put the current project's `node_modules/.bin`, and each parent's, first on the `PATH` that `launch` and `history-sync` passed on, so a project's own `claude`, `bash`, `node` or `docker` could run with the proxy key. I-25 had covered only a `bash.exe` in the current folder. The package now keeps those folders off the `PATH` of the programs it starts. npx itself still starts the package with the first `node` on its `PATH`, so the README says how to run it in a folder you don't trust.
+  - **Credentials.** #26's credential notices didn't start with "Warning", so #30's launcher, which shows only such lines, hid them. Docker Desktop's mounts, which show mode 777, raised false alarms on every start. A credential file replaced while the proxy ran wasn't checked again, and a token in the npx command could reach messages.
+- **Sign-in mismatch (#35):** the reviewers disagreed on it, and the maintainer decided. When the proxy proves it reads another sign-in and a restart can't fix that, the launcher now stops instead of starting Claude Code with another account.
+- **History sync (#33):** an interrupted approval-mode write could turn a session set back to Manual into Auto. Mode writes are now recorded before they are made, and a dry run counts conflicts as a real run does.
+- **Smaller (#34, #35):**
+  - hosted-search pauses apply per sign-in;
+  - Docker reads an empty `WEBSEARCH_PROVIDER` as the proxy does;
+  - tests no longer use the developer's own settings;
+  - the release steps tag `origin/main`, and the release job installs an exact npm version;
+  - a second Docker proxy needs its own `COMPOSE_PROJECT_NAME`;
+  - the launcher survives an unset `HOME`;
+  - Opus 5.6 and Sonnet 5.6 are documented.
+- **A launcher-started proxy survives its terminal closing (#35).** I-2's planned `nohup` wouldn't have helped, since Node resets an ignored SIGHUP; the launcher starts the proxy in its own process group instead.
+- **Kept as designed:** a credential file that other users can change is still restricted with a warning, not refused. On Ubuntu and Fedora the default umask makes older files group-writable by the user's own group.
