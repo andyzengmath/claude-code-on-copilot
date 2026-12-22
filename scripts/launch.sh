@@ -247,12 +247,18 @@ use_current_sign_in() {
         echo "✗ The Docker proxy did not become ready after its restart. See: docker compose logs proxy, in $(shown "$PROJECT_DIR")" >&2
         exit 1
     fi
-    if [ "$PROXY_AUTH" != other ]; then
+    # It proved another sign-in, so only proof of this one will do now.
+    if [ "$PROXY_AUTH" = same ]; then
         echo "✓ The Docker proxy reads the current sign-in"
         return 0
     fi
-    echo "$stale" >&2
-    echo "  Recreate it, then run the launcher again:" >&2
+    if [ "$PROXY_AUTH" = other ]; then
+        echo "$stale" >&2
+        echo "  Recreate it, then run the launcher again:" >&2
+    else
+        echo "✗ The launcher can't confirm that the Docker proxy now reads the sign-in in $file: it can't read that file, or the proxy doesn't say which sign-in it reads." >&2
+        echo "  Check that you can read that file, or recreate the proxy, then run the launcher again:" >&2
+    fi
     docker_recreate_command
     exit 1
 }
