@@ -162,6 +162,34 @@ warn_if_other_build() {
     echo "    Node:    stop the node process that serves port $PORT, then run this launcher again" >&2
 }
 
+# Compose mounts each credential file by itself, so a running container can
+# keep seeing a file after it is replaced, as signing in again replaces the
+# auth file; a restart binds the files again. Restart this project's container
+# if it serves this port and a credential file changed after it started.
+restart_if_credentials_changed() {
+    local id
+    command -v docker > /dev/null 2>&1 || return 0
+    id="$(cd "$PROJECT_DIR" && docker compose ps -q proxy 2>/dev/null | head -n 1)" || return 0
+    [ -n "$id" ] || return 0
+    docker inspect "$id" 2>/dev/null | node -e '
+        const fs = require("node:fs");
+        const [container] = JSON.parse(fs.readFileSync(0, "utf8"));
+        const started = Date.parse(container.State.StartedAt);
+        const serves = (container.NetworkSettings.Ports?.["18080/tcp"] ?? []).some((binding) => binding.HostPort === process.argv[1]);
+        const changed = process.argv.slice(2).some((file) => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs > started);
+        process.exit(container.State.Running && serves && changed ? 0 : 1);
+    ' "$PORT" "$COPILOT_AUTH_FILE" "$COPILOT_PROXY_KEY_FILE" 2>/dev/null || return 0
+    echo "The sign-in or local key file changed after the Docker proxy on port $PORT started; restarting it so that it reads the new file."
+    if (cd "$PROJECT_DIR" && docker compose restart proxy) && wait_ready; then
+        echo "✓ Docker proxy restarted"
+    elif healthy "$BASE_URL"; then
+        echo "Warning: the Docker proxy could not be restarted, so it may still use the old sign-in." >&2
+    else
+        echo "✗ The Docker proxy did not become ready after its restart." >&2
+        exit 1
+    fi
+}
+
 # Detect an occupied port even when HTTP health is broken, old, or not HTTP at all.
 port_open() {
     node -e '
@@ -215,6 +243,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if healthy "$BASE_URL"; then
+    restart_if_credentials_changed
     echo "✓ Reusing compatible proxy on port $PORT"
     warn_if_other_build
 elif port_open "$CLIENT_HOST"; then
@@ -227,6 +256,7 @@ else
         BASE_URL="$DOCKER_BASE_URL"
         if healthy "$BASE_URL"; then
             DOCKER_READY=true
+            restart_if_credentials_changed
             echo "✓ Reusing compatible proxy on port $PORT"
             warn_if_other_build
         elif port_open 127.0.0.1; then

@@ -3,11 +3,11 @@ import { spawn, spawnSync } from "node:child_process"
 import { createHmac, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import net from "node:net"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import test from "node:test"
 import { savePrivateJson } from "./credentials.mjs"
@@ -221,6 +221,52 @@ test("launcher does not compare a reused proxy's build ID that is not one", opti
   assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
   assert.doesNotMatch(result.stderr, /Warning: the proxy/)
 })
+
+// Compose mounts each credential file by itself, so a running container can
+// keep seeing a file that signing in again has replaced, until it restarts.
+for (const [changed, restarts] of [["auth", true], ["key", true], ["neither", false], ["other port", false]]) {
+  const when = { auth: "the sign-in changed after it started", key: "the local key file changed after it started",
+    neither: "both files are older than it", "other port": "it serves another port" }[changed]
+  test(`before reusing this project's Docker proxy, the launcher ${restarts ? "restarts it" : "leaves it running"} when ${when}`, options, async (t) => {
+    const f = await fixture(t, () => assert.fail("no upstream calls expected"))
+    const port = f.server.address().port
+    const { env, directory } = await setup(t, port, f.key)
+    const now = Date.now()
+    const earlier = new Date(now - 120000)
+    if (changed === "auth") await utimes(env.COPILOT_PROXY_KEY_FILE, earlier, earlier)
+    if (changed === "key") await utimes(env.COPILOT_AUTH_FILE, earlier, earlier)
+    env.TEST_DOCKER_CALLS = join(directory, "docker-calls")
+    env.TEST_DOCKER_INSPECT = join(directory, "inspect.json")
+    await writeFile(env.TEST_DOCKER_INSPECT, JSON.stringify([{
+      State: { Running: true, StartedAt: new Date(changed === "neither" ? now + 60000 : now - 60000).toISOString() },
+      NetworkSettings: { Ports: { "18080/tcp": [{ HostIp: "127.0.0.1", HostPort: String(changed === "other port" ? port + 1 : port) }] } },
+    }]))
+    await writeFile(join(directory, "docker"), `#!/bin/bash
+printf '%s|%s|%s\\n' "$("$TEST_REAL_NODE" -p 'process.cwd()')" "$COPILOT_AUTH_FILE" "$*" >> "$TEST_DOCKER_CALLS"
+case "$1 $2" in
+  "compose ps") echo fixture-container ;;
+  "inspect fixture-container") cat "$TEST_DOCKER_INSPECT" ;;
+  "compose restart") ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 })
+    const result = await launch(t, env)
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+    // Compose finds this project from the checkout's folder, with the launcher's credential paths.
+    const calls = existsSync(env.TEST_DOCKER_CALLS) ? (await readFile(env.TEST_DOCKER_CALLS, "utf8")).trim().split("\n") : []
+    const inProject = (args) => calls.includes(`${resolve(root)}|${env.COPILOT_AUTH_FILE}|${args}`)
+    assert.ok(inProject("compose ps -q proxy"), calls.join("\n"))
+    assert.equal(inProject("compose restart proxy"), restarts, calls.join("\n"))
+    assert.equal(calls.some((call) => /^(?:compose )?(?:up|down|stop|rm|kill)\b/.test(call.split("|").pop())), false, calls.join("\n"))
+    if (restarts) {
+      assert.match(result.stdout, new RegExp(`The sign-in or local key file changed after the Docker proxy on port ${port} started; restarting it so that it reads the new file\\.\\n`))
+      assert.ok(result.stdout.indexOf("✓ Docker proxy restarted") < result.stdout.indexOf("Starting Claude Code"), result.stdout)
+    } else {
+      assert.doesNotMatch(result.stdout, /restart/i)
+    }
+  })
+}
 
 test("the package command's launch passes Claude Code's arguments through the launcher", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))

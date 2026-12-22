@@ -75,7 +75,7 @@ To sign in through an OAuth app that you or your organization registered instead
 
 </details>
 
-The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy or Docker container. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; it writes its log to a file whose path the launcher prints (see [Troubleshooting](#troubleshooting)), and you stop it with the `kill` command the launcher prints, or on Windows from PowerShell with the `Stop-Process` command it prints too. A proxy the launcher reuses keeps the code and settings it started with; if it runs a different build, for example after an update, the launcher warns and prints how to restart it, as described under [Updating](#updating). Export configuration variables before launching: the launcher doesn't read `.env`.
+The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy, except that it restarts this project's Docker container when the sign-in or key file changed after the container started, so that the container reads the new file. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. A Node proxy the launcher started stays available when Claude Code exits, so other sessions aren't interrupted; it writes its log to a file whose path the launcher prints (see [Troubleshooting](#troubleshooting)), and you stop it with the `kill` command the launcher prints, or on Windows from PowerShell with the `Stop-Process` command it prints too. A proxy the launcher reuses keeps the code and settings it started with; if it runs a different build, for example after an update, the launcher warns and prints how to restart it, as described under [Updating](#updating). Export configuration variables before launching: the launcher doesn't read `.env`.
 
 ### Enterprise Managed Users and Microsoft Entra ID
 
@@ -97,10 +97,7 @@ GitHub Copilot CLI and VS Code can also sign in with Microsoft Entra ID directly
 
 The sign-in keeps a saved account that still works instead of asking again. To replace it with another account, add `--switch`: `npx github:andyzengmath/claude-code-on-copilot auth --switch`, or `node scripts/auth.mjs --switch` from a clone. The saved file is replaced only once the new sign-in succeeds.
 
-A Node proxy uses the new sign-in from its next request. A proxy in Docker keeps the one it started with until its container is recreated:
-
-- From the checkout, with `COPILOT_AUTH_FILE` and `COPILOT_PROXY_KEY_FILE` exported as under [Docker](#docker), run `docker compose up -d --build --force-recreate --no-deps proxy`.
-- Without a checkout, remove the container with `docker rm -f <name>` and run the `launch` command again, which starts a new one. `docker ps` lists the container; started through npx, it is `claude-code-on-copilot-proxy-1`.
+A Node proxy uses the new sign-in from its next request. A proxy in Docker can keep seeing the old file until its container restarts, because Compose mounts the file by itself. The `launch` command restarts this project's container when the sign-in or key file changed after the container started, so run it again. Without the launcher, run `docker compose restart proxy` from the checkout, with `COPILOT_AUTH_FILE` and `COPILOT_PROXY_KEY_FILE` exported as under [Docker](#docker).
 
 To keep a managed account next to a personal one, give it its own file: set `COPILOT_AUTH_FILE` to a new path, such as `~/.claude-copilot-auth-work.json`, for both the sign-in and the proxy. A running proxy, including one the launcher reuses, keeps reading the `COPILOT_AUTH_FILE` path it started with. To switch, restart the proxy with the other file, or run a second proxy on another `COPILOT_PROXY_PORT`. Switching between saved files doesn't require signing in again.
 
@@ -478,7 +475,7 @@ The request did not carry the proxy's local key; the error says "A valid local p
 <details>
 <summary><b>502 "Copilot rejected the saved GitHub sign-in"</b></summary>
 
-The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`. A Node proxy uses the new sign-in from its next request; a proxy in Docker keeps the old one until its container is recreated, with or without a checkout, as under [Switching accounts](#switching-accounts). Do not delete unrelated credentials.
+The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot auth`, with the intended `COPILOT_AUTH_FILE`. A Node proxy uses the new sign-in from its next request; a proxy in Docker can keep the old one until its container restarts, which the `launch` command does, as under [Switching accounts](#switching-accounts). Do not delete unrelated credentials.
 
 </details>
 
