@@ -290,7 +290,8 @@ export async function main({ command, switchAccount = false } = {}) {
   })
   console.log(result.source === "device" ? `Token saved to: ${result.filePath}` : `Token file: ${result.filePath}`)
   if (result.replaced) {
-    console.log("A proxy already running in Docker keeps the previous sign-in until you recreate it (see README: Switching accounts).")
+    const launch = command ? `${command} launch` : "./scripts/launch.sh"
+    console.log(`A proxy already running in Docker keeps the previous sign-in until it restarts; ${launch} restarts this project's container for you (see README: Switching accounts).`)
   }
   if (result.github.status !== "authenticated") {
     console.error(`Token saved, but GitHub verification is ${result.github.status}: ${result.github.message}`)

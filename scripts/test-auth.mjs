@@ -381,10 +381,15 @@ test("auth --switch signs in again through the sign-in script and the package co
 })
 
 test("after replacing a saved sign-in, auth says that a proxy in Docker keeps the previous one", async (t) => {
-  const note = "A proxy already running in Docker keeps the previous sign-in until you recreate it (see README: Switching accounts).\n"
+  const note = (launch) => `A proxy already running in Docker keeps the previous sign-in until it restarts; ${launch} restarts this project's container for you (see README: Switching accounts).\n`
   // A switch replaces the saved file, even when GitHub then fails to verify the new token;
-  // a first sign-in leaves no previous one.
-  for (const [saved, args, userStatus] of [[true, ["--switch"], 200], [true, ["--switch"], 503], [false, [], 200]]) {
+  // a first sign-in leaves no previous one. The package command names its own launch.
+  for (const [saved, args, userStatus, launch] of [
+    [true, [fileURLToPath(authUrl), "--switch"], 200, "./scripts/launch.sh"],
+    [true, [fileURLToPath(authUrl), "--switch"], 503, "./scripts/launch.sh"],
+    [true, [cliFile, "auth", "--switch"], 200, "claude-code-on-copilot launch"],
+    [false, [fileURLToPath(authUrl)], 200],
+  ]) {
     const routes = {
       "/login/device/code": { body: device({ interval: 0.01 }) },
       "/login/oauth/access_token": { body: { access_token: TOKEN } },
@@ -393,9 +398,10 @@ test("after replacing a saved sign-in, auth says that a proxy in Docker keeps th
     }
     const { filePath } = await fixture(t)
     if (saved) await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN }))
-    const { stdout } = await signIn([fileURLToPath(authUrl), ...args], filePath, routes).catch((error) => error)
+    const { stdout } = await signIn(args, filePath, routes).catch((error) => error)
     assert.match(stdout, /^Token saved to: /m)
-    assert.equal(stdout.includes(note), saved, stdout)
+    assert.equal(stdout.includes("A proxy already running in Docker"), saved, stdout)
+    if (saved) assert.ok(stdout.includes(note(launch)), stdout)
   }
 })
 
