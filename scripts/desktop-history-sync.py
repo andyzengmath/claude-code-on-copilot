@@ -551,7 +551,9 @@ def sync_modes(state, snapshots, touched, roots, writable, directory, result, dr
             atomic_write(roots[target] / name, encode({**records[target], "permissionMode": current[source]}))
             modes[name] = current[source]
             changes.pop(name, None)
-        result["updated"] += 1
+        # A session whose metadata this run also wrote is counted once.
+        if name not in touched:
+            result["updated"] += 1
 
 
 def default_state_dir(home):
@@ -706,8 +708,10 @@ def main(argv=None):
                 config.setdefault("model_map", {}).setdefault(side, {}).update(models)
             if args.status:
                 pair = [config["left"], config["right"], config["transcripts"]]
-                result = load_state(Path(config["state_dir"]), pair)
-                result.pop("sessions")
+                state = load_state(Path(config["state_dir"]), pair)
+                # The summary only; sessions and their approval modes have an entry each.
+                result = {key: state[key] for key in ("version", "pair", "last_run_at", "last_result")
+                          if key in state}
                 agent = agent_path(home)
                 result["installed"] = agent.is_file()
                 if result["installed"]:

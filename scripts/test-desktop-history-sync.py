@@ -127,8 +127,8 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(updated["title"], "Updated on subscription")
         self.assertEqual(updated["permissionMode"], "plan")
         self.assertEqual(updated["remoteMcpServersConfig"], [{"name": "gateway-only"}])
-        # The title went to Gateway, and Gateway's new approval mode came back.
-        self.assertEqual(result["updated"], 2)
+        # The title went to Gateway and Gateway's new approval mode came back: one session updated.
+        self.assertEqual(result["updated"], 1)
         self.assertTrue(list((self.root / "sync state/backups").rglob("*.json")))
         updated.update(title="Updated on Gateway", lastActivityAt=4000)
         self.file(self.right).write_text(json.dumps(updated))
@@ -825,7 +825,10 @@ class HistorySyncTests(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("last_result", json.loads(result.stdout))
+        status = json.loads(result.stdout)
+        self.assertIn("last_result", status)
+        # The summary only: sessions and their approval modes have an entry each.
+        self.assertFalse({"sessions", "modes", "mode_changes"} & status.keys())
 
     def test_cli_model_map_applies_to_new_copies(self):
         self.write(self.left, model="claude-opus-5-6")
