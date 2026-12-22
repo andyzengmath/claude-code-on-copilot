@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process"
 import { createHash, createHmac, randomBytes } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
@@ -429,12 +429,20 @@ test("on Windows, launch runs the Git Bash that a PATH entry in quotes names", {
   // the installation through junctions. The usual installation remains, where
   // launch looks when PATH names no Git Bash.
   const folder = await mkdtemp(join(tmpdir(), "copilot-git-"))
-  t.after(() => rm(folder, { recursive: true, force: true }))
+  const junctions = []
+  t.after(async () => {
+    // The junctions lead into the real Git installation: remove them, not what they lead to, first.
+    for (const junction of junctions) await rmdir(junction).catch(() => {})
+    await rm(folder, { recursive: true, force: true })
+  })
   const custom = join(folder, "custom Git")
   await mkdir(join(custom, "bin"), { recursive: true })
   await copyFile(join(gitBin, "bash.exe"), join(custom, "bin", "bash.exe"))
   for (const entry of await readdir(dirname(gitBin), { withFileTypes: true })) {
-    if (entry.isDirectory() && entry.name !== "bin") await symlink(join(dirname(gitBin), entry.name), join(custom, entry.name), "junction")
+    if (entry.isDirectory() && entry.name !== "bin") {
+      await symlink(join(dirname(gitBin), entry.name), join(custom, entry.name), "junction")
+      junctions.push(join(custom, entry.name))
+    }
   }
   const env = Object.fromEntries(Object.entries(inherited).filter(([name]) => !/^path$/i.test(name)))
   for (const variables of [{}, { npm_lifecycle_event: "npx" }]) {
