@@ -311,6 +311,36 @@ class HistorySyncTests(unittest.TestCase):
         self.session = synced
         self.assertEqual(self.modes(), [{"mode": "plan"}, "auto"])
 
+    def test_approval_mode_is_not_written_into_sessions_the_sync_skips(self):
+        self.write(self.left)
+        missing = self.session
+        self.session = str(uuid.uuid4())
+        self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+        self.transcript(self.session)
+        self.write(self.left)
+        sync.sync_history(self.config)
+        # One session's records became remote, and the other's transcript was deleted.
+        for directory in (self.left, self.right):
+            record = json.loads(self.file(directory).read_text())
+            self.file(directory).write_text(json.dumps({**record, "sshHost": "example.invalid"}))
+        self.set_mode(self.left, "plan")
+        remote, self.session = self.session, missing
+        (self.transcripts / "-example-repo" / (self.session + ".jsonl")).unlink()
+        self.set_mode(self.left, "plan")
+        result = sync.sync_history(self.config)
+        self.assertEqual((result["updated"], result["skipped"]), (0, 4))
+        for session in (missing, remote):
+            self.session = session
+            self.assertEqual(self.modes(), ["plan", "auto"])
+
+    def test_a_title_and_mode_changed_together_both_reach_the_other_side(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        self.write(self.left, title="Renamed", lastActivityAt=3000, permissionMode="plan")
+        sync.sync_history(self.config)
+        copied = json.loads(self.file(self.right).read_text())
+        self.assertEqual((copied["title"], copied["permissionMode"]), ("Renamed", "plan"))
+
     def test_preserves_nested_sessions_forks_and_delivered_communications(self):
         child, grandchild, fork, earlier = [str(uuid.uuid4()) for _ in range(4)]
         message = str(uuid.uuid4())

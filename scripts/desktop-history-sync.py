@@ -358,6 +358,8 @@ def sync_history(config, dry_run=False, resolve=None):
         lrecords, lpresent, ldeleted = snapshot(left, transcripts, index)
         rrecords, rpresent, rdeleted = snapshot(right, transcripts, index)
         result["skipped"] = len(lpresent - lrecords.keys()) + len(rpresent - rrecords.keys())
+        # The side of each session that this run writes, or in a dry run would write.
+        touched = {}
         for name in sorted(lpresent | rpresent | state["sessions"].keys()):
             old = state["sessions"].get(name, {})
             pending = old.get("pending")
@@ -471,12 +473,14 @@ def sync_history(config, dry_run=False, resolve=None):
                     raise
                 os.replace(staging, target_dir / name)
                 sync_directory(target_dir)
+            touched[name] = target_side
             result[operation] += 1
             state["sessions"][name] = {
                 "left": source[2], "right": source[2],
                 "seen_left": True, "seen_right": True,
             }
-        sync_modes(state, {"left": left, "right": right}, writable, directory, result, dry_run)
+        sync_modes(state, {"left": lrecords, "right": rrecords}, touched, {"left": left, "right": right},
+                   writable, directory, result, dry_run)
         if not dry_run:
             state["last_run_at"] = time.time()
             state["last_result"] = result
@@ -508,7 +512,7 @@ def rebase_baselines(state, roots, transcripts, index):
     state["projection"] = PROJECTION
 
 
-def sync_modes(state, roots, writable, directory, result, dry_run):
+def sync_modes(state, snapshots, touched, roots, writable, directory, result, dry_run):
     """Carry a session's approval mode to the other profile once it changes on one side only."""
     modes = state.setdefault("modes", {})
     # The sides whose mode changed since both sides last agreed, kept until they agree again.
@@ -516,12 +520,16 @@ def sync_modes(state, roots, writable, directory, result, dry_run):
     for name, row in state["sessions"].items():
         if row.get("excluded"):
             continue
-        try:
-            raws = {side: read_bytes(root / name) for side, root in roots.items()}
-            records = {side: json.loads(raw) for side, raw in raws.items()}
-        except (OSError, ValueError):
-            continue
-        if not all(isinstance(record, dict) for record in records.values()):
+        # Only records the snapshot accepted, read again if this run's metadata pass wrote them.
+        records, raws = {}, {}
+        for side, root in roots.items():
+            if touched.get(name) == side:
+                with contextlib.suppress(OSError, ValueError):
+                    raws[side] = read_bytes(root / name)
+                    records[side] = json.loads(raws[side])
+            elif name in snapshots[side]:
+                records[side], raws[side] = snapshots[side][name][0], snapshots[side][name][3]
+        if len(records) != 2 or not all(isinstance(record, dict) for record in records.values()):
             continue
         current = {side: approval_mode(record) for side, record in records.items()}
         if current["left"] == current["right"] and current["left"] in MODES:
