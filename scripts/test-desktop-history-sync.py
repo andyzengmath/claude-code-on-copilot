@@ -432,10 +432,14 @@ class HistorySyncTests(unittest.TestCase):
         state_file = self.root / "sync state" / "state.json"
         # (modes the user sets next, both modes after the next run)
         for changes, expected in [
+            # Nothing changed, so the write is finished and its entry cleared.
+            ([], ["auto", "auto"]),
             # Gateway set back to Manual on purpose stays in Manual.
             ([(self.right, "default")], ["auto", "default"]),
             # A later change on subscription still follows the session.
             ([(self.left, "plan")], ["plan", "plan"]),
+            # Gateway set to another mode, and subscription back to Manual: both stay.
+            ([(self.right, "acceptEdits"), (self.left, "default")], ["default", "acceptEdits"]),
         ]:
             with self.subTest(then=[mode for _, mode in changes]):
                 self.session = str(uuid.uuid4())
@@ -455,15 +459,17 @@ class HistorySyncTests(unittest.TestCase):
 
     def test_a_mode_write_interrupted_before_it_is_made_is_retried_or_left_alone(self):
         state_file = self.root / "sync state" / "state.json"
-        # (where the run stops, Gateway's mode after the next run)
-        for stage, expected in [
+        # (where the run stops, the mode the user then sets in Gateway, Gateway's mode after the next run)
+        for stage, chosen, expected in [
             # Before it records the write, so the next run makes it.
-            ("state", "auto"),
+            ("state", None, "auto"),
             # After it records the write, so Gateway's Manual could also be the user's choice
             # since then: both modes stay until they agree.
-            ("record", "default"),
+            ("record", None, "default"),
+            # And so does another mode the user sets in Gateway.
+            ("record", "plan", "plan"),
         ]:
-            with self.subTest(stage=stage):
+            with self.subTest(stage=stage, chosen=chosen):
                 self.session = str(uuid.uuid4())
                 self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
                 self.transcript(self.session)
@@ -473,9 +479,26 @@ class HistorySyncTests(unittest.TestCase):
                 failing = state_file if stage == "state" else self.file(self.right)
                 self.interrupt(lambda file: file == failing)
                 self.assertEqual(self.modes(), ["auto", "default"])
+                if chosen:
+                    self.set_mode(self.right, chosen)
                 sync.sync_history(self.config)
                 self.assertEqual(self.modes(), ["auto", expected])
                 self.assertEqual(json.loads(state_file.read_text())["pending_modes"], {})
+
+    def test_an_interrupted_mode_write_waits_while_a_record_cannot_be_read(self):
+        self.write(self.left, permissionMode="default")
+        sync.sync_history(self.config)
+        self.set_mode(self.left, "auto")
+        self.interrupt_after_mode_write("auto")
+        # For one run Gateway's record can't be read, for example while Desktop writes it;
+        # then the user sets Gateway back to Manual.
+        saved = self.file(self.right).read_bytes()
+        self.file(self.right).write_text("{broken")
+        sync.sync_history(self.config)
+        self.file(self.right).write_bytes(saved)
+        self.set_mode(self.right, "default")
+        sync.sync_history(self.config)
+        self.assertEqual(self.modes(), ["auto", "default"])
 
     def test_a_mode_write_recorded_before_a_1_1_0_copy_ran_is_ignored(self):
         self.write(self.left)
