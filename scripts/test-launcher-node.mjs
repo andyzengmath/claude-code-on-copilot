@@ -33,6 +33,8 @@ test("the package command's launch passes Claude Code's arguments through the la
 // npm 11's @npmcli/run-script gives the command that npx runs this PATH: the
 // npx cache's node_modules/.bin, the current folder's and every parent's, and
 // npm's node-gyp-bin, then the user's own. A project can commit programs there.
+// npx also finds there the node that starts the package command, before any of
+// its code runs; this test starts it with this Node.js.
 test("under npx, the package command's launch runs no program from a project's node_modules/.bin", options, async (t) => {
   const { env, directory } = await setup(t, await availablePort())
   const project = join(directory, "project")
