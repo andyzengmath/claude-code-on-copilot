@@ -110,6 +110,8 @@ if (process.env.TEST_PROXY_EXIT) {
   process.exit(1);
 }
 if (process.env.TEST_PROXY_PID_FILE) writeFileSync(process.env.TEST_PROXY_PID_FILE, String(process.pid));
+// A proxy that reads another sign-in than the launcher's, as one that took the port first could.
+if (process.env.TEST_PROXY_AUTH_FILE) process.env.COPILOT_AUTH_FILE = process.env.TEST_PROXY_AUTH_FILE;
 const control = net.createServer(socket => {
   socket.once("data", data => {
     if (data.toString() === process.env.TEST_CONTROL_TOKEN) {
