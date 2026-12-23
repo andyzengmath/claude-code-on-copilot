@@ -119,6 +119,19 @@ class HistorySyncTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 sync.sync_history(self.config)
 
+    def stop_after_removing_staged(self, directory):
+        # Runs the sync and stops it right after it removes the staged files in directory.
+        sync_directory = sync.sync_directory
+
+        def stop(folder):
+            sync_directory(folder)
+            if Path(folder) == directory and not list(directory.glob(".history-sync-*.pending")):
+                raise OSError("Interrupted after removing the staged file")
+
+        with mock.patch.object(sync, "sync_directory", side_effect=stop):
+            with self.assertRaises(OSError):
+                sync.sync_history(self.config)
+
     @contextlib.contextmanager
     def active(self, profile):
         with (profile / "running-app.lock").open("rb") as file:
@@ -1331,19 +1344,27 @@ class HistorySyncTests(unittest.TestCase):
         self.fail_rename_into(self.right)
         self.set_mode(self.left, "default")
         self.write(self.right, permissionMode="auto")
-        sync_directory = sync.sync_directory
-
-        def stop_after_unlink(directory):
-            sync_directory(directory)
-            if Path(directory) == self.right and not list(self.right.glob(".history-sync-*.pending")):
-                raise OSError("Interrupted after removing the staged file")
-
-        with mock.patch.object(sync, "sync_directory", side_effect=stop_after_unlink):
-            with self.assertRaises(OSError):
-                sync.sync_history(self.config)
+        self.stop_after_removing_staged(self.right)
         self.assertFalse(list(self.right.glob(".history-sync-*.pending")))
         sync.sync_history(self.config)
         self.assertEqual(self.modes(), ["default", "auto"])
+
+    def test_an_abandoned_first_copy_remembers_the_record_it_found_there(self):
+        for start in ("left", "right"):
+            with self.subTest(start=start):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode="plan")
+                self.fail_rename_into(target)
+                # A record restored there is found by the run that abandons the copy, which stops right
+                # after removing the staged file. The record is then deleted.
+                self.write(target, permissionMode="auto")
+                self.stop_after_removing_staged(target)
+                self.file(target).unlink()
+                sync.sync_history(self.config)
+                self.assertFalse(self.file(target).exists())
 
     def test_an_abandoned_first_copy_is_held_while_the_record_there_cannot_be_read(self):
         self.write(self.left, permissionMode="plan")
@@ -1355,6 +1376,43 @@ class HistorySyncTests(unittest.TestCase):
         self.write(self.right, permissionMode="auto")
         sync.sync_history(self.config)
         self.assertEqual(self.modes(), ["default", "auto"])
+
+    def test_an_abandoned_first_copy_with_nothing_there_is_held_until_a_copy_is_published(self):
+        # (how the run that abandons the copy, with nothing on the other side, goes, and the session's
+        # mode on its own side after the other side then shows Auto)
+        rows = [
+            # The session's record can't be read then, so nothing is copied, and a record restored on
+            # the other side in Auto must not raise the session's Manual.
+            ("unreadable", "default"),
+            # The same when copying the session again fails, for example for lack of space.
+            ("restaging fails", "default"),
+            # The session is copied again, in Manual, which replaces the hold, so Auto set later on the
+            # other side is carried over.
+            ("copied again", "auto"),
+        ]
+        for start, (recovery, expected) in [(start, row) for start in ("left", "right") for row in rows]:
+            with self.subTest(start=start, recovery=recovery):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode="plan")
+                self.fail_rename_into(target)
+                self.set_mode(source, "default")
+                if recovery == "unreadable":
+                    saved = self.file(source).read_bytes()
+                    self.file(source).write_text("{broken")
+                    sync.sync_history(self.config)
+                    self.file(source).write_bytes(saved)
+                elif recovery == "restaging fails":
+                    self.interrupt(lambda file: file.parent == target and file.name.endswith(".pending"))
+                else:
+                    sync.sync_history(self.config)
+                    self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], "default")
+                self.write(target, permissionMode="auto")
+                sync.sync_history(self.config)
+                self.assertEqual(json.loads(self.file(source).read_text())["permissionMode"], expected)
+                self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], "auto")
 
     def test_a_first_copy_that_1_1_0_published_before_it_stopped_is_held(self):
         self.write(self.left)

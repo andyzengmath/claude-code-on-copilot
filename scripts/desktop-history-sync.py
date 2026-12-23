@@ -427,11 +427,15 @@ def sync_history(config, dry_run=False, resolve=None):
                     if not writable[pending["side"]]:
                         result["deferred"] += 1
                         continue
-                    if first_copy and name in (lpresent if pending["side"] == "left" else rpresent):
-                        # The copy was never published, yet a record appeared there, for example
-                        # restored from a backup. With no mode both sides ever agreed on, both wait
-                        # until they agree; this is saved before the staged file is removed.
+                    if first_copy:
+                        # The copy was never published, and no mode both sides agreed on exists, so both
+                        # wait until they agree, even with nothing on that side yet: a record restored
+                        # there later must not raise either. A copy published later replaces the hold.
                         state.setdefault("mode_changes", {})[name] = ["left", "right"]
+                        if name in (lpresent if pending["side"] == "left" else rpresent):
+                            # Saved with the hold, before the staged file is removed, so that a record
+                            # deleted there after an interrupted cleanup isn't copied again.
+                            old["seen_" + pending["side"]] = True
                     if not dry_run:
                         state["sessions"][name] = old
                         atomic_write(directory / "state.json", encode(state))
