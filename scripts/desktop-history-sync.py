@@ -459,6 +459,13 @@ def sync_history(config, dry_run=False, resolve=None):
                         atomic_write(directory / "state.json", encode(state))
                         staging.unlink()
                         sync_directory(root)
+            if (name in lpresent and name in rpresent and name not in state.get("modes", {})
+                    and not all(old.get("seen_" + side) or old.get(side) for side in ("left", "right"))):
+                # Found on a side the session was never seen on, which this sync didn't publish, for
+                # example restored there after a first copy that left no pending entry. No mode both
+                # sides agreed on exists, so both wait until they agree, instead of the Manual assumed
+                # for copies by earlier versions, whose rows know both sides.
+                state.setdefault("mode_changes", {})[name] = ["left", "right"]
             observed = {
                 **old,
                 "seen_left": bool(old.get("seen_left") or name in lpresent),

@@ -1474,6 +1474,37 @@ class HistorySyncTests(unittest.TestCase):
                 self.assertEqual(json.loads(self.file(source).read_text())["permissionMode"], expected)
                 self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], "auto")
 
+    def test_a_first_copy_that_left_no_pending_entry_holds_a_record_restored_there(self):
+        # (the session's mode, the mode the user then sets there, the mode of the session restored on
+        # the other side): neither side may be raised.
+        pairs = [("plan", "default", "auto"), ("auto", "auto", "default")]
+        ways = ["staged write fails", "state save fails", "deferred"]
+        cases = [(start, way, pair) for start in ("left", "right") for way in ways for pair in pairs]
+        for start, way, (initial, chosen, restored) in cases:
+            with self.subTest(start=start, way=way, initial=initial):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode=initial)
+                # The first copy leaves no pending entry: writing the staged file or saving the state
+                # fails, for example for lack of space, or the copy waits while the other side is open.
+                if way == "staged write fails":
+                    self.interrupt(lambda file: file.parent == target and file.name.endswith(".pending"))
+                elif way == "state save fails":
+                    self.interrupt(lambda file: file.name == "state.json")
+                else:
+                    with self.active(self.right_profile if target == self.right else self.left_profile):
+                        self.assertGreater(sync.sync_history(self.config)["deferred"], 0)
+                self.assertFalse(self.file(target).exists())
+                # The user changes the session's mode, and restores it on the other side from a backup.
+                self.set_mode(source, chosen)
+                self.write(target, permissionMode=restored)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
+                self.assertEqual([json.loads(self.file(d).read_text())["permissionMode"] for d in (source, target)],
+                                 [chosen, restored])
+
     def test_a_first_copy_that_1_1_0_published_before_it_stopped_is_held(self):
         self.write(self.left)
         # The run stops once it has published the copy, in Auto, before its final save.
