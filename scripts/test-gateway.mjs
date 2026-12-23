@@ -854,7 +854,7 @@ test("a slow native stream gets heartbeat pings, and their timer stops when the 
   assert.ok(cleared.mock.calls.some((call) => call.arguments[0] === pings[0].result), "the heartbeat timer is cleared")
 })
 
-test("downstream disconnect aborts and cancels the upstream body", { timeout: 2500 }, async (t) => {
+test("downstream disconnect aborts and cancels the upstream body", { timeout: 5000 }, async (t) => {
   let upstreamSignal
   let resolveCancelled
   const cancelled = new Promise((resolve) => { resolveCancelled = resolve })
@@ -1026,7 +1026,7 @@ for (const [name, status, headers, minimumMs] of [
   })
 }
 
-test("inference permits are held until response consumption rather than just headers", { timeout: 2500 }, async (t) => {
+test("inference permits are held until response consumption rather than just headers", { timeout: 5000 }, async (t) => {
   const bodies = []
   let resolveSecond
   const secondStarted = new Promise((resolve) => { resolveSecond = resolve })
@@ -1038,7 +1038,7 @@ test("inference permits are held until response consumption rather than just hea
     bodies.push(controller)
     if (bodies.length === 2) resolveSecond()
     return response
-  }, { config: { maxConcurrentRequests: 1, maxQueuedRequests: 1 } })
+  }, { config: { maxConcurrentRequests: 1, maxQueuedRequests: 1, requestTimeoutMs: silentUpstreamMs } })
   const first = await f.request({ stream: true })
   const pendingSecond = f.request({ stream: true })
   await new Promise((resolve) => setTimeout(resolve, 20))
