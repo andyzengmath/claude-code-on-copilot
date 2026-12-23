@@ -119,6 +119,19 @@ class HistorySyncTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 sync.sync_history(self.config)
 
+    def stop_after_removing_staged(self, directory):
+        # Runs the sync and stops it right after it removes the staged files in directory.
+        sync_directory = sync.sync_directory
+
+        def stop(folder):
+            sync_directory(folder)
+            if Path(folder) == directory and not list(directory.glob(".history-sync-*.pending")):
+                raise OSError("Interrupted after removing the staged file")
+
+        with mock.patch.object(sync, "sync_directory", side_effect=stop):
+            with self.assertRaises(OSError):
+                sync.sync_history(self.config)
+
     @contextlib.contextmanager
     def active(self, profile):
         with (profile / "running-app.lock").open("rb") as file:
@@ -215,8 +228,48 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(result["conflicts"], 0)
         self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Changed before the upgrade ran")
         self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
-        # Older copies accept only version 1, so they stop instead of misreading these baselines.
-        self.assertEqual(json.loads((self.root / "sync state" / "state.json").read_text())["version"], 2)
+        # Older copies accept only the versions they know, so they stop instead of misreading these baselines.
+        self.assertEqual(json.loads((self.root / "sync state" / "state.json").read_text())["version"], 3)
+
+    def test_a_version_2_state_keeps_its_baselines_and_is_saved_as_version_3(self):
+        self.write(self.left, permissionMode="plan")
+        sync.sync_history(self.config)
+        # As 1.1.0 and 1.1.1 save it.
+        state_file = self.root / "sync state" / "state.json"
+        state_file.write_text(json.dumps({**json.loads(state_file.read_text()), "version": 2}))
+        # Only the baselines tell these one-sided changes from a conflict and a hold.
+        self.set_mode(self.right, "auto")
+        self.write(self.left, permissionMode="plan", title="Renamed")
+        self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
+        self.assertEqual(self.modes(), ["auto", "auto"])
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Renamed")
+        self.assertEqual(json.loads(state_file.read_text())["version"], 3)
+
+    def test_a_1_1_1_copy_stops_on_this_versions_state(self):
+        # 1.1.1 accepts version 2, but would recover first copies without this version's checks.
+        try:
+            found = subprocess.run(["git", "-C", str(SCRIPT.parent.parent), "show",
+                                    "v1.1.1:scripts/desktop-history-sync.py"], capture_output=True)
+            problem = (found.stderr.decode(errors="replace").strip() or "git failed") if found.returncode else None
+        except OSError as error:
+            found, problem = None, str(error)
+        if problem is not None:
+            reason = "1.1.1's script isn't available from git here: " + problem
+            # CI sets this where its checkout has the tags, so that the test can't pass by skipping.
+            if os.environ.get("HISTORY_SYNC_TEST_NEEDS_GIT"):
+                self.fail(reason)
+            self.skipTest(reason)
+        script = self.root / "desktop-history-sync-1.1.1.py"
+        script.write_bytes(found.stdout)
+        spec = importlib.util.spec_from_file_location("desktop_history_sync_1_1_1", script)
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        self.write(self.left)
+        sync.sync_history(self.config)
+        state_dir = self.root / "sync state"
+        pair = json.loads((state_dir / "state.json").read_text())["pair"]
+        with self.assertRaisesRegex(ValueError, "Invalid sync state"):
+            old.load_state(state_dir, pair)
 
     def test_a_publication_interrupted_before_the_update_finishes_without_conflict(self):
         atomic_write = sync.atomic_write
@@ -479,6 +532,85 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
         self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Renamed")
         self.assertEqual(self.modes(), ["auto", "default"])
+
+    def test_an_interrupted_first_copy_is_adopted_only_from_the_file_it_published(self):
+        # (what happens on the other side after the run that published the copy, in Plan, stopped
+        # before its final save, and that side's mode once the session is then set to Auto)
+        rows = [
+            # Nothing, so Plan is the baseline, and the session's Auto is carried over.
+            ("published", "auto"),
+            # The record is restored from a backup, with the same metadata and mode, as a new file.
+            ("restored", "plan"),
+            # The folder is replaced by another one holding the same files, as a restore that moves
+            # them back might do.
+            ("folder replaced", "plan"),
+        ]
+        for start, (after, expected) in [(start, row) for start in ("left", "right") for row in rows]:
+            with self.subTest(start=start, after=after):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode="plan")
+                self.interrupt(lambda file: file.name == "state.json" and self.file(target).exists())
+                if after == "restored":
+                    restored = target / ".restored"
+                    restored.write_bytes(self.file(target).read_bytes())
+                    os.replace(restored, self.file(target))
+                elif after == "folder replaced":
+                    previous = target.with_name(target.name + ".previous")
+                    os.rename(target, previous)
+                    target.mkdir()
+                    for entry in previous.iterdir():
+                        os.rename(entry, target / entry.name)
+                    previous.rmdir()
+                self.set_mode(source, "auto")
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
+                self.assertEqual(json.loads(self.file(source).read_text())["permissionMode"], "auto")
+                self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], expected)
+
+    def test_a_published_copy_whose_record_is_deleted_during_the_check_is_not_adopted(self):
+        self.write(self.left)
+        self.interrupt(lambda file: file.name == "state.json" and self.file(self.right).exists())
+        snapshot = sync.snapshot
+
+        def snapshot_then_delete(directory, transcripts, index):
+            # Gateway's record is read, then deleted before recovery checks its inode.
+            found = snapshot(directory, transcripts, index)
+            if directory == self.right:
+                self.file(self.right).unlink()
+            return found
+
+        with mock.patch.object(sync, "snapshot", side_effect=snapshot_then_delete):
+            sync.sync_history(self.config)
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
+
+    def test_an_interrupted_first_copy_recorded_without_inodes_is_held_until_both_agree(self):
+        state_file = self.root / "sync state" / "state.json"
+        for start, agreed in [(start, agreed) for start in ("left", "right") for agreed in (False, True)]:
+            with self.subTest(start=start, agreed=agreed):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode="plan")
+                self.interrupt(lambda file: file.name == "state.json" and self.file(target).exists())
+                # As 1.1.1 recorded it, the pending copy has no inodes, so its publication can't be
+                # told from a restore.
+                state = json.loads(state_file.read_text())
+                for key in ("staged_inode", "folder_inode"):
+                    state["sessions"][self.file(source).name]["pending"].pop(key, None)
+                state_file.write_text(json.dumps(state))
+                if agreed:
+                    # Both sides show the copy's Plan, so the hold ends in the next run.
+                    sync.sync_history(self.config)
+                self.set_mode(source, "auto")
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
+                self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"],
+                                 "auto" if agreed else "plan")
 
     def test_an_interrupted_first_copy_keeps_a_mode_it_cannot_carry_marked_as_changed(self):
         for start in ("bypassPermissions", "dontAsk", ["plan"]):
@@ -1331,19 +1463,28 @@ class HistorySyncTests(unittest.TestCase):
         self.fail_rename_into(self.right)
         self.set_mode(self.left, "default")
         self.write(self.right, permissionMode="auto")
-        sync_directory = sync.sync_directory
-
-        def stop_after_unlink(directory):
-            sync_directory(directory)
-            if Path(directory) == self.right and not list(self.right.glob(".history-sync-*.pending")):
-                raise OSError("Interrupted after removing the staged file")
-
-        with mock.patch.object(sync, "sync_directory", side_effect=stop_after_unlink):
-            with self.assertRaises(OSError):
-                sync.sync_history(self.config)
+        self.stop_after_removing_staged(self.right)
         self.assertFalse(list(self.right.glob(".history-sync-*.pending")))
         sync.sync_history(self.config)
         self.assertEqual(self.modes(), ["default", "auto"])
+
+    def test_an_abandoned_first_copy_remembers_the_record_it_found_there(self):
+        for start in ("left", "right"):
+            with self.subTest(start=start):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode="plan")
+                self.fail_rename_into(target)
+                # A record restored there is found by the run that abandons the copy, which stops right
+                # after removing the staged file. The record is then deleted.
+                self.write(target, permissionMode="auto")
+                self.stop_after_removing_staged(target)
+                self.file(target).unlink()
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
+                self.assertFalse(self.file(target).exists())
 
     def test_an_abandoned_first_copy_is_held_while_the_record_there_cannot_be_read(self):
         self.write(self.left, permissionMode="plan")
@@ -1356,14 +1497,87 @@ class HistorySyncTests(unittest.TestCase):
         sync.sync_history(self.config)
         self.assertEqual(self.modes(), ["default", "auto"])
 
+    def test_an_abandoned_first_copy_with_nothing_there_is_held_until_a_copy_is_published(self):
+        # How the run that abandons the copy, with nothing on the other side, goes:
+        recoveries = [
+            # the session's record can't be read then, so nothing is copied, and a record restored on
+            # the other side must not raise either side;
+            "unreadable",
+            # the same when copying the session again fails, for example for lack of space;
+            "restaging fails",
+            # the session is copied again, in its own mode, which replaces the hold, so the mode the
+            # other side shows later is carried over.
+            "copied again",
+        ]
+        # (the session's mode, the mode the user then sets there, the mode the other side then shows)
+        pairs = [("plan", "default", "auto"), ("auto", "auto", "default")]
+        cases = [(start, recovery, pair) for start in ("left", "right") for recovery in recoveries for pair in pairs]
+        for start, recovery, (initial, chosen, shown) in cases:
+            with self.subTest(start=start, recovery=recovery, initial=initial):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode=initial)
+                self.fail_rename_into(target)
+                self.set_mode(source, chosen)
+                if recovery == "unreadable":
+                    saved = self.file(source).read_bytes()
+                    self.file(source).write_text("{broken")
+                    sync.sync_history(self.config)
+                    self.file(source).write_bytes(saved)
+                elif recovery == "restaging fails":
+                    self.interrupt(lambda file: file.parent == target and file.name.endswith(".pending"))
+                else:
+                    sync.sync_history(self.config)
+                    self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], chosen)
+                self.write(target, permissionMode=shown)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
+                expected = shown if recovery == "copied again" else chosen
+                self.assertEqual([json.loads(self.file(d).read_text())["permissionMode"] for d in (source, target)],
+                                 [expected, shown])
+
+    def test_a_first_copy_that_left_no_pending_entry_holds_a_record_restored_there(self):
+        # (the session's mode, the mode the user then sets there, the mode of the session restored on
+        # the other side): neither side may be raised.
+        pairs = [("plan", "default", "auto"), ("auto", "auto", "default")]
+        ways = ["staged write fails", "state save fails", "deferred"]
+        cases = [(start, way, pair) for start in ("left", "right") for way in ways for pair in pairs]
+        for start, way, (initial, chosen, restored) in cases:
+            with self.subTest(start=start, way=way, initial=initial):
+                self.session = str(uuid.uuid4())
+                self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
+                self.transcript(self.session)
+                source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
+                self.write(source, permissionMode=initial)
+                # The first copy leaves no pending entry: writing the staged file or saving the state
+                # fails, for example for lack of space, or the copy waits while the other side is open.
+                if way == "staged write fails":
+                    self.interrupt(lambda file: file.parent == target and file.name.endswith(".pending"))
+                elif way == "state save fails":
+                    self.interrupt(lambda file: file.name == "state.json")
+                else:
+                    with self.active(self.right_profile if target == self.right else self.left_profile):
+                        self.assertGreater(sync.sync_history(self.config)["deferred"], 0)
+                self.assertFalse(self.file(target).exists())
+                # The user changes the session's mode, and restores it on the other side from a backup.
+                self.set_mode(source, chosen)
+                self.write(target, permissionMode=restored)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
+                self.assertEqual([json.loads(self.file(d).read_text())["permissionMode"] for d in (source, target)],
+                                 [chosen, restored])
+
     def test_a_first_copy_that_1_1_0_published_before_it_stopped_is_held(self):
         self.write(self.left)
         # The run stops once it has published the copy, in Auto, before its final save.
         self.interrupt(lambda file: file.name == "state.json" and self.file(self.right).exists())
-        # 1.1.0 recorded its pending copy without a mode.
+        # 1.1.0 recorded its pending copy without a mode or inodes.
         state_file = self.root / "sync state" / "state.json"
         state = json.loads(state_file.read_text())
-        del state["sessions"][self.file(self.left).name]["pending"]["mode"]
+        for key in ("mode", "staged_inode", "folder_inode"):
+            state["sessions"][self.file(self.left).name]["pending"].pop(key, None)
         state_file.write_text(json.dumps(state))
         self.set_mode(self.right, "default")
         sync.sync_history(self.config)
@@ -1436,6 +1650,35 @@ class HistorySyncTests(unittest.TestCase):
             ({"mode": "bypassPermissions"}, False),
             ({"mode_changes": ["left"]}, False),
             ({"mode": "default", "mode_changes": ["middle"]}, False),
+        ]:
+            with self.subTest(fields=fields):
+                row["pending"] = {**pending, **fields}
+                path.write_text(json.dumps(state))
+                if valid:
+                    sync.sync_history(self.config)
+                else:
+                    with self.assertRaises(ValueError):
+                        sync.sync_history(self.config)
+
+    def test_checks_the_inodes_of_a_pending_first_copy(self):
+        self.write(self.left)
+        sync.sync_history(self.config)
+        path = self.root / "sync state/state.json"
+        state = json.loads(path.read_text())
+        row = state["sessions"][self.file(self.left).name]
+        pending = {"side": "right", "staging": ".history-sync-" + "0" * 32 + ".pending", "fingerprint": row["left"]}
+        for fields, valid in [
+            # Older versions wrote neither.
+            ({"mode": "auto"}, True),
+            ({"mode": "auto", "staged_inode": 0, "folder_inode": 2 ** 40}, True),
+            # They come only with a first copy's mode.
+            ({"staged_inode": 0, "folder_inode": 1}, False),
+            ({"mode": "auto", "staged_inode": 1}, False),
+            ({"mode": "auto", "folder_inode": 1}, False),
+            ({"mode": "auto", "staged_inode": -1, "folder_inode": 1}, False),
+            ({"mode": "auto", "staged_inode": True, "folder_inode": 1}, False),
+            ({"mode": "auto", "staged_inode": 1, "folder_inode": 1.0}, False),
+            ({"mode": "auto", "staged_inode": "1", "folder_inode": 1}, False),
         ]:
             with self.subTest(fields=fields):
                 row["pending"] = {**pending, **fields}

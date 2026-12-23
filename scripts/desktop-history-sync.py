@@ -269,8 +269,8 @@ def load_state(directory, pair):
     try:
         state = json.loads(read_bytes(directory / "state.json"))
     except FileNotFoundError:
-        return {"version": 2, "pair": pair, "sessions": {}}
-    if (not isinstance(state, dict) or state.get("version") not in (1, 2)
+        return {"version": 3, "pair": pair, "sessions": {}}
+    if (not isinstance(state, dict) or state.get("version") not in (1, 2, 3)
             or state.get("pair") != pair or not isinstance(state.get("sessions"), dict)):
         raise ValueError("Invalid sync state or changed account pair; preserve the state and investigate")
     for name, row in state["sessions"].items():
@@ -292,6 +292,11 @@ def load_state(directory, pair):
             or ("mode_changes" in pending
                 and (pending.get("mode") != "default"
                      or pending["mode_changes"] != ["right" if pending["side"] == "left" else "left"]))
+            # A first copy's staged file and folder inode numbers, which older versions didn't write either.
+            or ("staged_inode" in pending) != ("folder_inode" in pending)
+            or ("staged_inode" in pending and "mode" not in pending)
+            or any(key in pending and (type(pending[key]) is not int or pending[key] < 0)
+                   for key in ("staged_inode", "folder_inode"))
         ):
             raise ValueError("Invalid pending metadata publication")
     modes, changes = state.get("modes", {}), state.get("mode_changes", {})
@@ -342,6 +347,18 @@ def adopt_copied_mode(state, name, pending):
             state.setdefault("mode_changes", {}).pop(name, None)
 
 
+def published_identity(root, name):
+    """The inode numbers of a record and of its folder, to compare with a staged copy's."""
+    # Inode numbers only, not device numbers: macOS assigns those at mount, so they can change
+    # across the reboot that often follows an interrupted run, and both files sit in that one folder.
+    # This relies on APFS and HFS+ not reusing inode numbers, so that a record restored there can't
+    # take the published one's.
+    try:
+        return [(root / name).lstat().st_ino, root.lstat().st_ino]
+    except OSError:
+        return None
+
+
 def sync_history(config, dry_run=False, resolve=None):
     left = validate_namespace(config["left"])
     right = validate_namespace(config["right"])
@@ -372,9 +389,11 @@ def sync_history(config, dry_run=False, resolve=None):
             if not stack.enter_context(locked(directory / "sync.lock", create=not dry_run)):
                 return {**result, "deferred": 1}
         state = load_state(directory, pair)
-        # Version 2 fingerprints leave out the model. Older copies accept only version 1,
-        # so once this version has run, they stop instead of misreading the baselines.
-        state["version"] = 2
+        # Version 2 fingerprints leave out the model. Version 3 recovers first copies by rules that
+        # 1.1.1 and older don't know, such as the inodes in pending copies. Older copies accept only
+        # the versions they know, so once this version has run, they stop instead of misreading the
+        # baselines or recovering by weaker rules.
+        state["version"] = 3
         writable = {
             side: stack.enter_context(locked(root.parents[2] / "running-app.lock"))
             for side, root in (("left", left), ("right", right))
@@ -406,12 +425,16 @@ def sync_history(config, dry_run=False, resolve=None):
                     if first_copy:
                         # Restoring the destination's folder from a backup removes the staged file
                         # too, so the copy's mode becomes the baseline only while the destination
-                        # still shows the copy as published. Otherwise the sync can't tell what
-                        # happened, and holds both sides until they agree.
+                        # still shows the copy as published: its metadata and mode, in the file the
+                        # staged one became, in the same folder. Otherwise, as for a copy recorded
+                        # without those inodes by an older version, the sync can't tell what
+                        # happened, and holds both sides until they agree, which they may already do.
                         published = (lrecords if pending["side"] == "left" else rrecords).get(name)
+                        identity = [pending.get("staged_inode"), pending.get("folder_inode")]
                         if ("mode" in pending and published
                                 and not changed_since(published, pending["fingerprint"])
-                                and approval_mode(published[0]) == pending["mode"]):
+                                and approval_mode(published[0]) == pending["mode"]
+                                and published_identity(root, name) == identity):
                             adopt_copied_mode(state, name, pending)
                         else:
                             state.setdefault("mode_changes", {})[name] = ["left", "right"]
@@ -427,16 +450,27 @@ def sync_history(config, dry_run=False, resolve=None):
                     if not writable[pending["side"]]:
                         result["deferred"] += 1
                         continue
-                    if first_copy and name in (lpresent if pending["side"] == "left" else rpresent):
-                        # The copy was never published, yet a record appeared there, for example
-                        # restored from a backup. With no mode both sides ever agreed on, both wait
-                        # until they agree; this is saved before the staged file is removed.
+                    if first_copy:
+                        # The copy was never published, and no mode both sides agreed on exists, so both
+                        # wait until they agree, even with nothing on that side yet: a record restored
+                        # there later must not raise either. A copy published later replaces the hold.
                         state.setdefault("mode_changes", {})[name] = ["left", "right"]
+                        if name in (lpresent if pending["side"] == "left" else rpresent):
+                            # Saved with the hold, before the staged file is removed, so that a record
+                            # deleted there after an interrupted cleanup isn't copied again.
+                            old["seen_" + pending["side"]] = True
                     if not dry_run:
                         state["sessions"][name] = old
                         atomic_write(directory / "state.json", encode(state))
                         staging.unlink()
                         sync_directory(root)
+            if (name in lpresent and name in rpresent and name not in state.get("modes", {})
+                    and not all(old.get("seen_" + side) or old.get(side) for side in ("left", "right"))):
+                # Found on a side the session was never seen on, which this sync didn't publish, for
+                # example restored there after a first copy that left no pending entry. No mode both
+                # sides agreed on exists, so both wait until they agree, instead of the Manual assumed
+                # for copies by earlier versions, whose rows know both sides.
+                state.setdefault("mode_changes", {})[name] = ["left", "right"]
             observed = {
                 **old,
                 "seen_left": bool(old.get("seen_left") or name in lpresent),
@@ -528,6 +562,11 @@ def sync_history(config, dry_run=False, resolve=None):
                 observed["pending"] = pending
                 try:
                     atomic_write(staging, encode(merged))
+                    if not target:
+                        # Renaming keeps the staged file's inode, so recovery can tell the published
+                        # record from one restored there, and this folder from a replaced one.
+                        pending["staged_inode"] = staging.lstat().st_ino
+                        pending["folder_inode"] = target_dir.lstat().st_ino
                     atomic_write(directory / "state.json", encode(state))
                 except BaseException:
                     with contextlib.suppress(OSError, ValueError, TypeError):
