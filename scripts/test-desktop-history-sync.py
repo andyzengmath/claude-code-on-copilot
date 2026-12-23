@@ -546,9 +546,27 @@ class HistorySyncTests(unittest.TestCase):
                         os.rename(entry, target / entry.name)
                     previous.rmdir()
                 self.set_mode(source, "auto")
-                sync.sync_history(self.config)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
                 self.assertEqual(json.loads(self.file(source).read_text())["permissionMode"], "auto")
                 self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], expected)
+
+    def test_a_published_copy_whose_record_is_deleted_during_the_check_is_not_adopted(self):
+        self.write(self.left)
+        self.interrupt(lambda file: file.name == "state.json" and self.file(self.right).exists())
+        snapshot = sync.snapshot
+
+        def snapshot_then_delete(directory, transcripts, index):
+            # Gateway's record is read, then deleted before recovery checks its inode.
+            found = snapshot(directory, transcripts, index)
+            if directory == self.right:
+                self.file(self.right).unlink()
+            return found
+
+        with mock.patch.object(sync, "snapshot", side_effect=snapshot_then_delete):
+            sync.sync_history(self.config)
+        sync.sync_history(self.config)
+        self.assertFalse(self.file(self.right).exists())
 
     def test_an_interrupted_first_copy_recorded_without_inodes_is_held_until_both_agree(self):
         state_file = self.root / "sync state" / "state.json"
@@ -570,7 +588,8 @@ class HistorySyncTests(unittest.TestCase):
                     # Both sides show the copy's Plan, so the hold ends in the next run.
                     sync.sync_history(self.config)
                 self.set_mode(source, "auto")
-                sync.sync_history(self.config)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
                 self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"],
                                  "auto" if agreed else "plan")
 
@@ -1444,7 +1463,8 @@ class HistorySyncTests(unittest.TestCase):
                 self.write(target, permissionMode="auto")
                 self.stop_after_removing_staged(target)
                 self.file(target).unlink()
-                sync.sync_history(self.config)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
                 self.assertFalse(self.file(target).exists())
 
     def test_an_abandoned_first_copy_is_held_while_the_record_there_cannot_be_read(self):
@@ -1459,27 +1479,29 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(self.modes(), ["default", "auto"])
 
     def test_an_abandoned_first_copy_with_nothing_there_is_held_until_a_copy_is_published(self):
-        # (how the run that abandons the copy, with nothing on the other side, goes, and the session's
-        # mode on its own side after the other side then shows Auto)
-        rows = [
-            # The session's record can't be read then, so nothing is copied, and a record restored on
-            # the other side in Auto must not raise the session's Manual.
-            ("unreadable", "default"),
-            # The same when copying the session again fails, for example for lack of space.
-            ("restaging fails", "default"),
-            # The session is copied again, in Manual, which replaces the hold, so Auto set later on the
-            # other side is carried over.
-            ("copied again", "auto"),
+        # How the run that abandons the copy, with nothing on the other side, goes:
+        recoveries = [
+            # the session's record can't be read then, so nothing is copied, and a record restored on
+            # the other side must not raise either side;
+            "unreadable",
+            # the same when copying the session again fails, for example for lack of space;
+            "restaging fails",
+            # the session is copied again, in its own mode, which replaces the hold, so the mode the
+            # other side shows later is carried over.
+            "copied again",
         ]
-        for start, (recovery, expected) in [(start, row) for start in ("left", "right") for row in rows]:
-            with self.subTest(start=start, recovery=recovery):
+        # (the session's mode, the mode the user then sets there, the mode the other side then shows)
+        pairs = [("plan", "default", "auto"), ("auto", "auto", "default")]
+        cases = [(start, recovery, pair) for start in ("left", "right") for recovery in recoveries for pair in pairs]
+        for start, recovery, (initial, chosen, shown) in cases:
+            with self.subTest(start=start, recovery=recovery, initial=initial):
                 self.session = str(uuid.uuid4())
                 self.record.update(sessionId="local_" + self.session, cliSessionId=self.session)
                 self.transcript(self.session)
                 source, target = (self.left, self.right) if start == "left" else (self.right, self.left)
-                self.write(source, permissionMode="plan")
+                self.write(source, permissionMode=initial)
                 self.fail_rename_into(target)
-                self.set_mode(source, "default")
+                self.set_mode(source, chosen)
                 if recovery == "unreadable":
                     saved = self.file(source).read_bytes()
                     self.file(source).write_text("{broken")
@@ -1489,11 +1511,13 @@ class HistorySyncTests(unittest.TestCase):
                     self.interrupt(lambda file: file.parent == target and file.name.endswith(".pending"))
                 else:
                     sync.sync_history(self.config)
-                    self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], "default")
-                self.write(target, permissionMode="auto")
-                sync.sync_history(self.config)
-                self.assertEqual(json.loads(self.file(source).read_text())["permissionMode"], expected)
-                self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], "auto")
+                    self.assertEqual(json.loads(self.file(target).read_text())["permissionMode"], chosen)
+                self.write(target, permissionMode=shown)
+                preview = sync.sync_history(self.config, dry_run=True)
+                self.assertEqual(sync.sync_history(self.config), preview)
+                expected = shown if recovery == "copied again" else chosen
+                self.assertEqual([json.loads(self.file(d).read_text())["permissionMode"] for d in (source, target)],
+                                 [expected, shown])
 
     def test_a_first_copy_that_left_no_pending_entry_holds_a_record_restored_there(self):
         # (the session's mode, the mode the user then sets there, the mode of the session restored on
@@ -1530,10 +1554,11 @@ class HistorySyncTests(unittest.TestCase):
         self.write(self.left)
         # The run stops once it has published the copy, in Auto, before its final save.
         self.interrupt(lambda file: file.name == "state.json" and self.file(self.right).exists())
-        # 1.1.0 recorded its pending copy without a mode.
+        # 1.1.0 recorded its pending copy without a mode or inodes.
         state_file = self.root / "sync state" / "state.json"
         state = json.loads(state_file.read_text())
-        del state["sessions"][self.file(self.left).name]["pending"]["mode"]
+        for key in ("mode", "staged_inode", "folder_inode"):
+            state["sessions"][self.file(self.left).name]["pending"].pop(key, None)
         state_file.write_text(json.dumps(state))
         self.set_mode(self.right, "default")
         sync.sync_history(self.config)
@@ -1622,18 +1647,19 @@ class HistorySyncTests(unittest.TestCase):
         path = self.root / "sync state/state.json"
         state = json.loads(path.read_text())
         row = state["sessions"][self.file(self.left).name]
-        pending = {"side": "right", "staging": ".history-sync-" + "0" * 32 + ".pending",
-                   "fingerprint": row["left"], "mode": "auto"}
+        pending = {"side": "right", "staging": ".history-sync-" + "0" * 32 + ".pending", "fingerprint": row["left"]}
         for fields, valid in [
             # Older versions wrote neither.
-            ({}, True),
-            ({"staged_inode": 0, "folder_inode": 2 ** 40}, True),
-            ({"staged_inode": 1}, False),
-            ({"folder_inode": 1}, False),
-            ({"staged_inode": -1, "folder_inode": 1}, False),
-            ({"staged_inode": True, "folder_inode": 1}, False),
-            ({"staged_inode": 1, "folder_inode": 1.0}, False),
-            ({"staged_inode": "1", "folder_inode": 1}, False),
+            ({"mode": "auto"}, True),
+            ({"mode": "auto", "staged_inode": 0, "folder_inode": 2 ** 40}, True),
+            # They come only with a first copy's mode.
+            ({"staged_inode": 0, "folder_inode": 1}, False),
+            ({"mode": "auto", "staged_inode": 1}, False),
+            ({"mode": "auto", "folder_inode": 1}, False),
+            ({"mode": "auto", "staged_inode": -1, "folder_inode": 1}, False),
+            ({"mode": "auto", "staged_inode": True, "folder_inode": 1}, False),
+            ({"mode": "auto", "staged_inode": 1, "folder_inode": 1.0}, False),
+            ({"mode": "auto", "staged_inode": "1", "folder_inode": 1}, False),
         ]:
             with self.subTest(fields=fields):
                 row["pending"] = {**pending, **fields}

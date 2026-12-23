@@ -292,8 +292,9 @@ def load_state(directory, pair):
             or ("mode_changes" in pending
                 and (pending.get("mode") != "default"
                      or pending["mode_changes"] != ["right" if pending["side"] == "left" else "left"]))
-            # The staged file's and its folder's inode numbers, which older versions didn't write either.
+            # A first copy's staged file and folder inode numbers, which older versions didn't write either.
             or ("staged_inode" in pending) != ("folder_inode" in pending)
+            or ("staged_inode" in pending and "mode" not in pending)
             or any(key in pending and (type(pending[key]) is not int or pending[key] < 0)
                    for key in ("staged_inode", "folder_inode"))
         ):
@@ -350,6 +351,8 @@ def published_identity(root, name):
     """The inode numbers of a record and of its folder, to compare with a staged copy's."""
     # Inode numbers only, not device numbers: macOS assigns those at mount, so they can change
     # across the reboot that often follows an interrupted run, and both files sit in that one folder.
+    # This relies on APFS and HFS+ not reusing inode numbers, so that a record restored there can't
+    # take the published one's.
     try:
         return [(root / name).lstat().st_ino, root.lstat().st_ino]
     except OSError:
