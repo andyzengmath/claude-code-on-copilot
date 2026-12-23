@@ -14,6 +14,10 @@ import { BUILD, VERSION } from "./version.mjs"
 import { fixture, event, message, nativeFrames, streamResponse, key, token, models } from "./test-helpers/gateway.mjs"
 
 const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) => JSON.parse(match[1]))
+// The idle timeout for an upstream that stays silent on purpose while the test waits for something
+// else. With the fixture's 1 s, a CI runner that stalls for a second lets the proxy cancel the
+// stream before the test writes to it.
+const silentUpstreamMs = 60000
 
 test("model spelling normalization never substitutes a different version", () => {
   assert.equal(proxy.mapModel("claude-sonnet-4-5-20250929"), "claude-sonnet-4.5")
@@ -831,7 +835,7 @@ test("a slow native stream gets heartbeat pings, and their timer stops when the 
       upstream = controller
       controller.enqueue(new TextEncoder().encode(frames.slice(0, split)))
     },
-  }), { headers: { "content-type": "text/event-stream" } }), { config: { heartbeatMs: 20 } })
+  }), { headers: { "content-type": "text/event-stream" } }), { config: { heartbeatMs: 20, requestTimeoutMs: silentUpstreamMs } })
   const response = await f.request({ stream: true })
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
   let text = ""
@@ -850,7 +854,7 @@ test("a slow native stream gets heartbeat pings, and their timer stops when the 
   assert.ok(cleared.mock.calls.some((call) => call.arguments[0] === pings[0].result), "the heartbeat timer is cleared")
 })
 
-test("downstream disconnect aborts and cancels the upstream body", { timeout: 2500 }, async (t) => {
+test("downstream disconnect aborts and cancels the upstream body", { timeout: 5000 }, async (t) => {
   let upstreamSignal
   let resolveCancelled
   const cancelled = new Promise((resolve) => { resolveCancelled = resolve })
@@ -858,7 +862,7 @@ test("downstream disconnect aborts and cancels the upstream body", { timeout: 25
   const f = await fixture(t, (call) => {
     upstreamSignal = call.signal
     return streamResponse(event("ping"), { keepOpen: true, onCancel: resolveCancelled })
-  }, { config: { requestTimeoutMs: 2000 }, logger: linesTo(lines) })
+  }, { config: { requestTimeoutMs: silentUpstreamMs }, logger: linesTo(lines) })
   const controller = new AbortController()
   const response = await f.request({ stream: true }, undefined, { signal: controller.signal })
   const reader = response.body.getReader()
@@ -1022,7 +1026,7 @@ for (const [name, status, headers, minimumMs] of [
   })
 }
 
-test("inference permits are held until response consumption rather than just headers", { timeout: 2500 }, async (t) => {
+test("inference permits are held until response consumption rather than just headers", { timeout: 5000 }, async (t) => {
   const bodies = []
   let resolveSecond
   const secondStarted = new Promise((resolve) => { resolveSecond = resolve })
@@ -1034,7 +1038,7 @@ test("inference permits are held until response consumption rather than just hea
     bodies.push(controller)
     if (bodies.length === 2) resolveSecond()
     return response
-  }, { config: { maxConcurrentRequests: 1, maxQueuedRequests: 1 } })
+  }, { config: { maxConcurrentRequests: 1, maxQueuedRequests: 1, requestTimeoutMs: silentUpstreamMs } })
   const first = await f.request({ stream: true })
   const pendingSecond = f.request({ stream: true })
   await new Promise((resolve) => setTimeout(resolve, 20))
@@ -1916,7 +1920,7 @@ test("an error raised before /responses answers neither pauses hosted search nor
     // For Claude's Retry-After of 1.5 s, the gate tells the hosted request "retry-after: 2": 1.501 s later
     // the gate is open again, while a pause taken from that header would still last.
     ["the gate's cooldown after a Claude 429", 429, { queueTimeoutMs: 1000 }, 1501],
-    ["a full admission queue", 503, { maxConcurrentRequests: 1, maxQueuedRequests: 0 }, 0],
+    ["a full admission queue", 503, { maxConcurrentRequests: 1, maxQueuedRequests: 0, requestTimeoutMs: silentUpstreamMs }, 0],
   ]) {
     const paths = []
     const rounds = []
@@ -2117,7 +2121,7 @@ test("a hosted search still waiting for admission at the search deadline falls b
     // A plain streaming answer that holds the only admission slot until the test ends it.
     return new Response(new ReadableStream({ start(controller) { held = controller } }), { headers: { "content-type": "text/event-stream" } })
   }, {
-    ...withLuna, config: { maxConcurrentRequests: 1, queueTimeoutMs: 5000, searchTimeoutMs: 100 },
+    ...withLuna, config: { maxConcurrentRequests: 1, queueTimeoutMs: 5000, searchTimeoutMs: 100, requestTimeoutMs: silentUpstreamMs },
     searchProvider: async () => [providerResult], logger: warningsTo(warnings),
   })
   const plain = await f.request({ stream: true })

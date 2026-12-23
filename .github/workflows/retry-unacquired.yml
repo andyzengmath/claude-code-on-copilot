@@ -1,0 +1,119 @@
+name: Retry jobs that never got a runner
+
+# GitHub cancels a job that no hosted runner picks up within about 15 minutes, as happens to
+# macOS jobs while GitHub is short of hosted Macs. When that is all that failed in a run's first
+# attempt, this re-runs the run's failed jobs, up to three times. A run with any other failure is
+# left alone, so failing or flaky tests are never retried.
+on:
+  workflow_run:
+    workflows: [Proxy tests, Release]
+    types: [completed]
+
+permissions:
+  # To re-run the jobs, and to read the annotations that say why GitHub cancelled them.
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    # GitHub starts no workflow for an event that this job's token causes, so the end of a re-run
+    # may not start this workflow again: one job waits for each attempt and decides the next.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    # Three waits of up to 30 minutes each.
+    timeout-minutes: 100
+    steps:
+      - name: Re-run the failed jobs while no runner picked them up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          # Prints "unacquired" if every failed job of attempt $1 is one GitHub never started,
+          # "none" if no job failed, and "other" otherwise.
+          cause() {
+            local failed id conclusion steps name notes
+            failed="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$1/jobs?per_page=100" --jq '
+              .jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out")
+              | "\(.id) \(.conclusion) \(.steps | length) \(.name)"')"
+            if [ -z "$failed" ]; then
+              echo none
+              return
+            fi
+            while read -r id conclusion steps name; do
+              # A job GitHub never started is cancelled, has no steps, and carries this annotation.
+              notes="$(gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message')"
+              if [ "$conclusion" != cancelled ] || [ "$steps" != 0 ] || [[ "$notes" != *"was not acquired by Runner"* ]]; then
+                echo "Attempt $1: \"$name\" failed while running ($conclusion)." >&2
+                echo other
+                return
+              fi
+              echo "Attempt $1: no runner picked up \"$name\"." >&2
+            done <<< "$failed"
+            echo unacquired
+          }
+          # Prints "newest" if the run is still its workflow's newest for its branch and event,
+          # "older" if not, and "unknown" if that can't be read. Re-running an older pull request
+          # run would put it in the pull request's concurrency group, which cancels the run for the
+          # newer head.
+          standing() {
+            local latest
+            latest="$(gh api -X GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
+              -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')" || {
+              echo unknown
+              return
+            }
+            if [ "$latest" = "$RUN_ID" ]; then echo newest; else echo older; fi
+          }
+          attempt=1
+          verdict="$(cause "$attempt")"
+          while [ "$verdict" = unacquired ] && [ "$attempt" -lt 4 ]; do
+            case "$(standing)" in
+              newest) ;;
+              older)
+                echo "A newer run of this workflow exists for $BRANCH, so run $RUN_ID isn't re-run."
+                exit 0 ;;
+              *)
+                echo "::warning::Couldn't check that run $RUN_ID is still the newest for $BRANCH, so it isn't re-run."
+                exit 0 ;;
+            esac
+            if ! gh run rerun "$RUN_ID" --failed; then
+              echo "::warning::Couldn't re-run run $RUN_ID; someone may have re-run it already."
+              exit 0
+            fi
+            attempt=$((attempt + 1))
+            echo "Started attempt $attempt of run $RUN_ID."
+            # A job that gets a runner ends within its 20-minute timeout, and one that doesn't is
+            # cancelled after about 15 minutes.
+            status=""
+            current=""
+            for _ in $(seq 30); do
+              sleep 60
+              state="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"')" || continue
+              read -r current status <<< "$state"
+              if [ "$current" -gt "$attempt" ] 2>/dev/null; then
+                echo "Someone else re-ran run $RUN_ID; leaving it to them."
+                exit 0
+              fi
+              if [ "$current" = "$attempt" ] && [ "$status" = waiting ]; then
+                # Only a release's publish job waits, for the npm deployment's approval, and it
+                # starts only once the tests have passed.
+                echo "Attempt $attempt of run $RUN_ID passed its tests and waits for a deployment approval."
+                exit 0
+              fi
+              if [ "$current" = "$attempt" ] && [ "$status" = completed ]; then
+                break
+              fi
+            done
+            if [ "$current" != "$attempt" ] || [ "$status" != completed ]; then
+              echo "Attempt $attempt of run $RUN_ID hasn't finished after 30 minutes; not waiting longer."
+              exit 0
+            fi
+            verdict="$(cause "$attempt")"
+          done
+          echo "Run $RUN_ID after attempt $attempt: $verdict."
