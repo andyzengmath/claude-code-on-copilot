@@ -28,6 +28,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
         run: |
           set -euo pipefail
           shopt -s inherit_errexit
@@ -54,23 +57,45 @@ jobs:
             done <<< "$failed"
             echo unacquired
           }
+          # Whether the run is still its workflow's newest for its branch and event. Re-running an
+          # older pull request run would put it in the pull request's concurrency group, which
+          # cancels the run for the newer head.
+          newest() {
+            local latest
+            latest="$(gh api -X GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
+              -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')"
+            [ "$latest" = "$RUN_ID" ]
+          }
           attempt=1
           verdict="$(cause "$attempt")"
           while [ "$verdict" = unacquired ] && [ "$attempt" -lt 4 ]; do
-            gh run rerun "$RUN_ID" --failed
+            if ! newest; then
+              echo "A newer run of this workflow exists for $BRANCH, so run $RUN_ID isn't re-run."
+              exit 0
+            fi
+            if ! gh run rerun "$RUN_ID" --failed; then
+              echo "Couldn't re-run run $RUN_ID; someone may have re-run it already."
+              exit 0
+            fi
             attempt=$((attempt + 1))
             echo "Started attempt $attempt of run $RUN_ID."
             # A job that gets a runner ends within its 20-minute timeout, and one that doesn't is
             # cancelled after about 15 minutes.
-            state=""
+            status=""
+            current=""
             for _ in $(seq 30); do
               sleep 60
-              state="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"')"
-              if [ "$state" = "$attempt completed" ]; then
+              state="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"')" || continue
+              read -r current status <<< "$state"
+              if [ "$current" -gt "$attempt" ]; then
+                echo "Someone else re-ran run $RUN_ID; leaving it to them."
+                exit 0
+              fi
+              if [ "$current" = "$attempt" ] && [ "$status" = completed ]; then
                 break
               fi
             done
-            if [ "$state" != "$attempt completed" ]; then
+            if [ "$current" != "$attempt" ] || [ "$status" != completed ]; then
               echo "Attempt $attempt of run $RUN_ID hasn't finished after 30 minutes; not waiting longer."
               exit 0
             fi
