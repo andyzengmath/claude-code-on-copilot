@@ -57,24 +57,33 @@ jobs:
             done <<< "$failed"
             echo unacquired
           }
-          # Whether the run is still its workflow's newest for its branch and event. Re-running an
-          # older pull request run would put it in the pull request's concurrency group, which
-          # cancels the run for the newer head.
-          newest() {
+          # Prints "newest" if the run is still its workflow's newest for its branch and event,
+          # "older" if not, and "unknown" if that can't be read. Re-running an older pull request
+          # run would put it in the pull request's concurrency group, which cancels the run for the
+          # newer head.
+          standing() {
             local latest
             latest="$(gh api -X GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
-              -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')"
-            [ "$latest" = "$RUN_ID" ]
+              -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')" || {
+              echo unknown
+              return
+            }
+            if [ "$latest" = "$RUN_ID" ]; then echo newest; else echo older; fi
           }
           attempt=1
           verdict="$(cause "$attempt")"
           while [ "$verdict" = unacquired ] && [ "$attempt" -lt 4 ]; do
-            if ! newest; then
-              echo "A newer run of this workflow exists for $BRANCH, so run $RUN_ID isn't re-run."
-              exit 0
-            fi
+            case "$(standing)" in
+              newest) ;;
+              older)
+                echo "A newer run of this workflow exists for $BRANCH, so run $RUN_ID isn't re-run."
+                exit 0 ;;
+              *)
+                echo "::warning::Couldn't check that run $RUN_ID is still the newest for $BRANCH, so it isn't re-run."
+                exit 0 ;;
+            esac
             if ! gh run rerun "$RUN_ID" --failed; then
-              echo "Couldn't re-run run $RUN_ID; someone may have re-run it already."
+              echo "::warning::Couldn't re-run run $RUN_ID; someone may have re-run it already."
               exit 0
             fi
             attempt=$((attempt + 1))
@@ -87,8 +96,14 @@ jobs:
               sleep 60
               state="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"')" || continue
               read -r current status <<< "$state"
-              if [ "$current" -gt "$attempt" ]; then
+              if [ "$current" -gt "$attempt" ] 2>/dev/null; then
                 echo "Someone else re-ran run $RUN_ID; leaving it to them."
+                exit 0
+              fi
+              if [ "$current" = "$attempt" ] && [ "$status" = waiting ]; then
+                # Only a release's publish job waits, for the npm deployment's approval, and it
+                # starts only once the tests have passed.
+                echo "Attempt $attempt of run $RUN_ID passed its tests and waits for a deployment approval."
                 exit 0
               fi
               if [ "$current" = "$attempt" ] && [ "$status" = completed ]; then
