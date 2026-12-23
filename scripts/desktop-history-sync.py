@@ -292,6 +292,10 @@ def load_state(directory, pair):
             or ("mode_changes" in pending
                 and (pending.get("mode") != "default"
                      or pending["mode_changes"] != ["right" if pending["side"] == "left" else "left"]))
+            # The staged file's and its folder's inode numbers, which older versions didn't write either.
+            or ("staged_inode" in pending) != ("folder_inode" in pending)
+            or any(key in pending and (type(pending[key]) is not int or pending[key] < 0)
+                   for key in ("staged_inode", "folder_inode"))
         ):
             raise ValueError("Invalid pending metadata publication")
     modes, changes = state.get("modes", {}), state.get("mode_changes", {})
@@ -340,6 +344,16 @@ def adopt_copied_mode(state, name, pending):
             state.setdefault("mode_changes", {})[name] = list(pending["mode_changes"])
         else:
             state.setdefault("mode_changes", {}).pop(name, None)
+
+
+def published_identity(root, name):
+    """The inode numbers of a record and of its folder, to compare with a staged copy's."""
+    # Inode numbers only, not device numbers: macOS assigns those at mount, so they can change
+    # across the reboot that often follows an interrupted run, and both files sit in that one folder.
+    try:
+        return [(root / name).lstat().st_ino, root.lstat().st_ino]
+    except OSError:
+        return None
 
 
 def sync_history(config, dry_run=False, resolve=None):
@@ -406,12 +420,16 @@ def sync_history(config, dry_run=False, resolve=None):
                     if first_copy:
                         # Restoring the destination's folder from a backup removes the staged file
                         # too, so the copy's mode becomes the baseline only while the destination
-                        # still shows the copy as published. Otherwise the sync can't tell what
-                        # happened, and holds both sides until they agree.
+                        # still shows the copy as published: its metadata and mode, in the file the
+                        # staged one became, in the same folder. Otherwise, as for a copy recorded
+                        # without those inodes by an older version, the sync can't tell what
+                        # happened, and holds both sides until they agree, which they may already do.
                         published = (lrecords if pending["side"] == "left" else rrecords).get(name)
+                        identity = [pending.get("staged_inode"), pending.get("folder_inode")]
                         if ("mode" in pending and published
                                 and not changed_since(published, pending["fingerprint"])
-                                and approval_mode(published[0]) == pending["mode"]):
+                                and approval_mode(published[0]) == pending["mode"]
+                                and published_identity(root, name) == identity):
                             adopt_copied_mode(state, name, pending)
                         else:
                             state.setdefault("mode_changes", {})[name] = ["left", "right"]
@@ -532,6 +550,11 @@ def sync_history(config, dry_run=False, resolve=None):
                 observed["pending"] = pending
                 try:
                     atomic_write(staging, encode(merged))
+                    if not target:
+                        # Renaming keeps the staged file's inode, so recovery can tell the published
+                        # record from one restored there, and this folder from a replaced one.
+                        pending["staged_inode"] = staging.lstat().st_ino
+                        pending["folder_inode"] = target_dir.lstat().st_ino
                     atomic_write(directory / "state.json", encode(state))
                 except BaseException:
                     with contextlib.suppress(OSError, ValueError, TypeError):
