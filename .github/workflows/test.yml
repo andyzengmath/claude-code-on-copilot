@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the pull request's older run, whose macOS job would
+# otherwise wait for one of GitHub's scarce hosted Macs. Other runs each get their own group.
+concurrency:
+  group: proxy-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     # A hung test must not hold a runner for GitHub's default of six hours.
