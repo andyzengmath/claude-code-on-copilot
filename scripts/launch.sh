@@ -195,17 +195,24 @@ docker_recreate_command() {
     if [ -n "${COPILOT_SIGN_IN_COMMAND:-}" ]; then
         printf '               COPILOT_SIGN_IN_COMMAND=%q \\\n' "$COPILOT_SIGN_IN_COMMAND" >&2
     fi
+    # A second proxy in Docker needs a Compose project of its own: under the
+    # first one's, this would recreate the first proxy's container.
+    if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
+        printf '               COMPOSE_PROJECT_NAME=%q \\\n' "$COMPOSE_PROJECT_NAME" >&2
+    fi
     printf '               docker compose -f %q up -d --build --force-recreate --no-deps proxy\n' "$PROJECT_DIR/docker-compose.yml" >&2
 }
 
 # The proxy proved that it doesn't read the sign-in that COPILOT_AUTH_FILE
 # holds. Compose mounts the auth file by itself, so a running container keeps
 # reading the file that a new sign-in replaced until it restarts. Restart this
-# project's container if it is the proxy on this port and mounts this file;
-# leave any other proxy as it is.
+# project's container if it is the proxy on this port and mounts this file.
+# Otherwise, or if that doesn't help, stop with the steps to fix it, rather
+# than start Claude Code with another account; any other proxy stays as it is.
 use_current_sign_in() {
-    local id="" mounted
-    echo "The proxy on port $PORT doesn't read the sign-in in $(shown "$COPILOT_AUTH_FILE"); checking whether it is this project's Docker container..."
+    local id="" mounted file stale
+    file="$(shown "$COPILOT_AUTH_FILE")"
+    echo "The proxy on port $PORT doesn't read the sign-in in $file; checking whether it is this project's Docker container..."
     if command -v docker > /dev/null 2>&1; then
         id="$(cd "$PROJECT_DIR" && docker compose ps -q proxy 2>/dev/null | head -n 1)" || id=""
     fi
@@ -220,28 +227,40 @@ use_current_sign_in() {
         const same = (file) => process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file);
         if (!source || same(source) !== same(process.argv[2])) process.stdout.write(source || "no auth file");
     ' "$PORT" "$COPILOT_AUTH_FILE" 2>/dev/null)"; then
-        echo "Warning: no container of this project serves port $PORT, so the launcher leaves that proxy as it is, and Claude Code gets the sign-in it reads. To use the one in $(shown "$COPILOT_AUTH_FILE"), restart that proxy with COPILOT_AUTH_FILE set to it." >&2
-        return 0
+        echo "✗ The proxy on port $PORT reads another sign-in, and it isn't this project's Docker container, so the launcher leaves it as it is." >&2
+        echo "  Restart or recreate that proxy with COPILOT_AUTH_FILE set to $file, or set COPILOT_AUTH_FILE to the file it reads; then run the launcher again." >&2
+        exit 1
     fi
     if [ -n "$mounted" ]; then
-        echo "Warning: this project's Docker proxy reads $mounted, so restarting it wouldn't help. To use $(shown "$COPILOT_AUTH_FILE"), recreate it:" >&2
+        echo "✗ This project's Docker proxy reads $mounted, so restarting it wouldn't help." >&2
+        echo "  Run the launcher again with COPILOT_AUTH_FILE set to that file, or recreate the proxy with $file first:" >&2
         docker_recreate_command
-        return 0
+        exit 1
     fi
     check_sign_in
     echo "It is, and it still reads the auth file from before a new sign-in replaced it; restarting it..."
     if (cd "$PROJECT_DIR" && docker compose restart proxy) && wait_ready; then
-        if [ "$PROXY_AUTH" = other ]; then
-            echo "Warning: after its restart, the Docker proxy still doesn't read the sign-in in $(shown "$COPILOT_AUTH_FILE"). See: docker compose logs proxy" >&2
-        else
-            echo "✓ Docker proxy restarted"
-        fi
+        stale="✗ After its restart, the Docker proxy still doesn't read the sign-in in $file. See: docker compose logs proxy, in $(shown "$PROJECT_DIR")"
     elif healthy "$BASE_URL"; then
-        echo "Warning: the Docker proxy could not be restarted, so it still reads the old sign-in." >&2
+        stale="✗ The Docker proxy could not be restarted, so it still reads the auth file from before a new sign-in replaced it."
     else
         echo "✗ The Docker proxy did not become ready after its restart. See: docker compose logs proxy, in $(shown "$PROJECT_DIR")" >&2
         exit 1
     fi
+    # It proved another sign-in, so only proof of this one will do now.
+    if [ "$PROXY_AUTH" = same ]; then
+        echo "✓ The Docker proxy reads the current sign-in"
+        return 0
+    fi
+    if [ "$PROXY_AUTH" = other ]; then
+        echo "$stale" >&2
+        echo "  Recreate it, then run the launcher again:" >&2
+    else
+        echo "✗ The launcher can't confirm that the Docker proxy now reads the sign-in in $file: it can't read that file, or the proxy doesn't say which sign-in it reads." >&2
+        echo "  Check that you can read that file, or recreate the proxy, then run the launcher again:" >&2
+    fi
+    docker_recreate_command
+    exit 1
 }
 
 # Detect an occupied port even when HTTP health is broken, old, or not HTTP at all.
@@ -329,6 +348,9 @@ else
             if (cd "$PROJECT_DIR" && docker compose up -d --build --no-deps proxy); then
                 if wait_ready; then
                     DOCKER_READY=true
+                    # As with a proxy it reuses: the one that answers can read another
+                    # sign-in, such as a proxy that took the port first.
+                    if [ "$PROXY_AUTH" = other ]; then use_current_sign_in; fi
                     echo "✓ Proxy running in Docker"
                 else
                     echo "✗ Docker proxy did not become ready within 30 seconds." >&2
@@ -353,38 +375,52 @@ else
             LOG_DIR="$(cygpath -u "$LOCALAPPDATA")/claude-code-on-copilot"
             LOG_SETTING=LOCALAPPDATA
         else
+            # Without HOME either, as in some services, the temporary file below takes over.
             case "${XDG_STATE_HOME:-}" in
                 /*) LOG_DIR="$XDG_STATE_HOME/claude-code-on-copilot" ;;
-                *) LOG_DIR="$HOME/.local/state/claude-code-on-copilot" ;;
+                *) LOG_DIR="${HOME:+$HOME/.local/state/claude-code-on-copilot}" ;;
             esac
             LOG_SETTING=XDG_STATE_HOME
         fi
         # One file per port: proxies on other ports can run at the same time.
         PROXY_LOG="$LOG_DIR/proxy-$PORT.log"
         # Keep one earlier log: a proxy that starts after the file passed 10 MiB begins a new one.
-        if [ -f "$PROXY_LOG" ] && [ "$(wc -c < "$PROXY_LOG")" -gt 10485760 ]; then mv -f "$PROXY_LOG" "$PROXY_LOG.1" 2>/dev/null || true; fi
+        if [ -n "$LOG_DIR" ] && [ -f "$PROXY_LOG" ] && [ "$(wc -c < "$PROXY_LOG")" -gt 10485760 ]; then mv -f "$PROXY_LOG" "$PROXY_LOG.1" 2>/dev/null || true; fi
         # Private: the log names the models used and, with COPILOT_LOG_SEARCH_QUERIES=1, the searches.
-        if (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG") 2>/dev/null; then
+        if [ -n "$LOG_DIR" ] && (umask 077 && mkdir -p "$LOG_DIR" && : >> "$PROXY_LOG") 2>/dev/null; then
             # The umask covers only a new folder or file. Git Bash keeps Windows' permissions.
             [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] || chmod go-rwx "$LOG_DIR" "$PROXY_LOG" 2>/dev/null || true
         else
             # The file only keeps the proxy's lines out of Claude Code's screen, so it is no reason to stop.
+            if [ -n "$LOG_DIR" ]; then LOG_PROBLEM="cannot write to $(shown "$LOG_DIR")"; else LOG_PROBLEM="HOME is not set"; fi
             if ! PROXY_LOG="$(mktemp "${TMPDIR:-/tmp}/claude-code-on-copilot-proxy-$PORT.XXXXXX")"; then
-                echo "✗ Cannot create the proxy's log file in $(shown "$LOG_DIR") or ${TMPDIR:-/tmp}." >&2
+                echo "✗ Cannot create the proxy's log file in ${TMPDIR:-/tmp}, and $LOG_PROBLEM." >&2
                 exit 1
             fi
-            echo "Warning: cannot write to $(shown "$LOG_DIR"), so the proxy logs to $(shown "$PROXY_LOG"); set $LOG_SETTING to choose another folder." >&2
+            echo "Warning: $LOG_PROBLEM, so the proxy logs to $(shown "$PROXY_LOG"); set $LOG_SETTING to choose another folder." >&2
         fi
         LOG_SHOWN="$(shown "$PROXY_LOG")"
         LOG_START="$(wc -c < "$PROXY_LOG")"
         echo "Starting proxy with Node.js..."
+        # Other sessions may use this proxy, so it runs in a process group of its
+        # own, which the SIGHUP that closing this terminal sends to the launcher's
+        # job, and Ctrl+C or Ctrl+Z there, don't reach. nohup wouldn't do: Node.js
+        # resets an ignored SIGHUP at startup. $! is still node's PID.
+        set -m
         node "$SCRIPT_DIR/proxy.mjs" < /dev/null >> "$PROXY_LOG" 2>&1 &
         PROXY_PID=$!
+        set +m
         if ! wait_ready; then
             echo "✗ Proxy failed to start or did not become ready within 30 seconds." >&2
             # What the proxy logged during this attempt says why.
             tail -c "+$((LOG_START + 1))" "$PROXY_LOG" | tail -n 20 >&2 || true
             echo "  Its log: $LOG_SHOWN" >&2
+            exit 1
+        fi
+        # The proxy it started answers with another sign-in, for example because the
+        # auth file changed while it started: stop it rather than use another account.
+        if [ "$PROXY_AUTH" = other ]; then
+            echo "✗ The proxy that the launcher started on port $PORT doesn't read the sign-in in $(shown "$COPILOT_AUTH_FILE"), so the launcher stops it rather than start Claude Code with another account. Run the launcher again." >&2
             exit 1
         fi
         # Startup warnings, such as a misspelled setting, are for the user, not only for the log.

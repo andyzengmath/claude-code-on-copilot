@@ -5,16 +5,7 @@ import { createHash } from "node:crypto"
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-
-function packageVersion() {
-  try {
-    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
-    if (typeof version === "string" && /^[0-9A-Za-z.+-]{1,64}$/.test(version)) return version
-  } catch {
-    // A Docker image built without package.json still runs.
-  }
-  return "unknown"
-}
+import { packageVersion } from "./package-version.mjs"
 
 // A clone, the npm package and the Docker image hold the same runtime scripts:
 // tests are left out, and Windows line endings don't count. Other entries,
@@ -36,6 +27,6 @@ function scriptsHash() {
   }
 }
 
-export const VERSION = packageVersion()
+export const VERSION = packageVersion() ?? "unknown"
 export const BUILD = scriptsHash()
 export const USER_AGENT = `claude-code-copilot-provider/${VERSION}`

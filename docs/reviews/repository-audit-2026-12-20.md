@@ -50,7 +50,7 @@ The audit ran ql-deep-review at its CRITICAL tier, as in the [first review](host
 | Connection renewal | I-17 renewal untested through the proxy; I-18 renewal skipped silently with a proxy agent; I-22 GitHub search timeouts didn't renew. #14's follow-ups fixed I-19 and I-20, and #14 itself I-21. | #25 |
 | Security and release | I-23 borrowed OAuth app not disclosed; I-24 `npx github:` runs the tip of `main`; I-27 releases from a working tree; I-26 credential files trusted whoever owns them; I-28 base image not pinned | #26; #32 pins the README's commands to the release tag |
 | Logs and versions | I-14 failure logs without cause or request ID; I-15 stale proxies reused silently; I-16 misspelled settings ignored | #27 |
-| CLI, npx and docs | I-7 wrong command names under npx; I-8 npx's prompt captured into the key; I-9 no way to switch accounts; I-10 untested CLI behavior; I-11 Git not listed; I-12 `/setup-copilot` unloadable; I-13 wrong container name; I-25 `bash.exe` from the current folder | #28 |
+| CLI, npx and docs | I-7 wrong command names under npx; I-8 npx's prompt captured into the key; I-9 no way to switch accounts; I-10 untested CLI behavior; I-11 Git not listed; I-12 `/setup-copilot` unloadable; I-13 wrong container name; I-25 `bash.exe` from the current folder | #28; #35 extends I-25 to npx's `PATH` |
 | Launcher | I-2 proxy output in Claude Code's screen; I-3 wrong PID in the Windows stop hint | #30 |
 | Test speed | I-6 two long sequential test files on Windows | #31 |
 
@@ -85,3 +85,29 @@ The audit ran ql-deep-review at its CRITICAL tier, as in the [first review](host
 - **Env proxy agent:** it is not rebuilt after a timeout, since its settings are private. The proxy says so once and suggests a restart.
 - **Import cycle:** `models.mjs` and `upstream.mjs` import each other. It is safe because they use each other only inside functions.
 - **History sync's `effort`:** it still syncs between Desktop modes. Whether it should stay per mode, like the model, needs a check on a Mac.
+
+## After the release: the review of 1.1.0
+
+Two reviewers that hadn't worked on the release reviewed all of 1.1.0 (`a4ebbb2..v1.1.0`) with the code-review skill: one briefed with the requesting-code-review template, and Microsoft 365 Copilot's Code agent (GPT-6.3 Astra, effort xhigh). The main reviewer confirmed each of their 18 findings against the code, and #33 to #35 addressed them. Each fix PR was reviewed again with the code-review skill before its merge. Microsoft 365 Copilot then re-checked those fixes in its review task: 9 of its 12 findings were fixed and 3 only partly, with gaps in both of its blocking findings and four new smaller ones. #37 and #38 closed them. A further check confirmed those fixes, and found that #37 committed a first copy's approval baseline before the copy was published, plus five smaller issues; #39 and #40 fixed them. The check after that found more recovery paths in which a failed or restored first copy could still raise a mode. #41 fixed every reported case with one rule: when the sync can't confirm what happened to a first copy, it changes no approval mode and holds both sides until they agree. The final check found three more paths, each needing several unlikely steps: a recovery run skipped while the destination is absent, a cleanup stopped right after removing the staged file, and a restored record that matches the copy. They are open in #42. 1.1.0's history sync raises modes in simpler versions of these cases. All of the rest was released in 1.1.1 (#36).
+
+- **Security (#35, #38, #40):**
+  - **npx and `PATH`.** npm put the current project's `node_modules/.bin`, and each parent's, first on the `PATH` that `launch` and `history-sync` passed on, so a project's own `claude`, `bash`, `node` or `docker` could run with the proxy key. I-25 had covered only a `bash.exe` in the current folder. The package now keeps those folders, empty entries and relative ones off the `PATH` of the programs it starts, and refuses a folder whose path contains the `PATH` separator.
+  - **Credentials.** #26's credential notices didn't start with "Warning", so #30's launcher, which shows only such lines, hid them. Docker Desktop's mounts, which show mode 777, raised false alarms on every start. A credential file replaced while the proxy ran wasn't checked again, and a token in the npx command could reach messages. Permissions are now restricted through the file that was read. A read-only filesystem stays silent only for Docker's two credential mounts.
+- **Sign-in mismatch (#35, #38):** the reviewers disagreed on it, and the maintainer decided. When the proxy proves it reads another sign-in and a restart can't fix that, the launcher now stops instead of starting Claude Code with another account. This applies to a proxy it reuses, one it starts, and one it restarts, which must then prove the current sign-in.
+- **History sync (#33, #37, #39, #41):** an interrupted approval-mode write could turn a session set back to Manual into Auto. Mode writes, and the mode a session's first copy carries, are now recorded before they are published; a first copy's mode becomes the baseline only once the copy is. A dry run counts conflicts as a real run does.
+- **Smaller (#34, #35, #38):**
+  - hosted-search pauses apply per sign-in;
+  - Docker reads an empty `WEBSEARCH_PROVIDER` as the proxy does;
+  - tests no longer use the developer's own settings;
+  - the release steps tag `origin/main`, and the release job installs an exact npm version when the one it has is too old;
+  - a second proxy for another account needs its own `COMPOSE_PROJECT_NAME` and key file;
+  - the launcher survives an unset `HOME`;
+  - Opus 5.6 and Sonnet 5.6 are documented.
+- **A launcher-started proxy survives its terminal closing (#35).** I-2's planned `nohup` wouldn't have helped, since Node resets an ignored SIGHUP; the launcher starts the proxy in its own process group instead.
+- **Accepted trade-offs:**
+  - **Credential files that other users can change** are restricted with a warning, not refused. On Ubuntu and Fedora the default umask makes older files group-writable by the user's own group. Restricting a file can't establish that its earlier contents were trustworthy; the README says to delete such a file unless you're sure of it.
+  - **npx's own `node`.** npx starts the package command with the first `node` on its `PATH`, which the package can't control; the README says how to run it in a folder you don't trust.
+  - **Mixed versions of the history sync.** A 1.1.0 copy, still installed, can carry pending entries in a way this version can't fully tell apart. Rerunning `--install` after an update removes the older copy.
+  - **The history sync's remaining recovery paths (#42).** Three multi-step cases of a failed or restored first copy can still raise an approval mode. 1.1.0 raises modes in simpler versions of them; they are left for a later release with their suggested fixes.
+  - **State from #37's unreleased code.** A first copy abandoned by #37, which committed its baseline early, isn't repaired. That code was on `main` for only a few hours and never released.
+  - **One state save per approval-mode write.** This rewrites the whole state for each mode change, which is slow only when hundreds change at once. Saving them in one batch would leave every unwritten session held after a crash.

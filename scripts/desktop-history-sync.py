@@ -286,6 +286,12 @@ def load_state(directory, pair):
             or not re.fullmatch(r"\.history-sync-[0-9a-f]{32}\.pending", pending["staging"])
             or not isinstance(pending.get("fingerprint"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", pending["fingerprint"])
+            # A first copy's approval mode and uncopied-mode marker, which older versions didn't write.
+            # The marker names the source, and comes only with the Manual a copy starts in instead.
+            or ("mode" in pending and (not isinstance(pending["mode"], str) or pending["mode"] not in MODES))
+            or ("mode_changes" in pending
+                and (pending.get("mode") != "default"
+                     or pending["mode_changes"] != ["right" if pending["side"] == "left" else "left"]))
         ):
             raise ValueError("Invalid pending metadata publication")
     modes, changes = state.get("modes", {}), state.get("mode_changes", {})
@@ -295,6 +301,13 @@ def load_state(directory, pair):
             or any(not RECORD_NAME.fullmatch(name) or sides not in (["left"], ["right"], ["left", "right"])
                    for name, sides in changes.items())):
         raise ValueError("Invalid approval-mode baseline in sync state")
+    mode_writes = state.get("pending_modes", {})
+    if (not isinstance(mode_writes, dict)
+            or any(not RECORD_NAME.fullmatch(name) or not isinstance(write, dict)
+                   or write.get("side") not in ("left", "right")
+                   or not isinstance(write.get("to"), str) or write["to"] not in MODES
+                   for name, write in mode_writes.items())):
+        raise ValueError("Invalid pending approval-mode write in sync state")
     return state
 
 
@@ -317,6 +330,16 @@ def approval_mode(record):
     # Desktop writes a string; anything else is left alone, like an unknown mode.
     mode = record.get("permissionMode")
     return mode if isinstance(mode, str) else None
+
+
+def adopt_copied_mode(state, name, pending):
+    """Make a published first copy's approval mode, and any uncopied-mode marker, the session's."""
+    if "mode" in pending:
+        state.setdefault("modes", {})[name] = pending["mode"]
+        if "mode_changes" in pending:
+            state.setdefault("mode_changes", {})[name] = list(pending["mode_changes"])
+        else:
+            state.setdefault("mode_changes", {}).pop(name, None)
 
 
 def sync_history(config, dry_run=False, resolve=None):
@@ -371,18 +394,44 @@ def sync_history(config, dry_run=False, resolve=None):
                 root = left if pending["side"] == "left" else right
                 staging = root / pending["staging"]
                 old = {key: value for key, value in old.items() if key != "pending"}
+                # A first copy, into a side the session was never seen on, publishes an approval
+                # mode too; an update keeps the destination's own.
+                first_copy = not old.get("seen_" + pending["side"])
                 try:
                     staged_stat = staging.lstat()
                 except FileNotFoundError:
-                    # Renaming consumes the staged file, proving publication occurred.
+                    # Renaming consumes the staged file, so publication most likely occurred.
                     old.update(left=pending["fingerprint"], right=pending["fingerprint"],
                                seen_left=True, seen_right=True)
+                    if first_copy:
+                        # Restoring the destination's folder from a backup removes the staged file
+                        # too, so the copy's mode becomes the baseline only while the destination
+                        # still shows the copy as published. Otherwise the sync can't tell what
+                        # happened, and holds both sides until they agree.
+                        published = (lrecords if pending["side"] == "left" else rrecords).get(name)
+                        if ("mode" in pending and published
+                                and not changed_since(published, pending["fingerprint"])
+                                and approval_mode(published[0]) == pending["mode"]):
+                            adopt_copied_mode(state, name, pending)
+                        else:
+                            state.setdefault("mode_changes", {})[name] = ["left", "right"]
+                            if name in (lpresent if pending["side"] == "left" else rpresent):
+                                # Its metadata is just as uncertain. The source then counts as changed,
+                                # so a destination that differs from the published copy, perhaps restored
+                                # with another title, is a conflict with backups, while one that still
+                                # matches it takes the source's later edits.
+                                old.pop("right" if pending["side"] == "left" else "left")
                 else:
                     if not stat.S_ISREG(staged_stat.st_mode):
                         raise ValueError("Unsafe staged metadata file")
                     if not writable[pending["side"]]:
                         result["deferred"] += 1
                         continue
+                    if first_copy and name in (lpresent if pending["side"] == "left" else rpresent):
+                        # The copy was never published, yet a record appeared there, for example
+                        # restored from a backup. With no mode both sides ever agreed on, both wait
+                        # until they agree; this is saved before the staged file is removed.
+                        state.setdefault("mode_changes", {})[name] = ["left", "right"]
                     if not dry_run:
                         state["sessions"][name] = old
                         atomic_write(directory / "state.json", encode(state))
@@ -414,9 +463,11 @@ def sync_history(config, dry_run=False, resolve=None):
             chosen = resolutions.get(name)
             if lrecord and rrecord and not chosen and (not old or (lchanged and rchanged)):
                 result["conflicts"] += 1
-                if not dry_run and old.get("conflict") != [lh, rh]:
-                    backup(directory, name, "left-conflict", lrecord[3])
-                    backup(directory, name, "right-conflict", rrecord[3])
+                if old.get("conflict") != [lh, rh]:
+                    if not dry_run:
+                        backup(directory, name, "left-conflict", lrecord[3])
+                        backup(directory, name, "right-conflict", rrecord[3])
+                    # Also in a dry run, so that its mode pass leaves the session alone, as a real run's does.
                     state["sessions"][name] = {**observed, "conflict": [lh, rh]}
                 continue
             source_side = chosen or ("left" if lchanged and lrecord else "right")
@@ -464,6 +515,15 @@ def sync_history(config, dry_run=False, resolve=None):
                     "staging": ".history-sync-" + uuid.uuid4().hex + ".pending",
                     "fingerprint": source[2],
                 }
+                if not target:
+                    # A new copy also publishes the approval mode it starts in. That becomes the
+                    # baseline only once the copy is published, in this run or when recovery finds the
+                    # staged file consumed, so that a failed rename leaves no false baseline behind.
+                    pending["mode"] = merged["permissionMode"]
+                    if mode != merged["permissionMode"]:
+                        # bypassPermissions or an unknown mode isn't carried, so its side counts
+                        # as changed, as the mode pass would record.
+                        pending["mode_changes"] = [source_side]
                 staging = target_dir / pending["staging"]
                 observed["pending"] = pending
                 try:
@@ -478,6 +538,7 @@ def sync_history(config, dry_run=False, resolve=None):
                     raise
                 os.replace(staging, target_dir / name)
                 sync_directory(target_dir)
+                adopt_copied_mode(state, name, pending)
             touched[name] = target_side
             result[operation] += 1
             state["sessions"][name] = {
@@ -511,8 +572,13 @@ def sync_modes(state, snapshots, touched, roots, writable, directory, result, dr
     modes = state.setdefault("modes", {})
     # The sides whose mode changed since both sides last agreed, kept until they agree again.
     changes = state.setdefault("mode_changes", {})
+    # A mode write is recorded here before it is made, so that if the run stops before saving
+    # the state, the next run can tell that write from a change the user has made since.
+    mode_writes = state.setdefault("pending_modes", {})
     for name, row in state["sessions"].items():
         if row.get("excluded"):
+            # Nothing is synchronized for it again, so its entry would never be cleared.
+            mode_writes.pop(name, None)
             continue
         # Only records the snapshot accepted, read again if this run's metadata pass wrote them.
         records, raws = {}, {}
@@ -526,6 +592,22 @@ def sync_modes(state, snapshots, touched, roots, writable, directory, result, dr
         if len(records) != 2 or not all(isinstance(record, dict) for record in records.values()):
             continue
         current = {side: approval_mode(record) for side, record in records.items()}
+        write = mode_writes.pop(name, None)
+        # A 1.1.0 copy that ran since kept the entry without reading it, and may have recorded
+        # later changes, so the entry counts only while mode_changes still holds just the side
+        # whose mode it copies.
+        if write and changes.get(name) != ["left" if write["side"] == "right" else "right"]:
+            write = None
+        if write and current[write["side"]] == write["to"]:
+            # The write was made, so both sides last agreed on its mode.
+            modes[name] = write["to"]
+            changes.pop(name, None)
+        elif write:
+            # The write wasn't made, or the user has changed that side since, perhaps back to the
+            # mode it had: the two look alike. Either way both sides have changed, so neither is
+            # written until they agree. That holds even a write that would lower permissions,
+            # since making it now could override a mode the user chose.
+            changes[name] = ["left", "right"]
         if current["left"] == current["right"] and current["left"] in MODES:
             modes[name] = current["left"]
             changes.pop(name, None)
@@ -548,7 +630,10 @@ def sync_modes(state, snapshots, touched, roots, writable, directory, result, dr
             continue
         if not dry_run:
             backup(directory, name, target, raws[target])
+            mode_writes[name] = {"side": target, "to": current[source]}
+            atomic_write(directory / "state.json", encode(state))
             atomic_write(roots[target] / name, encode({**records[target], "permissionMode": current[source]}))
+            del mode_writes[name]
             modes[name] = current[source]
             changes.pop(name, None)
         # A session whose metadata this run also wrote is counted once.

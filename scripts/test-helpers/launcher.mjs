@@ -110,6 +110,8 @@ if (process.env.TEST_PROXY_EXIT) {
   process.exit(1);
 }
 if (process.env.TEST_PROXY_PID_FILE) writeFileSync(process.env.TEST_PROXY_PID_FILE, String(process.pid));
+// A proxy that reads another sign-in than the launcher's, as one that took the port first could.
+if (process.env.TEST_PROXY_AUTH_FILE) process.env.COPILOT_AUTH_FILE = process.env.TEST_PROXY_AUTH_FILE;
 const control = net.createServer(socket => {
   socket.once("data", data => {
     if (data.toString() === process.env.TEST_CONTROL_TOKEN) {
@@ -126,10 +128,11 @@ control.unref();
   return { env, directory }
 }
 
-// `cli`: run the launcher through the package command, as npx does.
-export async function launch(t, env, args = [], { trace = false, cli = false } = {}) {
+// `cli`: run the launcher through the package command, as npx does, in `cwd`.
+// `detached`: in a process group of its own, as a shell runs a job (not on Windows).
+export async function launch(t, env, args = [], { trace = false, cli = false, cwd = root, detached = false } = {}) {
   const [file, ...prefix] = cli ? [process.execPath, cliFile, "launch"] : [bash, ...(trace ? ["-x"] : []), "scripts/launch.sh"]
-  const child = spawn(file, [...prefix, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] })
+  const child = spawn(file, [...prefix, ...args], { cwd, env, detached, stdio: ["ignore", "pipe", "pipe"] })
   let stdout = ""
   let stderr = ""
   child.stdout.on("data", (chunk) => { stdout += chunk })
@@ -148,6 +151,6 @@ export async function launch(t, env, args = [], { trace = false, cli = false } =
       child.once("exit", resolve)
     })
     // `closed`: when the launcher's output ends, which a process it leaves running can delay.
-    return { code, stdout, stderr, closed }
+    return { code, stdout, stderr, closed, pid: child.pid }
   } finally { clearTimeout(timer) }
 }

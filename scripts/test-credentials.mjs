@@ -1,9 +1,11 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import fsPromises, { readFile, writeFile, readdir, rm, stat, chmod, mkdir } from "node:fs/promises"
+import childProcess from "node:child_process"
+import fsPromises, { readFile, writeFile, readdir, link, rename, rm, stat, chmod, mkdir } from "node:fs/promises"
 import { syncBuiltinESMExports } from "node:module"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { promisify } from "node:util"
 import { execFileAsync, credentialsUrl, TOKEN, OTHER_TOKEN, credentials, fixture } from "./test-helpers/credentials.mjs"
 
 async function windowsAcl(filePath) {
@@ -75,7 +77,128 @@ test("a credential file other users can change is restricted with a warning that
   assert.equal(await getProxyKey({ filePath, create: false }), "fixture-key")
   assert.equal((await stat(filePath)).mode & 0o777, 0o600)
   assert.equal(warn.mock.callCount(), 1)
-  assert.match(warn.mock.calls[0].arguments[0], /other users could have changed it/)
+  assert.match(warn.mock.calls[0].arguments[0], /^Warning: restricted .+; other users could have changed it\.$/)
+})
+
+// Another file can replace the one that was read before the check restricts it.
+test("a credential file is restricted through the handle it was read with, not a file that replaced it since", {
+  skip: process.platform === "win32" && "POSIX permissions only",
+}, async (t) => {
+  const { readAuthToken } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
+  await chmod(filePath, 0o644)
+  // Another name for the file that is read, which stays once it is replaced.
+  const read = join(dir, "read.json")
+  await link(filePath, read)
+  const replacement = join(dir, "replacement.json")
+  await writeFile(replacement, JSON.stringify({ access_token: OTHER_TOKEN }))
+  await chmod(replacement, 0o644)
+  const originalOpen = fsPromises.open
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const handle = await originalOpen(file, ...options)
+    if (file === filePath) {
+      const readData = handle.readFile.bind(handle)
+      handle.readFile = async (...args) => {
+        const data = await readData(...args)
+        await rename(replacement, filePath)
+        return data
+      }
+    }
+    return handle
+  })
+  syncBuiltinESMExports()
+  t.mock.method(console, "warn", () => {})
+  try {
+    assert.equal(await readAuthToken(filePath), TOKEN)
+  } finally {
+    interceptedOpen.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal((await stat(read)).mode & 0o777, 0o600)
+  assert.equal((await stat(filePath)).mode & 0o777, 0o644)
+})
+
+// The proxy reads the sign-in for each request, and a new sign-in or a copy can
+// replace the file, or its permissions can change, while the proxy runs.
+test("a credential file is checked again when it is replaced or its permissions change", async (t) => {
+  const { getProxyKey, savePrivateJson } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  const expose = (path) => process.platform === "win32"
+    ? execFileAsync(join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe"), [path, "/grant", "*S-1-1-0:(R)"], { windowsHide: true })
+    : chmod(path, 0o644)
+  await savePrivateJson(filePath, { api_key: "fixture-key" })
+  const warn = t.mock.method(console, "warn", () => {})
+  const read = async (key, warnings) => {
+    assert.equal(await getProxyKey({ filePath, create: false }), key)
+    assert.equal(warn.mock.callCount(), warnings)
+    await assertPrivate(filePath)
+  }
+  await read("fixture-key", 0)
+  // Other users get access after a read, and again right after the restriction.
+  await expose(filePath)
+  await read("fixture-key", 1)
+  await expose(filePath)
+  await read("fixture-key", 2)
+  const replacement = join(dir, "replacement.json")
+  await writeFile(replacement, JSON.stringify({ api_key: "replaced-fixture-key" }))
+  await expose(replacement)
+  await rename(replacement, filePath)
+  await read("replaced-fixture-key", 3)
+  assert.ok(warn.mock.calls.every((call) => call.arguments[0].startsWith("Warning: ")))
+})
+
+// On Windows the check runs cacls, which is slow, and a file that other users
+// can access but that can't be restricted would warn on every request.
+test("an unchanged credential file is checked once, not on every read", async (t) => {
+  const { savePrivateJson } = await credentials()
+  const { filePath } = await fixture(t)
+  let checks = 0
+  let restore
+  if (process.platform === "win32") {
+    await savePrivateJson(filePath, { access_token: TOKEN })
+    // Counts cacls runs, through the form that util.promisify takes from execFile.
+    const { execFile } = childProcess
+    childProcess.execFile = Object.assign((...args) => execFile(...args), {
+      [promisify.custom]: (file, ...args) => {
+        if (/cacls\.exe$/i.test(file)) checks++
+        return execFile[promisify.custom](file, ...args)
+      },
+    })
+    restore = () => { childProcess.execFile = execFile }
+  } else {
+    await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
+    await chmod(filePath, 0o644)
+    // Counts attempts to restrict it through the handle that read it, which fail.
+    const { open } = fsPromises
+    const intercepted = t.mock.method(fsPromises, "open", async (file, ...options) => {
+      const handle = await open(file, ...options)
+      if (file === filePath) {
+        handle.chmod = async () => {
+          checks++
+          throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" })
+        }
+      }
+      return handle
+    })
+    restore = () => intercepted.mock.restore()
+  }
+  syncBuiltinESMExports()
+  const warn = t.mock.method(console, "warn", () => {})
+  try {
+    // A copy of the module of its own, which takes execFile as it is now.
+    const { readAuthToken } = await import(`${credentialsUrl.href}?checks`)
+    // On Windows, the first cacls run can move the change time once.
+    for (let read = 0; read < 3; read++) assert.equal(await readAuthToken(filePath), TOKEN)
+    const settled = checks
+    assert.ok(settled > 0)
+    for (let read = 0; read < 3; read++) assert.equal(await readAuthToken(filePath), TOKEN)
+    assert.equal(checks, settled)
+    assert.equal(warn.mock.callCount(), process.platform === "win32" ? 0 : 1)
+  } finally {
+    restore()
+    syncBuiltinESMExports()
+  }
 })
 
 test("a credential file another user owns is refused, unless root owns it or reads it, as in Docker", {
@@ -117,6 +240,71 @@ test("a credential file another user owns is refused, unless root owns it or rea
     interceptedOpen.mock.restore()
     syncBuiltinESMExports()
   }
+})
+
+// A proxy running as root restricts a credential file like any other. In Docker
+// it can't: Compose mounts the two files read-only at /run/secrets, which Docker
+// Desktop shows as mode 0777, owned by root, whatever their permissions on
+// Windows, and the launcher checks them on the host. Any other read-only file
+// that other users can access, even under /run/secrets, is reported, once.
+test("a proxy that runs as root restricts a credential file, and says nothing only about Docker's read-only mounts", {
+  skip: process.platform === "win32" && "POSIX permissions only",
+}, async (t) => {
+  const { readAuthToken, getProxyKey } = await credentials()
+  const { dir, filePath } = await fixture(t)
+  const readOnly = join(dir, "read-only.json")
+  const readOnlyKey = join(dir, "read-only-key.json")
+  const key = "k".repeat(64)
+  for (const file of [filePath, readOnly]) {
+    await writeFile(file, JSON.stringify({ access_token: TOKEN }))
+    await chmod(file, 0o644)
+  }
+  await writeFile(readOnlyKey, JSON.stringify({ api_key: key }))
+  await chmod(readOnlyKey, 0o644)
+  t.mock.method(process, "getuid", () => 0)
+  const warn = t.mock.method(console, "warn", () => {})
+  assert.equal(await readAuthToken(filePath), TOKEN)
+  assert.equal((await stat(filePath)).mode & 0o777, 0o600)
+  assert.equal(warn.mock.callCount(), 1)
+  assert.match(warn.mock.calls[0].arguments[0], /^Warning: restricted /)
+  // The two mounts and another file under /run/secrets, as the container sees
+  // them, and a file on another read-only filesystem.
+  const otherSecret = "/run/secrets/other-auth.json"
+  const secrets = {
+    "/run/secrets/copilot-auth.json": readOnly,
+    "/run/secrets/copilot-proxy-key.json": readOnlyKey,
+    [otherSecret]: readOnly,
+  }
+  const originalOpen = fsPromises.open
+  let attempts = 0
+  const interceptedOpen = t.mock.method(fsPromises, "open", async (file, ...options) => {
+    const secret = Object.hasOwn(secrets, file)
+    const handle = await originalOpen(secret ? secrets[file] : file, ...options)
+    if (secret || file === readOnly) {
+      const realStat = handle.stat.bind(handle)
+      handle.stat = async (...args) => Object.assign(await realStat(...args), { mode: 0o100777, uid: 0, gid: 0 })
+      handle.chmod = async () => {
+        attempts++
+        throw Object.assign(new Error("Read-only file system"), { code: "EROFS" })
+      }
+    }
+    return handle
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.equal(await readAuthToken("/run/secrets/copilot-auth.json"), TOKEN)
+    assert.equal(await getProxyKey({ filePath: "/run/secrets/copilot-proxy-key.json", create: false }), key)
+    assert.equal(warn.mock.callCount(), 1)
+    for (let read = 0; read < 2; read++) {
+      for (const file of [otherSecret, readOnly]) assert.equal(await readAuthToken(file), TOKEN)
+    }
+  } finally {
+    interceptedOpen.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal(attempts, 4)
+  assert.deepEqual(warn.mock.calls.slice(1).map((call) => call.arguments[0]), [otherSecret, readOnly].map((file) =>
+    `Warning: other users can change ${file}, and it could not be restricted (EROFS). It is on a read-only filesystem: restrict it where it is stored.`))
 })
 
 test("private JSON replacement is complete and leaves directory permissions and unrelated files intact", async (t) => {
@@ -250,7 +438,7 @@ test("a Windows credential file other users can access is rewritten into a file 
   assert.equal(await readFile(filePath, "utf8"), original)
   await assertPrivate(filePath)
   assert.equal(warn.mock.callCount(), 1)
-  assert.match(warn.mock.calls[0].arguments[0], /until now, other users could read or change it/)
+  assert.match(warn.mock.calls[0].arguments[0], /^Warning: rewrote .+; until now, other users could read or change it\.$/)
   const privatePath = join(dir, "private.json")
   await savePrivateJson(privatePath, { access_token: TOKEN })
   assert.equal(await readAuthToken(privatePath), TOKEN)

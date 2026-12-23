@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process"
 import { createHash, createHmac, randomBytes } from "node:crypto"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
@@ -138,12 +138,13 @@ test("normal CLI startup binds loopback and never prints the local key", { timeo
 test("the version comes from package.json, and the build ID from the runtime scripts only", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "copilot-version-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
-  const source = await readFile(fileURLToPath(new URL("./version.mjs", import.meta.url)), "utf8")
+  const sources = Object.fromEntries(await Promise.all(["version.mjs", "package-version.mjs"].map(async (file) =>
+    [file, await readFile(fileURLToPath(new URL(`./${file}`, import.meta.url)), "utf8")])))
   async function copy(name, files, packageJson) {
     const scripts = join(directory, name, "scripts")
     await mkdir(scripts, { recursive: true })
     if (packageJson) await writeFile(join(directory, name, "package.json"), JSON.stringify(packageJson))
-    for (const [file, text] of Object.entries({ "version.mjs": source, ...files })) await writeFile(join(scripts, file), text)
+    for (const [file, text] of Object.entries({ ...sources, ...files })) await writeFile(join(scripts, file), text)
     return import(pathToFileURL(join(scripts, "version.mjs")).href)
   }
   const clone = await copy("clone", { "proxy.mjs": "export const a = 1\n", "test-proxy.mjs": "a test\n", "launch.sh": "#!/bin/bash\n" }, { version: "9.8.7-fixture" })
@@ -311,6 +312,31 @@ test("without a saved sign-in, startup names the sign-in command for the way the
   }
 })
 
+// The command reaches the proxy's log, Docker's settings and error responses,
+// and a Git URL that npx installs from can hold a token.
+test("under npx, the package command names itself as typed only for a package name or GitHub shorthand", async (t) => {
+  const cli = await npxInstall(t)
+  const manifest = join(dirname(cli), "..", "..", "..", "package.json")
+  const pinned = `npx github:andyzengmath/claude-code-on-copilot#v${VERSION}`
+  const secret = "fixture-secret-token"
+  for (const [typed, shown = `npx ${typed}`] of [
+    ["claude-code-on-copilot"],
+    ["claude-code-on-copilot@1.1.0"],
+    ["@fork/claude-code-on-copilot@next"],
+    ["andyzengmath/claude-code-on-copilot"],
+    ["github:andyzengmath/claude-code-on-copilot#v1.1.0"],
+    ["github:octocat_example/claude-code-on-copilot#feature/fixture"],
+    [`git+https://x-access-token:${secret}@github.com/andyzengmath/claude-code-on-copilot.git`, pinned],
+    [`https://${secret}@codeload.github.com/andyzengmath/claude-code-on-copilot/tar.gz/v1.1.0`, pinned],
+    ["github:andyzengmath/claude-code-on-copilot#semver:^1.1", pinned],
+    ["file:../claude-code-on-copilot", pinned],
+  ]) {
+    await writeFile(manifest, JSON.stringify({ _npx: { packages: [typed] } }))
+    const { stdout } = await exec(process.execPath, [cli, "--help"], { env: { ...inherited, npm_lifecycle_event: "npx" }, timeout: 15000 })
+    assert.equal(stdout.slice(0, stdout.indexOf("\n")), `Usage: ${shown} [command]`)
+  }
+})
+
 test("after signing in, the package command names its own launch as the next step", async (t) => {
   const env = await environment(t)
   await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "cli-fixture-upstream-token" })
@@ -358,7 +384,7 @@ test("the README's npx commands, release tags and download link name this versio
   assert.deepEqual(new Set(downloads), new Set([`claude-code-on-copilot/archive/refs/tags/v${VERSION}.zip`]))
 })
 
-test("on Windows, launch runs Git Bash by its full path, never a bash.exe from the current directory or WSL's", {
+test("on Windows, launch runs Git Bash by its full path, never a bash.exe from the current directory, WSL's or node_modules", {
   skip: process.platform !== "win32" && "Windows only", timeout: 60000,
 }, async (t) => {
   if (!gitBin) { t.skip("Git Bash is not installed"); return }
@@ -369,20 +395,112 @@ test("on Windows, launch runs Git Bash by its full path, never a bash.exe from t
   // Empty files: Windows would fail to run them, but the old lookup picked them.
   for (const name of ["checkout", "System32", "WindowsApps", "elsewhere"]) await mkdir(join(folder, name))
   for (const name of ["checkout", "System32", "WindowsApps"]) await writeFile(join(folder, name, "bash.exe"), "")
+  const projectBin = join(folder, "checkout", "node_modules", ".bin")
+  await mkdir(projectBin, { recursive: true })
+  await writeFile(join(projectBin, "bash.exe"), "")
   const env = Object.fromEntries(Object.entries(inherited).filter(([name]) =>
     !/^(?:path|nodefaultcurrentdirectoryinexepath)$/i.test(name)))
-  for (const [cwd, path] of [
+  for (const [cwd, path, variables] of [
     // Launch from Git Bash inside an untrusted checkout, which holds a bash.exe.
     [join(folder, "checkout"), [".", gitBin]],
     // MSYSTEM inherited by another shell, whose PATH has WSL's bash first.
     [join(folder, "elsewhere"), [join(folder, "WindowsApps"), join(folder, "System32"), gitBin]],
+    // npx run from Git Bash in that checkout puts its node_modules/.bin first.
+    [join(folder, "checkout"), [projectBin, gitBin], { npm_lifecycle_event: "npx" }],
   ]) {
     const result = await exec(process.execPath, [cli, "launch"], {
-      cwd, env: { ...env, MSYSTEM: "MINGW64", PATH: path.join(delimiter) }, timeout: 30000,
+      cwd, env: { ...env, MSYSTEM: "MINGW64", PATH: path.join(delimiter), ...variables }, timeout: 30000,
     }).catch((error) => error)
     // Git for Windows' Bash reports msys or, in recent releases, cygwin; WSL's reports linux-gnu.
     assert.match(result.stdout, /^launched by (?:msys|cygwin) bash\n$/, `from ${cwd}: ${result.stderr}`)
   }
+})
+
+// Windows allows a PATH entry in quotes, as Git's may be where it is installed
+// in a folder of the user's choice.
+test("on Windows, launch runs the Git Bash that a PATH entry in quotes names", {
+  skip: process.platform !== "win32" && "Windows only", timeout: 60000,
+}, async (t) => {
+  if (!gitBin) { t.skip("Git Bash is not installed"); return }
+  const cli = await npxInstall(t)
+  // Git for Windows' bin\bash.exe sets EXEPATH to its own folder.
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "launched by the Git Bash in $EXEPATH"\n')
+  // Git, as another copy in a custom folder: its bin\bash.exe, and the rest of
+  // the installation through junctions. The usual installation remains, where
+  // launch looks when PATH names no Git Bash.
+  const folder = await mkdtemp(join(tmpdir(), "copilot-git-"))
+  const junctions = []
+  t.after(async () => {
+    // The junctions lead into the real Git installation: remove them, not what they lead to, first.
+    for (const junction of junctions) await rmdir(junction).catch(() => {})
+    await rm(folder, { recursive: true, force: true })
+  })
+  const custom = join(folder, "custom Git")
+  await mkdir(join(custom, "bin"), { recursive: true })
+  await copyFile(join(gitBin, "bash.exe"), join(custom, "bin", "bash.exe"))
+  for (const entry of await readdir(dirname(gitBin), { withFileTypes: true })) {
+    if (entry.isDirectory() && entry.name !== "bin") {
+      await symlink(join(dirname(gitBin), entry.name), join(custom, entry.name), "junction")
+      junctions.push(join(custom, entry.name))
+    }
+  }
+  const env = Object.fromEntries(Object.entries(inherited).filter(([name]) => !/^path$/i.test(name)))
+  for (const variables of [{}, { npm_lifecycle_event: "npx" }]) {
+    const result = await exec(process.execPath, [cli, "launch"], {
+      env: { ...env, MSYSTEM: "MINGW64", PATH: `"${join(custom, "bin")}"`, ...variables }, timeout: 30000,
+    }).catch((error) => error)
+    assert.match(result.stdout, /^launched by the Git Bash in \S.*[\\/]custom Git[\\/]bin\n$/, `${JSON.stringify(variables)}: ${result.stderr}`)
+  }
+})
+
+// Under npx, npm's entry for the current folder's node_modules/.bin would split
+// at the PATH delimiter, and put a piece of that folder's path first on PATH.
+test("under npx, the package command won't launch from a folder whose path contains the PATH delimiter", { timeout: 60000 }, async (t) => {
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "the launcher ran"\n')
+  const parent = await mkdtemp(join(tmpdir(), "copilot-delimiter-"))
+  t.after(() => rm(parent, { recursive: true, force: true }))
+  const folder = join(parent, `a${delimiter}b`, "project")
+  await mkdir(folder, { recursive: true })
+  const failure = await exec(process.execPath, [cli, "launch"], {
+    cwd: folder, env: { ...await environment(t), npm_lifecycle_event: "npx" }, timeout: 30000,
+  }).then(() => assert.fail("launch succeeded"), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.doesNotMatch(failure.stdout, /the launcher ran/)
+  // macOS reports the temporary folder by its real path, under /private.
+  assert.match(failure.stderr, new RegExp(`^Launch failed: the path of the current folder, \\S.*a${delimiter}b[\\\\/]project, contains "${delimiter}", which separates the folders in PATH`, "m"))
+})
+
+// Empty and relative entries name folders in the current one, a project's.
+test("under npx, the package command fails clearly when PATH lists no folder but npm's and relative ones", { timeout: 60000 }, async (t) => {
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "the launcher ran"\n')
+  const env = Object.fromEntries(Object.entries(await environment(t)).filter(([name]) => !/^path$/i.test(name)))
+  const failure = await exec(process.execPath, [cli, "launch"], {
+    env: { ...env, npm_lifecycle_event: "npx", PATH: [join(root, "node_modules", ".bin"), "", "bin"].join(delimiter) }, timeout: 30000,
+  }).then(() => assert.fail("launch succeeded"), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.doesNotMatch(failure.stdout, /the launcher ran/)
+  assert.match(failure.stderr, /^Launch failed: PATH lists no folder once npx's node_modules\/\.bin folders and empty or relative entries are left out/m)
+})
+
+// On macOS and Linux, programs read PATH by that name only, and with an empty
+// one, Node.js runs a program from the current folder, here a project's bash.
+test("under npx, the package command checks PATH itself, not another spelling, on macOS and Linux", {
+  skip: process.platform === "win32" && "Windows passes one spelling of PATH", timeout: 60000,
+}, async (t) => {
+  const cli = await npxInstall(t)
+  await writeFile(join(dirname(cli), "launch.sh"), 'echo "the launcher ran"\n')
+  const project = await mkdtemp(join(tmpdir(), "copilot-project-"))
+  t.after(() => rm(project, { recursive: true, force: true }))
+  await writeFile(join(project, "bash"), "#!/bin/sh\necho \"the project's bash ran\"\n", { mode: 0o755 })
+  const env = Object.fromEntries(Object.entries(await environment(t)).filter(([name]) => !/^path$/i.test(name)))
+  const failure = await exec(process.execPath, [cli, "launch"], {
+    cwd: project, env: { ...env, npm_lifecycle_event: "npx", PATH: "", Path: "/opt/bin" }, timeout: 30000,
+  }).then(({ stdout }) => assert.fail(`launch succeeded: ${stdout}`), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.equal(failure.stdout, "")
+  assert.match(failure.stderr, /^Launch failed: PATH lists no folder once npx's node_modules\/\.bin folders and empty or relative entries are left out/m)
 })
 
 test("the package command's launch exits with the launcher's exit code", {
@@ -412,11 +530,21 @@ test("the package command's history sync explains that it runs only on macOS", a
 
 test("on macOS, the package command's history sync passes its arguments to the script and returns its exit code", async (t) => {
   if (process.platform !== "darwin") { t.skip("the history sync runs only on macOS"); return }
-  // The script rejects --left without --right before it reads any Desktop data.
-  const failure = await exec(process.execPath, [cliFile, "history-sync", "--left", "/nonexistent"], { env: await environment(t), timeout: 15000 })
-    .then(() => assert.fail("the history sync succeeded"), (error) => error)
-  assert.equal(failure.code, 2)
-  assert.match(failure.stderr, /--left and --right must be supplied together/)
+  const env = await environment(t)
+  // Under npx, a project's node_modules/.bin comes first on PATH; its python3 must not run.
+  const project = await mkdtemp(join(tmpdir(), "copilot-project-"))
+  t.after(() => rm(project, { recursive: true, force: true }))
+  const projectBin = join(project, "node_modules", ".bin")
+  await mkdir(projectBin, { recursive: true })
+  await writeFile(join(projectBin, "python3"), "#!/bin/sh\nexit 7\n", { mode: 0o755 })
+  for (const [cwd, variables] of [[root, {}], [project, { npm_lifecycle_event: "npx", PATH: `${projectBin}${delimiter}${env.PATH}` }]]) {
+    // The script rejects --left without --right before it reads any Desktop data.
+    const failure = await exec(process.execPath, [cliFile, "history-sync", "--left", "/nonexistent"], {
+      cwd, env: { ...env, ...variables }, timeout: 15000,
+    }).then(() => assert.fail("the history sync succeeded"), (error) => error)
+    assert.equal(failure.code, 2)
+    assert.match(failure.stderr, /--left and --right must be supplied together/)
+  }
 })
 
 test("the npm package contains the command and every runtime script, and no tests", { timeout: 180000 }, async (t) => {

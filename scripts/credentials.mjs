@@ -1,4 +1,4 @@
-import { chmod, open, rename, link, unlink, stat, mkdir, rmdir } from "node:fs/promises"
+import { open, rename, link, unlink, stat, mkdir, rmdir } from "node:fs/promises"
 import { randomBytes, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
@@ -51,29 +51,49 @@ function checkOwner(target, info, label) {
 
 // Older versions wrote the token with default permissions (often 0644), and
 // other users may be able to read or change a file at a custom path. Restrict
-// such a file to the current user once per process, or say how to.
+// such a file to the current user, or say how to. The proxy reads the sign-in
+// for each request, and on Windows the check runs cacls, which is slow, so its
+// result holds for the file it checked: the same inode with the same mode or,
+// on Windows, where an ACL change moves only the change time, the same change
+// time. A file that the check changed is checked again, as it is left.
 const accessChecked = new Map()
-function restrictAccess(target, info, data) {
-  if (!accessChecked.has(target)) {
-    accessChecked.set(target, process.platform === "win32" ? restrictWindowsAccess(target, info, data) : restrictMode(target, info.mode))
-  }
-  return accessChecked.get(target)
+function restrictAccess(target, info, data, handle) {
+  const identity = `${info.dev}:${info.ino}:${process.platform === "win32" ? info.ctimeMs : info.mode}`
+  const cached = accessChecked.get(target)
+  if (cached?.identity === identity) return cached.checked
+  const checked = (process.platform === "win32" ? restrictWindowsAccess(target, info, data) : restrictMode(handle, target, info.mode))
+    .then((changed) => { if (changed && accessChecked.get(target)?.checked === checked) accessChecked.delete(target) })
+  accessChecked.set(target, { identity, checked })
+  return checked
 }
 
-async function restrictMode(target, mode) {
+// Where docker-compose.yml mounts the credential files in the container,
+// read-only, once the launcher has checked them on the host.
+const dockerMounts = new Set(["/run/secrets/copilot-auth.json", "/run/secrets/copilot-proxy-key.json"])
+
+// Restricts the file open as `handle`, the one that was read, even if another
+// file has replaced it at the path. Returns true if it restricted the file.
+async function restrictMode(handle, target, mode) {
   if ((mode & 0o077) === 0) return
   const writable = (mode & 0o022) !== 0
   try {
-    await chmod(target, 0o600)
-    console.warn(`Restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
+    await handle.chmod(0o600)
+    console.warn(`Warning: restricted ${target} to owner-only access; other users could ${writable ? "have changed" : "read"} it.`)
+    return true
   } catch (error) {
-    console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). Run: chmod 600 on that file.`)
+    // Docker's two credential mounts can only be fixed at their source, which
+    // the launcher checks on the host before Docker starts or restarts; Docker
+    // Desktop shows a file mounted from Windows as mode 0777. Any other file,
+    // even under /run/secrets, that can't be restricted is reported.
+    if (error.code === "EROFS" && dockerMounts.has(target)) return
+    const remedy = error.code === "EROFS" ? "It is on a read-only filesystem: restrict it where it is stored." : "Run: chmod 600 on that file."
+    console.warn(`Warning: other users can ${writable ? "change" : "read"} ${target}, and it could not be restricted (${error.code || "error"}). ${remedy}`)
   }
 }
 
 // On Windows the file should allow no one but the current user, as new
 // credential files do. cacls /S prints the DACL as SDDL, which names SIDs
-// rather than localized account names.
+// rather than localized account names. Returns true if it rewrote the file.
 async function restrictWindowsAccess(target, info, data) {
   let dacl
   let sid
@@ -93,7 +113,8 @@ async function restrictWindowsAccess(target, info, data) {
     // Changing the ACL in place would briefly give the file its folder's
     // inherited access, so the contents move to a file private from creation.
     if (await replacePrivately(target, data, info)) {
-      console.warn(`Rewrote ${target} so that only you can access it; until now, other users could read or change it.`)
+      console.warn(`Warning: rewrote ${target} so that only you can access it; until now, other users could read or change it.`)
+      return true
     }
   } catch (error) {
     console.warn(`Warning: other users can access ${target}, and it could not be restricted (${error.code || "error"}). Remove their access in the file's Security properties.`)
@@ -123,18 +144,15 @@ export function onlyAllows(dacl, sid) {
 // Reads a private JSON file and checks that `field` holds a safe string.
 async function readPrivateJson(filePath, field, label) {
   const target = checkedPath(filePath)
+  let handle
   let data
   let info
   try {
-    // Check the file that was read, even if something replaces it meanwhile.
-    const handle = await open(target, "r")
-    try {
-      info = await handle.stat()
-      data = await handle.readFile()
-    } finally {
-      await handle.close()
-    }
+    handle = await open(target, "r")
+    info = await handle.stat()
+    data = await handle.readFile()
   } catch (error) {
+    await handle?.close().catch(() => {})
     throw storageError(
       error.code === "ENOENT"
         ? `${label} file not found: ${target}. Run the corresponding setup command first.`
@@ -142,8 +160,16 @@ async function readPrivateJson(filePath, field, label) {
       error.code,
     )
   }
-  checkOwner(target, info, label)
-  await restrictAccess(target, info, data)
+  try {
+    // Check the file that was read, through its handle, even if something
+    // replaces it at the path meanwhile. Windows rewrites an exposed file
+    // through its path instead, once the handle is closed.
+    checkOwner(target, info, label)
+    if (process.platform !== "win32") await restrictAccess(target, info, data, handle)
+  } finally {
+    await handle.close()
+  }
+  if (process.platform === "win32") await restrictAccess(target, info, data)
   let value
   try {
     value = JSON.parse(data.toString("utf8"))
