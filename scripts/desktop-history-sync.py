@@ -269,8 +269,8 @@ def load_state(directory, pair):
     try:
         state = json.loads(read_bytes(directory / "state.json"))
     except FileNotFoundError:
-        return {"version": 2, "pair": pair, "sessions": {}}
-    if (not isinstance(state, dict) or state.get("version") not in (1, 2)
+        return {"version": 3, "pair": pair, "sessions": {}}
+    if (not isinstance(state, dict) or state.get("version") not in (1, 2, 3)
             or state.get("pair") != pair or not isinstance(state.get("sessions"), dict)):
         raise ValueError("Invalid sync state or changed account pair; preserve the state and investigate")
     for name, row in state["sessions"].items():
@@ -386,9 +386,11 @@ def sync_history(config, dry_run=False, resolve=None):
             if not stack.enter_context(locked(directory / "sync.lock", create=not dry_run)):
                 return {**result, "deferred": 1}
         state = load_state(directory, pair)
-        # Version 2 fingerprints leave out the model. Older copies accept only version 1,
-        # so once this version has run, they stop instead of misreading the baselines.
-        state["version"] = 2
+        # Version 2 fingerprints leave out the model. Version 3 recovers first copies by rules that
+        # 1.1.1 and older don't know, such as the inodes in pending copies. Older copies accept only
+        # the versions they know, so once this version has run, they stop instead of misreading the
+        # baselines or recovering by weaker rules.
+        state["version"] = 3
         writable = {
             side: stack.enter_context(locked(root.parents[2] / "running-app.lock"))
             for side, root in (("left", left), ("right", right))

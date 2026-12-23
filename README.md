@@ -306,7 +306,7 @@ npx github:andyzengmath/claude-code-on-copilot#v1.1.1 history-sync --install \
   --right "$HOME/Library/Application Support/Claude-3p/claude-code-sessions/<gateway-account-UUID>/<gateway-org-UUID>"
 ```
 
-It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups. Do this after every update: once a newer version has run, through `npx` or a clone, an older installed copy can stop with an error rather than misread the newer state, or keep running with its own older behavior.
+It does not automatically merge other accounts. To update the standalone copy, for example after updating your clone, rerun `--install`; that keeps its baseline and backups. Do this after every update: once a newer version has run, through `npx` or a clone, an older installed copy stops with an error rather than misread the newer state.
 
 If Copilot doesn't offer a model your subscription does, map it to one that Copilot offers, for new sessions copied into Gateway mode. Replace the placeholders with model IDs:
 

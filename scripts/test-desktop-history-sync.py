@@ -228,8 +228,29 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(result["conflicts"], 0)
         self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Changed before the upgrade ran")
         self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
-        # Older copies accept only version 1, so they stop instead of misreading these baselines.
-        self.assertEqual(json.loads((self.root / "sync state" / "state.json").read_text())["version"], 2)
+        # Older copies accept only the versions they know, so they stop instead of misreading these baselines.
+        self.assertEqual(json.loads((self.root / "sync state" / "state.json").read_text())["version"], 3)
+
+    def test_a_1_1_1_copy_stops_on_this_versions_state(self):
+        # 1.1.1 accepts version 2, but would recover first copies without this version's checks.
+        try:
+            found = subprocess.run(["git", "-C", str(SCRIPT.parent.parent), "show",
+                                    "v1.1.1:scripts/desktop-history-sync.py"], capture_output=True)
+        except OSError:
+            found = None
+        if not found or found.returncode != 0:
+            self.skipTest("1.1.1's script isn't available from git here")
+        script = self.root / "desktop-history-sync-1.1.1.py"
+        script.write_bytes(found.stdout)
+        spec = importlib.util.spec_from_file_location("desktop_history_sync_1_1_1", script)
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        self.write(self.left)
+        sync.sync_history(self.config)
+        state_dir = self.root / "sync state"
+        pair = json.loads((state_dir / "state.json").read_text())["pair"]
+        with self.assertRaisesRegex(ValueError, "Invalid sync state"):
+            old.load_state(state_dir, pair)
 
     def test_a_publication_interrupted_before_the_update_finishes_without_conflict(self):
         atomic_write = sync.atomic_write
