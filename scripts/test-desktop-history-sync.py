@@ -231,15 +231,34 @@ class HistorySyncTests(unittest.TestCase):
         # Older copies accept only the versions they know, so they stop instead of misreading these baselines.
         self.assertEqual(json.loads((self.root / "sync state" / "state.json").read_text())["version"], 3)
 
+    def test_a_version_2_state_keeps_its_baselines_and_is_saved_as_version_3(self):
+        self.write(self.left, permissionMode="plan")
+        sync.sync_history(self.config)
+        # As 1.1.0 and 1.1.1 save it.
+        state_file = self.root / "sync state" / "state.json"
+        state_file.write_text(json.dumps({**json.loads(state_file.read_text()), "version": 2}))
+        # Only the baselines tell these one-sided changes from a conflict and a hold.
+        self.set_mode(self.right, "auto")
+        self.write(self.left, permissionMode="plan", title="Renamed")
+        self.assertEqual(sync.sync_history(self.config)["conflicts"], 0)
+        self.assertEqual(self.modes(), ["auto", "auto"])
+        self.assertEqual(json.loads(self.file(self.right).read_text())["title"], "Renamed")
+        self.assertEqual(json.loads(state_file.read_text())["version"], 3)
+
     def test_a_1_1_1_copy_stops_on_this_versions_state(self):
         # 1.1.1 accepts version 2, but would recover first copies without this version's checks.
         try:
             found = subprocess.run(["git", "-C", str(SCRIPT.parent.parent), "show",
                                     "v1.1.1:scripts/desktop-history-sync.py"], capture_output=True)
-        except OSError:
-            found = None
-        if not found or found.returncode != 0:
-            self.skipTest("1.1.1's script isn't available from git here")
+            problem = (found.stderr.decode(errors="replace").strip() or "git failed") if found.returncode else None
+        except OSError as error:
+            found, problem = None, str(error)
+        if problem is not None:
+            reason = "1.1.1's script isn't available from git here: " + problem
+            # CI sets this where its checkout has the tags, so that the test can't pass by skipping.
+            if os.environ.get("HISTORY_SYNC_TEST_NEEDS_GIT"):
+                self.fail(reason)
+            self.skipTest(reason)
         script = self.root / "desktop-history-sync-1.1.1.py"
         script.write_bytes(found.stdout)
         spec = importlib.util.spec_from_file_location("desktop_history_sync_1_1_1", script)
