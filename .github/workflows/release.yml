@@ -56,6 +56,9 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+          # Since v5, setup-node caches npm on its own once package.json names a package
+          # manager; a poisoned cache could reach this job's OIDC token.
+          package-manager-cache: false
       - name: Use npm 11.5.1 or later, which trusted publishing requires
         run: |
           if ! node -e '
