@@ -89,6 +89,9 @@ jobs:
         with:
           python-version: "3.9"
       - name: Run the history-sync tests with Python 3.9
+        env:
+          # The checkout has the tags, so the test of 1.1.1's own script must run, not skip.
+          HISTORY_SYNC_TEST_NEEDS_GIT: "1"
         run: python3 -B scripts/test-desktop-history-sync.py
 
   docker-smoke:
