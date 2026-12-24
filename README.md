@@ -41,18 +41,18 @@ You need:
 - a GitHub account with Copilot access to the requested model; organization policy may restrict access;
 - [Node.js](https://nodejs.org/) 22 or later, also with Docker, because signing in and creating the local key run on your machine;
 - [Claude Code](https://code.claude.com/docs/en/setup);
-- [Git](https://git-scm.com/downloads): until the package is on npm, `npx` gets it from GitHub with Git. Without Git, [download the code as a ZIP file](https://github.com/andyzengmath/claude-code-on-copilot/archive/refs/tags/v1.1.1.zip), extract it, and run the commands for a clone from that folder;
+- [Git](https://git-scm.com/downloads): until the package is on npm, `npx` gets it from GitHub with Git. Without Git, [download the code as a ZIP file](https://github.com/andyzengmath/claude-code-on-copilot/archive/refs/tags/v1.1.2.zip), extract it, and run the commands for a clone from that folder;
 - Bash for the launcher: on macOS and Linux, or Git for Windows, whose Bash the `npx` launcher also finds from PowerShell. Without it, follow [Windows (PowerShell)](#windows-powershell) instead;
 - optionally, [Docker](https://www.docker.com/) with the `docker compose` plugin.
 
 Sign in to GitHub once, with a device code. Then `launch` starts Claude Code, and the proxy first if it isn't running:
 
 ```bash
-npx github:andyzengmath/claude-code-on-copilot#v1.1.1 auth
-npx github:andyzengmath/claude-code-on-copilot#v1.1.1 launch
+npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth
+npx github:andyzengmath/claude-code-on-copilot#v1.1.2 launch
 ```
 
-Arguments after `launch` go to Claude Code, and `--help` lists the other commands. These commands install the release that `#v1.1.1` names, from GitHub; the package isn't on npm yet. Once it is published, `npx claude-code-on-copilot` will install the latest release instead. In zsh with `EXTENDED_GLOB` set, quote the package, as in `npx 'github:andyzengmath/claude-code-on-copilot#v1.1.1' auth`. From a clone, the same two steps are:
+Arguments after `launch` go to Claude Code, and `--help` lists the other commands. These commands install the release that `#v1.1.2` names, from GitHub; the package isn't on npm yet. Once it is published, `npx claude-code-on-copilot` will install the latest release instead. In zsh with `EXTENDED_GLOB` set, quote the package, as in `npx 'github:andyzengmath/claude-code-on-copilot#v1.1.2' auth`. From a clone, the same two steps are:
 
 ```bash
 git clone https://github.com/andyzengmath/claude-code-on-copilot.git
@@ -65,7 +65,7 @@ node scripts/auth.mjs
   <img src="docs/images/terminal.svg" width="100%" alt="Terminal output. node scripts/auth.mjs asks you to open https://github.com/login/device and enter a device code, then saves the token, confirms the GitHub account and reports that the Copilot model catalog is accessible. ./scripts/launch.sh starts the proxy with Node.js, notes that it stays available for other sessions, and starts Claude Code via Copilot.">
 </p>
 
-`scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot#v1.1.1 auth`, guides you through GitHub's device-code flow and stores the OAuth token privately at `~/.claude-copilot-auth.json`, or at `COPILOT_AUTH_FILE` if set. GitHub's authorization page names **OpenCode**: this project has no OAuth app of its own and signs in through OpenCode's public app.
+`scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth`, guides you through GitHub's device-code flow and stores the OAuth token privately at `~/.claude-copilot-auth.json`, or at `COPILOT_AUTH_FILE` if set. GitHub's authorization page names **OpenCode**: this project has no OAuth app of its own and signs in through OpenCode's public app.
 
 <details>
 <summary>Why GitHub shows OpenCode, and how to revoke access</summary>
@@ -78,13 +78,13 @@ To sign in through an OAuth app that you or your organization registered instead
 
 </details>
 
-The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy, except that it restarts this project's Docker container when that proxy proves that it still reads the auth file from before a new sign-in replaced it. When the proxy on the port proves that it reads another sign-in and such a restart can't fix that, the launcher stops with the steps to fix it, rather than start Claude Code with another account. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. Under `npx`, the package command keeps every `node_modules/.bin` folder, including any you added to your `PATH` yourself, and every empty or relative entry off the `PATH` of the programs it starts, such as the launcher, Claude Code and Docker, so a project can't put its own `bash`, `claude`, `node` or `docker` in their place; `launch` and `history-sync` won't run from a folder whose path contains the character that separates `PATH` entries, `:`, or `;` on Windows. It can't do that for the `node` that runs the package command itself: npx starts it with the first `node` on the `PATH` it builds, which puts the project's `node_modules/.bin`, and each parent folder's, ahead of yours, and on Windows `cmd.exe` also looks in the current folder first. So in a folder you don't trust, run a clone's `scripts/launch.sh` from Bash (Git Bash on Windows), or install the package with `npm install -g github:andyzengmath/claude-code-on-copilot#v1.1.1` and run `claude-code-on-copilot launch` from PowerShell or a POSIX shell, not from `cmd.exe`. A Node proxy the launcher started stays available when Claude Code exits, and on macOS and Linux also when you close the terminal it was started from, so other sessions aren't interrupted; it writes its log to a file whose path the launcher prints (see [Troubleshooting](#troubleshooting)), and you stop it with the `kill` command the launcher prints, or on Windows from PowerShell with the `Stop-Process` command it prints too. A proxy the launcher reuses keeps the code and settings it started with; if it runs a different build, for example after an update, the launcher warns and prints how to restart it, as described under [Updating](#updating). Export configuration variables before launching: the launcher doesn't read `.env`.
+The launcher creates a persistent local API key on first use. It reuses a running proxy only if that proxy proves it holds the same key. The proof is an HMAC of a fresh nonce, so the launcher never sends its key to a listener that doesn't already hold it. Otherwise it starts a proxy, trying Docker before Node, waits up to 30 seconds for it to be ready, and cleans up its Node child if startup fails. It never stops an existing proxy, except that it restarts this project's Docker container when that proxy proves that it still reads the auth file from before a new sign-in replaced it. When the proxy on the port proves that it reads another sign-in and such a restart can't fix that, the launcher stops with the steps to fix it, rather than start Claude Code with another account. Claude Code then starts with the key in `ANTHROPIC_AUTH_TOKEN` and with `ANTHROPIC_API_KEY` removed from its environment. Under `npx`, the package command keeps every `node_modules/.bin` folder, including any you added to your `PATH` yourself, and every empty or relative entry off the `PATH` of the programs it starts, such as the launcher, Claude Code and Docker, so a project can't put its own `bash`, `claude`, `node` or `docker` in their place; `launch` and `history-sync` won't run from a folder whose path contains the character that separates `PATH` entries, `:`, or `;` on Windows. It can't do that for the `node` that runs the package command itself: npx starts it with the first `node` on the `PATH` it builds, which puts the project's `node_modules/.bin`, and each parent folder's, ahead of yours, and on Windows `cmd.exe` also looks in the current folder first. So in a folder you don't trust, run a clone's `scripts/launch.sh` from Bash (Git Bash on Windows), or install the package with `npm install -g github:andyzengmath/claude-code-on-copilot#v1.1.2` and run `claude-code-on-copilot launch` from PowerShell or a POSIX shell, not from `cmd.exe`. A Node proxy the launcher started stays available when Claude Code exits, and on macOS and Linux also when you close the terminal it was started from, so other sessions aren't interrupted; it writes its log to a file whose path the launcher prints (see [Troubleshooting](#troubleshooting)), and you stop it with the `kill` command the launcher prints, or on Windows from PowerShell with the `Stop-Process` command it prints too. A proxy the launcher reuses keeps the code and settings it started with; if it runs a different build, for example after an update, the launcher warns and prints how to restart it, as described under [Updating](#updating). Export configuration variables before launching: the launcher doesn't read `.env`.
 
 ### Enterprise Managed Users and Microsoft Entra ID
 
 Enterprise Managed User (EMU) accounts, whose usernames end with an underscore and the enterprise's short code (for example, `octocat_example`), use the same device code sign-in:
 
-1. Run `npx github:andyzengmath/claude-code-on-copilot#v1.1.1 auth`, or `node scripts/auth.mjs` from a clone, and open the displayed URL.
+1. Run `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth`, or `node scripts/auth.mjs` from a clone, and open the displayed URL.
 2. If GitHub asks you to sign in, enter the managed username and choose **Sign in with your identity provider** ([GitHub documentation](https://docs.github.com/enterprise-cloud@latest/authentication/authenticating-with-single-sign-on/authenticating-with-a-managed-user-account)). Your identity provider, such as Microsoft Entra ID, completes the sign-in.
 3. Enter the code and authorize **OpenCode**, whose public OAuth app the sign-in uses (see [Quick start](#quick-start)). If your enterprise or organization restricts OAuth apps, its policy for OpenCode applies, and an owner may need to approve the app. The sign-in then checks that the account can reach Copilot. A managed account gets Copilot only through a Copilot Business or Copilot Enterprise seat from its enterprise; without one, the sign-in reports `Copilot not ready` and the reason.
 
@@ -98,7 +98,7 @@ GitHub Copilot CLI and VS Code can also sign in with Microsoft Entra ID directly
 
 ### Switching accounts
 
-The sign-in keeps a saved account that still works instead of asking again. To replace it with another account, add `--switch`: `npx github:andyzengmath/claude-code-on-copilot#v1.1.1 auth --switch`, or `node scripts/auth.mjs --switch` from a clone. The saved file is replaced only once the new sign-in succeeds.
+The sign-in keeps a saved account that still works instead of asking again. To replace it with another account, add `--switch`: `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth --switch`, or `node scripts/auth.mjs --switch` from a clone. The saved file is replaced only once the new sign-in succeeds.
 
 A Node proxy uses the new sign-in from its next request. A proxy in Docker can keep seeing the old file until its container restarts, because Compose mounts the file by itself. The `launch` command asks the proxy which sign-in it reads, and restarts this project's container when it reads an old one, so run it again. If the proxy reads another file, or still the old one after that restart, `launch` stops with the steps to fix it rather than start Claude Code with the other account. Without the launcher, run `docker compose restart proxy` from the checkout, with `COPILOT_AUTH_FILE` and `COPILOT_PROXY_KEY_FILE` exported as under [Docker](#docker).
 
@@ -121,14 +121,14 @@ unset ANTHROPIC_API_KEY
 claude
 ```
 
-`--print-api-key` explicitly writes only the key to stdout; capture it rather than displaying it. It works without a GitHub auth file and never contacts GitHub. Normal startup does not print the key. Keep both credentials files private and out of version control. Without a clone, use `npx --yes github:andyzengmath/claude-code-on-copilot#v1.1.1` in place of `node scripts/proxy.mjs` in both commands. `--yes` matters where the key is captured: whenever npx has to install the package, it first asks for confirmation on standard output, where the capture would hide the question and then store it with the key.
+`--print-api-key` explicitly writes only the key to stdout; capture it rather than displaying it. It works without a GitHub auth file and never contacts GitHub. Normal startup does not print the key. Keep both credentials files private and out of version control. Without a clone, use `npx --yes github:andyzengmath/claude-code-on-copilot#v1.1.2` in place of `node scripts/proxy.mjs` in both commands. `--yes` matters where the key is captured: whenever npx has to install the package, it first asks for confirmation on standard output, where the capture would hide the question and then store it with the key.
 
 > [!TIP]
 > Give Claude Code the key as `ANTHROPIC_AUTH_TOKEN`, as the launcher does, and leave `ANTHROPIC_API_KEY` unset. Interactive Claude Code uses `ANTHROPIC_API_KEY` only after asking "Do you want to use this API key?", where the default answer is No, and it remembers the answer. `ANTHROPIC_AUTH_TOKEN` needs no confirmation, takes precedence over a claude.ai login, and is sent as `Authorization: Bearer`, which the proxy accepts. With both variables set, Claude Code can still ask about the API key. Set the token only together with `ANTHROPIC_BASE_URL`: without the base URL, Claude Code sends it to Anthropic.
 
 ### Windows (PowerShell)
 
-Use Node.js 22+ and the actual `scripts\proxy.mjs` entry point. Without a clone, use `npx github:andyzengmath/claude-code-on-copilot#v1.1.1 auth` and `npx --yes github:andyzengmath/claude-code-on-copilot#v1.1.1` in place of `node scripts\auth.mjs` and `node scripts\proxy.mjs`, here and below; `--yes` keeps npx's installation question out of the captured key. With Git for Windows installed, `npx github:andyzengmath/claude-code-on-copilot#v1.1.1 launch` also works from PowerShell, in place of these steps.
+Use Node.js 22+ and the actual `scripts\proxy.mjs` entry point. Without a clone, use `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth` and `npx --yes github:andyzengmath/claude-code-on-copilot#v1.1.2` in place of `node scripts\auth.mjs` and `node scripts\proxy.mjs`, here and below; `--yes` keeps npx's installation question out of the captured key. With Git for Windows installed, `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 launch` also works from PowerShell, in place of these steps.
 
 ```powershell
 # First terminal: authenticate and start the proxy.
@@ -232,7 +232,7 @@ fs.chmodSync(file, 0o600)
 '
 ```
 
-Without a clone, run it from any folder, with `"npx", ["--yes", "github:andyzengmath/claude-code-on-copilot#v1.1.1", "--print-api-key"]` in place of `process.execPath, ["scripts/proxy.mjs", "--print-api-key"]`. This works on macOS and Linux; on Windows, Node.js can't start npx without a shell.
+Without a clone, run it from any folder, with `"npx", ["--yes", "github:andyzengmath/claude-code-on-copilot#v1.1.2", "--print-api-key"]` in place of `process.execPath, ["scripts/proxy.mjs", "--print-api-key"]`. This works on macOS and Linux; on Windows, Node.js can't start npx without a shell.
 
 The command keeps your other settings, removes `ANTHROPIC_API_KEY` from them, doesn't print the key, and leaves the file readable only by you. Don't commit the file to a dotfiles repository. From then on, every Claude Code session uses the proxy, including those started in a terminal.
 
@@ -262,11 +262,11 @@ Claude Desktop can use the proxy as a [third-party gateway](https://claude.com/d
    '
    ```
 
-   Without a clone, run it from any folder, with `"npx", ["--yes", "github:andyzengmath/claude-code-on-copilot#v1.1.1", "--print-api-key"]` in place of `process.execPath, ["scripts/proxy.mjs", "--print-api-key"]`.
+   Without a clone, run it from any folder, with `"npx", ["--yes", "github:andyzengmath/claude-code-on-copilot#v1.1.2", "--print-api-key"]` in place of `process.execPath, ["scripts/proxy.mjs", "--print-api-key"]`.
 
    The command doesn't print the key. CC Switch shows an import dialog, which warns that the address points to this machine; that's expected. Leave the switch toggle on and confirm. The link does put the key on the command line of `open` or `xdg-open`, where other users of the computer can see it for a moment, so on a shared computer add the provider by hand instead.
 
-   On Windows, or to add it by hand: in CC Switch, select **Claude Desktop**, then **Add Provider** → **Custom configuration**. Enter the endpoint `http://127.0.0.1:18080`, without `/v1`, and the key from `node scripts/proxy.mjs --print-api-key`, or without a clone from `npx --yes github:andyzengmath/claude-code-on-copilot#v1.1.1 --print-api-key`. Keep **Connection Mode** on **Direct**: the proxy speaks the Messages API and lists Claude model IDs at `/v1/models`, so no model mapping is needed.
+   On Windows, or to add it by hand: in CC Switch, select **Claude Desktop**, then **Add Provider** → **Custom configuration**. Enter the endpoint `http://127.0.0.1:18080`, without `/v1`, and the key from `node scripts/proxy.mjs --print-api-key`, or without a clone from `npx --yes github:andyzengmath/claude-code-on-copilot#v1.1.2 --print-api-key`. Keep **Connection Mode** on **Direct**: the proxy speaks the Messages API and lists Claude model IDs at `/v1/models`, so no model mapping is needed.
 4. Fully quit Claude Desktop and reopen it. It shows "You're using Gateway", and its model menu lists the Claude models in your Copilot catalog.
 
 Without CC Switch, use Claude Desktop's own [configuration window](https://claude.com/docs/third-party/claude-desktop/in-app-configuration): **Help → Troubleshooting → Enable Developer Mode**, then **Developer → Configure Third-Party Inference…**. Set **Inference provider** to **Gateway**, **Credential kind** to **Static API key**, the base URL and key as above, and **Gateway auth scheme** to **Bearer**, then **Apply Changes**.
@@ -289,19 +289,19 @@ Each session's approval mode (Manual, Auto, Accept edits or Plan) follows it bet
 Requires macOS and Python 3.9 or later; no Python packages are needed. Open subscription mode and Gateway mode once, quitting Desktop between switches, so both local profiles exist. Then fully quit Desktop before installing. Preview what the sync would do, install it to synchronize every five seconds, and check its status:
 
 ```bash
-npx github:andyzengmath/claude-code-on-copilot#v1.1.1 history-sync --dry-run
-npx github:andyzengmath/claude-code-on-copilot#v1.1.1 history-sync --install
-npx github:andyzengmath/claude-code-on-copilot#v1.1.1 history-sync --status
+npx github:andyzengmath/claude-code-on-copilot#v1.1.2 history-sync --dry-run
+npx github:andyzengmath/claude-code-on-copilot#v1.1.2 history-sync --install
+npx github:andyzengmath/claude-code-on-copilot#v1.1.2 history-sync --status
 ```
 
-From a clone, use `python3 scripts/desktop-history-sync.py` in place of `npx github:andyzengmath/claude-code-on-copilot#v1.1.1 history-sync`, here and below.
+From a clone, use `python3 scripts/desktop-history-sync.py` in place of `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 history-sync`, here and below.
 
 The script uses Python's standard library because its BSD file locks interoperate with Claude Desktop's native profile lock; the proxy itself still needs only Node.js. Installation copies the standalone script into `~/.local/share/claude-code-copilot/desktop-history-sync/` and registers a per-user launchd agent, which runs it with the Python that ran `--install`, by that Python's unresolved path, so patch upgrades of that Python don't stop it. If that Python is removed, `--status` reports `stale`. It depends on neither the npx cache nor a clone.
 
 Setup pins one subscription account/org namespace and one Gateway namespace. It refuses to guess when identities are ambiguous. To select the pair explicitly, replace the UUID placeholders with the actual metadata directory names:
 
 ```bash
-npx github:andyzengmath/claude-code-on-copilot#v1.1.1 history-sync --install \
+npx github:andyzengmath/claude-code-on-copilot#v1.1.2 history-sync --install \
   --left "$HOME/Library/Application Support/Claude/claude-code-sessions/<account-UUID>/<org-UUID>" \
   --right "$HOME/Library/Application Support/Claude-3p/claude-code-sessions/<gateway-account-UUID>/<gateway-org-UUID>"
 ```
@@ -311,7 +311,7 @@ It does not automatically merge other accounts. To update the standalone copy, f
 If Copilot doesn't offer a model your subscription does, map it to one that Copilot offers, for new sessions copied into Gateway mode. Replace the placeholders with model IDs:
 
 ```bash
-npx github:andyzengmath/claude-code-on-copilot#v1.1.1 history-sync --install --model-map 'right:<subscription-model>=<copilot-model>'
+npx github:andyzengmath/claude-code-on-copilot#v1.1.2 history-sync --install --model-map 'right:<subscription-model>=<copilot-model>'
 ```
 
 For example, before Copilot offered Opus 5.6, `right:claude-opus-5-6=claude-opus-5-5` mapped it to Opus 5.5.
@@ -345,7 +345,7 @@ python3 "$HOME/.local/share/claude-code-copilot/desktop-history-sync/desktop-his
 Overwritten metadata is backed up privately under the installation's `backups/` directory, retaining the latest 20 ordinary backups per session. Conflicting edits are backed up without automatic deletion and neither side is overwritten. Snapshots labeled `left-conflict` and `right-conflict` sit under a `local_<session-UUID>` folder identifying the affected Desktop record. With Desktop closed, choose that record's metadata explicitly, `left` for the subscription mode's or `right` for Gateway mode's:
 
 ```bash
-npx github:andyzengmath/claude-code-on-copilot#v1.1.1 history-sync --resolve 'local_<session-UUID>=left'
+npx github:andyzengmath/claude-code-on-copilot#v1.1.2 history-sync --resolve 'local_<session-UUID>=left'
 ```
 
 Use the Desktop record ID, not its separate CLI transcript UUID.
@@ -357,7 +357,7 @@ This never deletes either conversation transcript. Deletions are not propagated,
 To stop automatic synchronization without deleting history or backups:
 
 ```bash
-npx github:andyzengmath/claude-code-on-copilot#v1.1.1 history-sync --uninstall
+npx github:andyzengmath/claude-code-on-copilot#v1.1.2 history-sync --uninstall
 ```
 
 ## Choosing a model
@@ -492,14 +492,14 @@ The request did not carry the proxy's local key; the error says "A valid local p
 <details>
 <summary><b>502 "Copilot rejected the saved GitHub sign-in"</b></summary>
 
-The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot#v1.1.1 auth`, with the intended `COPILOT_AUTH_FILE`. A Node proxy uses the new sign-in from its next request; a proxy in Docker can keep the old one until its container restarts, which the `launch` command does, as under [Switching accounts](#switching-accounts). Do not delete unrelated credentials.
+The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth`, with the intended `COPILOT_AUTH_FILE`. A Node proxy uses the new sign-in from its next request; a proxy in Docker can keep the old one until its container restarts, which the `launch` command does, as under [Switching accounts](#switching-accounts). Do not delete unrelated credentials.
 
 </details>
 
 <details>
 <summary><b>503 "The proxy cannot read the saved GitHub sign-in"</b></summary>
 
-The auth file is missing or unreadable. Run `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot#v1.1.1 auth`, with the intended `COPILOT_AUTH_FILE`. Like the 502, it is sent with `x-should-retry: false`, because retrying cannot fix it.
+The auth file is missing or unreadable. Run `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth`, with the intended `COPILOT_AUTH_FILE`. Like the 502, it is sent with `x-should-retry: false`, because retrying cannot fix it.
 
 </details>
 
@@ -554,7 +554,7 @@ A Copilot error in the middle of a reply ends with an outcome such as `<- upstre
 A running proxy keeps the code it started with, and the launcher reuses it, so restart the proxy after an update. The proxy prints its version and build when it starts, and the launcher warns when a proxy it reuses runs another build, with the commands to restart it.
 
 - From a clone: run `git pull`, stop the proxy, for example with the `kill` command the launcher printed when it started it, and run `./scripts/launch.sh` again.
-- With npx: the commands in this README name a release, such as `#v1.1.1`. To update, run them with the new release's tag; npx installs it, but a proxy that an earlier run started keeps running. Stop it, then launch again.
+- With npx: the commands in this README name a release, such as `#v1.1.2`. To update, run them with the new release's tag; npx installs it, but a proxy that an earlier run started keeps running. Stop it, then launch again.
 - With Docker: rebuild the image and recreate the container with `docker compose up -d --build --force-recreate --no-deps proxy`, from the checkout and with the variables from [Docker](#docker). Without `--build`, Compose recreates the container from the old image, and `restart: always` keeps an old container running across reboots.
 
 ### Upgrading from earlier versions
