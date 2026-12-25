@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
-import { mkdir, mkdtemp, readFile, writeFile, rm, unlink } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, realpath, writeFile, rm, unlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -249,7 +249,7 @@ test("enterprise credentials recover after an upgraded gh executable replaces th
   await assert.rejects(provider(), /GitHub CLI/)
   time = 120000
   assert.equal(await provider(), OTHER_TOKEN)
-  assert.equal(commands.at(-1), join(second, executable))
+  assert.equal(commands.at(-1), await realpath(join(second, executable)))
 })
 
 // The developer's own settings, such as COPILOT_OAUTH_CLIENT_ID for another
