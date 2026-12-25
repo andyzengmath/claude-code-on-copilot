@@ -15,11 +15,13 @@ PROXY_PID=""
 # Keep Compose's .env interpolation and direct Node startup on the probed address.
 export COPILOT_PROXY_PORT="$PORT" COPILOT_PROXY_HOST="$HOST"
 
-if [ "${COPILOT_GITHUB_HOST:-github.com}" != "github.com" ]; then
+case "${COPILOT_GITHUB_HOST-github.com}" in
+    [gG][iI][tT][hH][uU][bB].[cC][oO][mM]) ;;
+    *)
     echo "✗ Enterprise hosts require direct Node mode, not this Docker-first launcher." >&2
     echo "  Set COPILOT_GITHUB_HOST and run node \"$SCRIPT_DIR/proxy.mjs\", then start Claude Code as in README: Enterprise accounts." >&2
-    exit 1
-fi
+        exit 1 ;;
+esac
 
 for dependency in node claude; do
     if ! command -v "$dependency" > /dev/null 2>&1; then

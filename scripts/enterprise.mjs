@@ -3,7 +3,21 @@ import { once } from "node:events"
 import { promisify } from "node:util"
 
 const execute = promisify(execFile)
-const commandOptions = { timeout: 30000, maxBuffer: 64 * 1024, windowsHide: true }
+const commandOptions = { maxBuffer: 64 * 1024, windowsHide: true }
+
+function commandEnvironment(env = process.env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) =>
+    !/^(?:GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|GH_DEBUG)$/i.test(name)))
+}
+
+async function waitForCommand(promise, host, waitMs) {
+  let timer
+  try {
+    return await Promise.race([promise, new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(commandError({}, host)), waitMs)
+    })])
+  } finally { clearTimeout(timer) }
+}
 
 export function validateGithubHost(host) {
   if (typeof host !== "string" || !/^(?:github\.com|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com)$/i.test(host)) {
@@ -25,45 +39,63 @@ function commandError(error, host) {
   return failure
 }
 
-export function createEnterpriseTokenProvider(host, { exec = execute, now = Date.now } = {}) {
+export function createEnterpriseTokenProvider(host, { exec = execute, now = Date.now, env = process.env, waitMs = 30000 } = {}) {
   host = validateGithubHost(host)
   if (host === "github.com") throw new Error("Enterprise credentials require a *.ghe.com host")
-  let cachedToken, checkedAt, pending
+  let cachedToken, cachedError, checkedAt, pending
   return async () => {
-    if (cachedToken && now() - checkedAt < 60000) return cachedToken
+    if (checkedAt !== undefined && now() - checkedAt < 60000) {
+      if (cachedError) throw cachedError
+      return cachedToken
+    }
     pending ??= (async () => {
       try {
         // gh api renews expiring credentials before gh auth token reads them.
-        await exec("gh", ["api", "--hostname", host, "user", "--silent"], commandOptions)
-        const { stdout } = await exec("gh", ["auth", "token", "--hostname", host], commandOptions)
+        const options = { ...commandOptions, env: commandEnvironment(env) }
+        await exec("gh", ["api", "--hostname", host, "user", "--silent"], options)
+        const { stdout } = await exec("gh", ["auth", "token", "--hostname", host], options)
         const token = stdout.trim()
         if (!token || /[^\x21-\x7e]/.test(token)) throw new Error("Invalid enterprise token")
         cachedToken = token
+        cachedError = undefined
         checkedAt = now()
         return token
       } catch (error) {
         // Child-process errors include stdout/stderr, which may contain tokens.
-        throw commandError(error, host)
+        cachedToken = undefined
+        cachedError = commandError(error, host)
+        checkedAt = now()
+        throw cachedError
       }
     })().finally(() => { pending = undefined })
-    return pending
+    // A caller may stop waiting, but never kill gh during credential rotation.
+    return waitForCommand(pending, host, waitMs)
   }
 }
 
-export async function signInEnterprise(host, { switchAccount = false, exec = execute, spawnImpl = spawn } = {}) {
+export async function signInEnterprise(host, {
+  switchAccount = false, exec = execute, spawnImpl = spawn, env = process.env, waitMs = 30000,
+} = {}) {
   host = validateGithubHost(host)
+  const options = { ...commandOptions, env: commandEnvironment(env) }
   if (!switchAccount) {
     try {
-      await exec("gh", ["auth", "status", "--hostname", host], commandOptions)
-      return
+      const { stdout } = await waitForCommand(exec("gh",
+        ["auth", "status", "--active", "--hostname", host, "--json", "hosts"], options), host, waitMs)
+      const accounts = JSON.parse(stdout).hosts?.[host] ?? []
+      if (accounts.some((account) => account.active && account.state === "success")) return
+      if (accounts.length) throw new Error("Enterprise account verification failed")
     } catch (error) {
-      if (error.code === "ENOENT") throw commandError(error, host)
+      // Only a confirmed absence of credentials should open a browser automatically.
+      if (error.code !== 1 || !/^You are not logged into any accounts\b/.test(error.stderr ?? "")) {
+        throw commandError(error, host)
+      }
     }
   }
   let child
   try {
     child = spawnImpl("gh", ["auth", "login", "--hostname", host, "--web", "--git-protocol", "https", "--skip-ssh-key"],
-      { stdio: "inherit" })
+      { stdio: "inherit", env: options.env })
     const [code] = await once(child, "exit")
     if (code !== 0) throw new Error("Enterprise sign-in did not complete")
   } catch (error) {

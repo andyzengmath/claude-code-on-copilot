@@ -332,7 +332,10 @@ export function createProxyServer({
     // still runs the code it started with after an update.
     const nonce = url.searchParams.get("nonce")
     const proof = nonce && /^[0-9a-f]{32,128}$/.test(nonce)
-      ? { key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"), version: VERSION, build: BUILD } : {}
+      ? { key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}${config.githubHost === "github.com" ? "" : ` ${config.githubHost}`}`).digest("hex"),
+        version: VERSION, build: BUILD } : {}
+    // Older GitHub.com launchers must not reuse an enterprise proxy with the same key.
+    if (proof.key_proof && config.githubHost !== "github.com") proof.github_host = config.githubHost
     // Also prove, keyed the same way, which sign-in this proxy reads now: in
     // Docker it reads a mounted copy of the auth file, which can still be the
     // file from before a new sign-in replaced it. The launcher compares this

@@ -21,6 +21,18 @@ test("launcher refuses a healthy service whose API key differs from its configur
   assert.equal((await fetch(`${f.base}/health`)).status, 200)
 })
 
+test("a GitHub.com launcher cannot reuse an enterprise proxy even with the same local key and port", options, async (t) => {
+  const f = await fixture(t, () => assert.fail("no enterprise inference should be sent"), {
+    config: { githubHost: "microsoft.ghe.com" },
+  })
+  const { env } = await setup(t, f.server.address().port, f.key)
+  const result = await launch(t, env)
+  assert.notEqual(result.code, 0)
+  assert.match(result.stderr, /incompatible service/)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+  assert.equal((await fetch(`${f.base}/health`)).status, 200, "the existing enterprise proxy remains running")
+})
+
 test("launcher hands the configured key to Claude as its auth token and unsets an inherited API key", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
   const { env } = await setup(t, f.server.address().port, f.key)

@@ -29,7 +29,7 @@ test("enterprise tokens refresh through gh api before retrieval, coalesce reques
     exec: async (command, args, options) => {
       calls.push(args)
       assert.equal(command, "gh")
-      assert.equal(options.timeout, 30000)
+      assert.equal(options.timeout, undefined, "never kill gh during credential rotation")
       if (args[0] === "api") { generation++; return { stdout: "" } }
       return { stdout: `enterprise-fixture-${generation}\n` }
     },
@@ -65,6 +65,8 @@ test("failed enterprise refresh never uses stale tokens or exposes command outpu
     return true
   })
   fail = false
+  await assert.rejects(provider(), /Cannot read enterprise GitHub sign-in/, "failed checks have a one-minute cooldown")
+  time = 120000
   assert.equal(await provider(), OTHER_TOKEN)
   const missingGh = createEnterpriseTokenProvider("microsoft.ghe.com", {
     exec: async () => { throw Object.assign(new Error(TOKEN), { code: "ENOENT" }) },
@@ -81,7 +83,7 @@ test("invalid enterprise token output fails without exposing the output", async 
   }
 })
 
-test("enterprise sign-in reuses gh credentials unless switching, and sends device login to the selected host", async () => {
+test("enterprise sign-in reuses the active gh credentials unless switching, and sends device login to the selected host", async () => {
   let logins = 0
   const spawnImpl = (command, args, options) => {
     logins++
@@ -92,13 +94,75 @@ test("enterprise sign-in reuses gh credentials unless switching, and sends devic
     process.nextTick(() => child.emit("exit", 0))
     return child
   }
-  const exec = async () => ({ stdout: "" })
+  const exec = async (command, args) => {
+    assert.deepEqual(args, ["auth", "status", "--active", "--hostname", "microsoft.ghe.com", "--json", "hosts"])
+    return { stdout: JSON.stringify({ hosts: { "microsoft.ghe.com": [{ active: true, state: "success" }] } }) }
+  }
   await signInEnterprise("microsoft.ghe.com", { exec, spawnImpl })
   assert.equal(logins, 0)
   await signInEnterprise("microsoft.ghe.com", { switchAccount: true, exec, spawnImpl })
   assert.equal(logins, 1)
-  await signInEnterprise("microsoft.ghe.com", { exec: async () => { throw new Error("not signed in") }, spawnImpl })
+  await signInEnterprise("microsoft.ghe.com", {
+    exec: async () => { throw Object.assign(new Error("not signed in"), { code: 1, stderr: "You are not logged into any accounts on microsoft.ghe.com" }) },
+    spawnImpl,
+  })
   assert.equal(logins, 2)
+})
+
+test("enterprise commands ignore conflicting environment tokens, including Windows casing, without changing the parent", async () => {
+  const env = {
+    PATH: "fixture-path", GH_CONFIG_DIR: "fixture-config", GH_TOKEN: TOKEN, github_token: TOKEN,
+    Gh_Enterprise_Token: TOKEN, GITHUB_ENTERPRISE_TOKEN: TOKEN, GH_DEBUG: "api",
+  }
+  const check = (options) => {
+    assert.equal(options.env.PATH, env.PATH)
+    assert.equal(options.env.GH_CONFIG_DIR, env.GH_CONFIG_DIR)
+    assert.deepEqual(Object.keys(options.env).sort(), ["GH_CONFIG_DIR", "PATH"])
+  }
+  const exec = async (command, args, options) => {
+    check(options)
+    return { stdout: args.includes("status") ? '{"hosts":{}}' : args.includes("token") ? OTHER_TOKEN : "" }
+  }
+  assert.equal(await createEnterpriseTokenProvider("microsoft.ghe.com", { env, exec })(), OTHER_TOKEN)
+  const spawnImpl = (command, args, options) => {
+    check(options)
+    const child = new EventEmitter()
+    process.nextTick(() => child.emit("exit", 0))
+    return child
+  }
+  await signInEnterprise("microsoft.ghe.com", { env, exec, spawnImpl })
+  assert.equal(env.GH_TOKEN, TOKEN)
+})
+
+test("enterprise callers can time out without killing or duplicating an unfinished credential refresh", async () => {
+  let release, calls = 0
+  const refreshing = new Promise((resolve) => { release = resolve })
+  const provider = createEnterpriseTokenProvider("microsoft.ghe.com", {
+    waitMs: 10,
+    exec: async (command, args, options) => {
+      calls++
+      assert.equal(options.timeout, undefined)
+      return args[0] === "api" ? refreshing : { stdout: OTHER_TOKEN }
+    },
+  })
+  await assert.rejects(provider(), /Cannot read enterprise GitHub sign-in/)
+  assert.equal(calls, 1)
+  const second = provider()
+  release({ stdout: "" })
+  assert.equal(await second, OTHER_TOKEN)
+  assert.equal(calls, 2)
+})
+
+test("enterprise status outages and verification failures never start interactive login", async () => {
+  for (const exec of [
+    async () => { throw Object.assign(new Error(TOKEN), { code: 1, stderr: "network timeout" }) },
+    async () => ({ stdout: JSON.stringify({ hosts: { "microsoft.ghe.com": [{ active: true, state: "error" }] } }) }),
+    async () => new Promise(() => {}),
+  ]) {
+    await assert.rejects(signInEnterprise("microsoft.ghe.com", {
+      exec, waitMs: 10, spawnImpl: () => assert.fail("an operational failure must not open login"),
+    }), /Cannot read enterprise GitHub sign-in/)
+  }
 })
 
 // The developer's own settings, such as COPILOT_OAUTH_CLIENT_ID for another

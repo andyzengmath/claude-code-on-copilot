@@ -76,7 +76,8 @@ childProcess.execFile = (file, args, options, callback) => {
   if (process.env.TEST_GH_MISSING) {
     callback(Object.assign(new Error("fixture-private-token"), {code: "ENOENT"}));
   } else {
-    callback(null, args[0] === "auth" && args[1] === "token" ? "enterprise-cli-fixture-token\\n" : "", "");
+    callback(null, args[1] === "status" ? '{"hosts":{"microsoft.ghe.com":[{"active":true,"state":"success"}]}}'
+      : args[0] === "auth" && args[1] === "token" ? "enterprise-cli-fixture-token\\n" : "", "");
   }
 };
 childProcess.execFile[promisify.custom] = (...args) => new Promise((resolve, reject) => {

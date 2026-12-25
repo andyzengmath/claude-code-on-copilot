@@ -43,7 +43,9 @@ test("enterprise host routes catalog, inference, and token counts to the enterpr
   const base = `http://127.0.0.1:${server.address().port}`
   const headers = { "x-api-key": key, "content-type": "application/json" }
   const health = await (await fetch(`${base}/health?nonce=${"ab".repeat(16)}`)).json()
-  assert.ok(health.key_proof)
+  assert.equal(health.github_host, "microsoft.ghe.com")
+  assert.equal(health.key_proof, createHmac("sha256", key).update(`claude-code-copilot health ${"ab".repeat(16)} microsoft.ghe.com`).digest("hex"))
+  assert.notEqual(health.key_proof, createHmac("sha256", key).update(`claude-code-copilot health ${"ab".repeat(16)}`).digest("hex"))
   assert.equal(health.auth_proof, undefined)
   assert.equal((await fetch(`${base}/v1/models`, { headers })).status, 200)
   for (const route of ["/v1/messages", "/v1/messages/count_tokens"]) {
@@ -1603,6 +1605,28 @@ const emulationRound = (body, rounds) => {
     ? message([{ type: "tool_use", id: "toolu_s", name: "web_search", input: { query: "node lts" } }], "tool_use")
     : message([{ type: "text", text: "Emulated answer" }])))
 }
+
+test("enterprise hosted search and provider fallback use only the enterprise responses and MCP endpoints", async (t) => {
+  for (const hosted of [true, false]) {
+    const paths = [], rounds = []
+    const f = await fixture(t, (call) => {
+      assert.equal(call.url.origin, "https://copilot-api.microsoft.ghe.com")
+      paths.push(call.url.pathname)
+      if (call.url.pathname === "/responses") return Response.json(hostedReply())
+      if (call.url.pathname === "/mcp/") return Response.json({
+        jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({
+          search_result_groups: [{ items: [{ url: "https://example.com/node", title: "Node", snippets: ["Fixture snippet"] }] }],
+        }) }] },
+      })
+      assert.equal(call.url.pathname, "/v1/messages")
+      return emulationRound(JSON.parse(call.body), rounds)
+    }, { ...withLuna, config: { githubHost: "microsoft.ghe.com", webSearchMode: hosted ? "hosted" : "providers", webSearchThirdParty: false } })
+    const response = await f.request(nestedWebSearch())
+    assert.equal(response.status, 200)
+    await response.text()
+    assert.deepEqual(paths, hosted ? ["/responses"] : ["/v1/messages", "/mcp/", "/v1/messages"])
+  }
+})
 // Warnings, without the ID of the request that logged them.
 const warningsTo = (warnings) => ({ log() {}, error() {}, warn: (line) => warnings.push(line.replace(/ \(#[0-9a-z]{6}\)/, "")) })
 async function until(ready, ms = 2000) {
