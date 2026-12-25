@@ -54,7 +54,7 @@ function scenario({ deviceData = device(), polls = [{ access_token: TOKEN }],
     fetchImpl: async (url, init) => {
       const path = new URL(url).pathname
       assert.ok(init.signal instanceof AbortSignal, "every request must have an abort signal")
-      requests.push({ path, time })
+      requests.push({ path, time, origin: new URL(url).origin })
       if (path === "/login/device/code") return deviceReply ? deviceReply(init) : response(deviceData)
       if (path === "/login/oauth/access_token") {
         const next = polls[pollIndex++]
@@ -105,6 +105,71 @@ test("importing auth has no network, filesystem, or CLI side effects", async (t)
   assert.equal(result.stdout.trim(), "imported")
   assert.equal(result.stderr, "")
   assert.equal(existsSync(filePath), false)
+})
+
+test("enterprise sign-in binds OAuth, verification and catalog requests to the saved host", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  const run = scenario()
+  const result = await authenticate({ filePath, host: "https://microsoft.ghe.com/", ...run.options })
+  assert.equal(result.copilot.status, "ready")
+  assert.deepEqual(run.requests.map(({ origin }) => origin), [
+    "https://microsoft.ghe.com", "https://microsoft.ghe.com",
+    "https://api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com",
+  ])
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).github_host, "microsoft.ghe.com")
+  const reuse = scenario()
+  assert.equal((await authenticate({ filePath, ...reuse.options })).source, "existing")
+  assert.deepEqual(reuse.requests.map(({ origin }) => origin), [
+    "https://api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com",
+  ])
+})
+
+test("switching hosts never sends the saved personal token to the enterprise", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN }))
+  const run = scenario({ polls: [{ error: "access_denied" }] })
+  await assert.rejects(authenticate({ filePath, host: "microsoft.ghe.com", ...run.options }), /denied/i)
+  assert.deepEqual(run.requests.map(({ path }) => path), ["/login/device/code", "/login/oauth/access_token"])
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).access_token, OTHER_TOKEN)
+})
+
+test("invalid enterprise hosts are rejected before any credential or network access", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  for (const host of ["http://microsoft.ghe.com", "https://user@microsoft.ghe.com",
+    "microsoft.ghe.com.evil.test", "https://microsoft.ghe.com/path",
+    "https://microsoft.ghe.com?x=1", "https://microsoft.ghe.com:444", "https://microsoft.ghe.com/#x",
+    "microsoft.ghe.com\n", ""]) {
+    const run = scenario()
+    await assert.rejects(authenticate({ filePath, host, ...run.options }), /host/i)
+    assert.equal(run.requests.length, 0)
+  }
+})
+
+test("an explicit switch can repair malformed saved host metadata without sending its token", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  for (const github_host of [null, 42, "https://unrelated.example/path"]) {
+    await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN, github_host }), { mode: 0o600 })
+    const invalid = scenario()
+    await assert.rejects(authenticate({ filePath, ...invalid.options }),
+      (error) => error.code === "ERR_CREDENTIAL_FORMAT" && !error.message.includes(OTHER_TOKEN))
+    assert.equal(invalid.requests.length, 0)
+    const repair = scenario()
+    const result = await authenticate({
+      filePath, ...repair.options, host: "microsoft.ghe.com", switchAccount: true,
+    })
+    assert.equal(result.source, "device")
+    assert.deepEqual(repair.requests.map(({ origin }) => origin), [
+      "https://microsoft.ghe.com", "https://microsoft.ghe.com",
+      "https://api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com",
+    ])
+    const saved = JSON.parse(await readFile(filePath, "utf8"))
+    assert.equal(saved.access_token, TOKEN)
+    assert.equal(saved.github_host, "microsoft.ghe.com")
+  }
 })
 
 test("slow_down permanently adds five seconds to every later polling interval", async (t) => {

@@ -41,8 +41,8 @@ async function environment(t) {
 }
 
 // Starts the CLI proxy with a fixture sign-in; resolves once it is listening.
-async function startProxy(t, env, file = proxyFile) {
-  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "cli-fixture-upstream-token" })
+async function startProxy(t, env, file = proxyFile, metadata = {}) {
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "cli-fixture-upstream-token", ...metadata })
   const key = await getProxyKey({ filePath: env.COPILOT_PROXY_KEY_FILE })
   const child = spawn(process.execPath, [file], { env, stdio: ["ignore", "pipe", "pipe"] })
   const closed = new Promise((resolve) => child.once("close", resolve))
@@ -131,6 +131,28 @@ test("normal CLI startup binds loopback and never prints the local key", { timeo
   assert.equal(output.stderr.includes(key), false)
   // Bug reports and updates need to know which code is running.
   assert.ok(output.stdout.includes(`proxy ${VERSION} (build ${BUILD}) listening on 127.0.0.1:${port}`), output.stdout)
+})
+
+test("startup reads the saved enterprise host and refuses a cross-host credential replacement", async (t) => {
+  const env = await environment(t)
+  const hook = `data:text/javascript,${encodeURIComponent(`
+    globalThis.fetch = async (url) => {
+      if (String(url) !== "https://copilot-api.microsoft.ghe.com/models") throw new Error("Wrong enterprise endpoint");
+      return Response.json({ data: [{ id: "claude-sonnet-5", supported_endpoints: ["/v1/messages"], policy: { state: "enabled" } }] });
+    };
+  `)}`
+  env.NODE_OPTIONS = `--import=${hook}`
+  const { key, port, output } = await startProxy(t, env, proxyFile, { github_host: "microsoft.ghe.com" })
+  const discover = () => fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { "x-api-key": key } })
+  const first = await discover()
+  assert.equal(first.status, 200)
+  assert.equal((await first.json()).data[0].id, "claude-sonnet-5")
+  assert.match(output.stdout, /upstream: https:\/\/copilot-api\.microsoft\.ghe\.com/)
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "replacement-personal-token" })
+  const replaced = await discover()
+  assert.equal(replaced.status, 503)
+  assert.equal(replaced.headers.get("x-should-retry"), "false")
+  assert.match((await replaced.json()).error.message, /restart.*proxy/i)
 })
 
 // One commit has the same build ID as a clone, an npm package and a Docker
