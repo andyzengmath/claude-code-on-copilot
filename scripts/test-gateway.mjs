@@ -1607,12 +1607,14 @@ const emulationRound = (body, rounds) => {
 }
 
 test("enterprise hosted search and provider fallback use only the enterprise responses and MCP endpoints", async (t) => {
-  for (const hosted of [true, false]) {
+  for (const mode of ["hosted", "providers", "fallback"]) {
     const paths = [], rounds = []
     const f = await fixture(t, (call) => {
       assert.equal(call.url.origin, "https://copilot-api.microsoft.ghe.com")
       paths.push(call.url.pathname)
-      if (call.url.pathname === "/responses") return Response.json(hostedReply())
+      if (call.url.pathname === "/responses") return mode === "fallback"
+        ? Response.json({ error: { message: "fixture hosted search outage" } }, { status: 500 })
+        : Response.json(hostedReply())
       if (call.url.pathname === "/mcp/") return Response.json({
         jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({
           search_result_groups: [{ items: [{ url: "https://example.com/node", title: "Node", snippets: ["Fixture snippet"] }] }],
@@ -1620,11 +1622,13 @@ test("enterprise hosted search and provider fallback use only the enterprise res
       })
       assert.equal(call.url.pathname, "/v1/messages")
       return emulationRound(JSON.parse(call.body), rounds)
-    }, { ...withLuna, config: { githubHost: "microsoft.ghe.com", webSearchMode: hosted ? "hosted" : "providers", webSearchThirdParty: false } })
+    }, { ...withLuna, config: { githubHost: "microsoft.ghe.com", webSearchMode: mode === "providers" ? "providers" : "hosted", webSearchThirdParty: false } })
     const response = await f.request(nestedWebSearch())
     assert.equal(response.status, 200)
     await response.text()
-    assert.deepEqual(paths, hosted ? ["/responses"] : ["/v1/messages", "/mcp/", "/v1/messages"])
+    assert.deepEqual(paths, mode === "hosted" ? ["/responses"] : [
+      ...(mode === "fallback" ? ["/responses"] : []), "/v1/messages", "/mcp/", "/v1/messages",
+    ])
   }
 })
 // Warnings, without the ID of the request that logged them.

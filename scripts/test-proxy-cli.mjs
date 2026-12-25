@@ -72,7 +72,7 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
 childProcess.execFile = (file, args, options, callback) => {
-  if (file !== "gh" || !args.includes("microsoft.ghe.com")) throw new Error("unexpected command");
+  if (!/[\\\\/]gh(?:\\.exe)?$/.test(file) || !args.includes("microsoft.ghe.com")) throw new Error("unexpected command");
   if (process.env.TEST_GH_MISSING) {
     callback(Object.assign(new Error("fixture-private-token"), {code: "ENOENT"}));
   } else {
@@ -98,9 +98,18 @@ globalThis.fetch = async (input, init) => {
 };
 `)}`
 
+async function enterpriseEnvironment(t) {
+  const env = await environment(t)
+  const directory = dirname(env.COPILOT_AUTH_FILE)
+  await writeFile(join(directory, process.platform === "win32" ? "gh.exe" : "gh"), "fixture gh", { mode: 0o755 })
+  const inheritedPath = Object.entries(env).find(([name]) => /^path$/i.test(name))?.[1] ?? ""
+  for (const name of Object.keys(env)) if (/^path$/i.test(name)) delete env[name]
+  return { ...env, PATH: [directory, inheritedPath].join(delimiter) }
+}
+
 test("enterprise startup and auth use gh credentials without a GitHub.com auth file, for both entry points", async (t) => {
   for (const file of [proxyFile, cliFile]) {
-    const env = { ...await environment(t), COPILOT_GITHUB_HOST: "microsoft.ghe.com", NODE_OPTIONS: `--import=${enterpriseFixture}` }
+    const env = { ...await enterpriseEnvironment(t), COPILOT_GITHUB_HOST: "microsoft.ghe.com", NODE_OPTIONS: `--import=${enterpriseFixture}` }
     const { key, port, output } = await startProxy(t, env, file)
     const response = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { "x-api-key": key } })
     assert.equal(response.status, 200)
@@ -120,7 +129,7 @@ test("enterprise startup and auth use gh credentials without a GitHub.com auth f
 
 test("enterprise startup fails safely when gh is missing, instead of reading GitHub.com credentials", async (t) => {
   const env = {
-    ...await environment(t), COPILOT_GITHUB_HOST: "microsoft.ghe.com",
+    ...await enterpriseEnvironment(t), COPILOT_GITHUB_HOST: "microsoft.ghe.com",
     NODE_OPTIONS: `--import=${enterpriseFixture}`, TEST_GH_MISSING: "1",
   }
   await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "github-com-fixture-token" })

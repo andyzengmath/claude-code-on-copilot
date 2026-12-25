@@ -98,7 +98,7 @@ GitHub Copilot CLI and VS Code can also sign in with Microsoft Entra ID directly
 
 ### Enterprise accounts
 
-For GitHub Enterprise Cloud accounts hosted at `SUBDOMAIN.ghe.com`, install [GitHub CLI](https://cli.github.com/) (`gh`) and set `COPILOT_GITHUB_HOST` for both authentication and the proxy. From an updated clone, on Windows:
+For GitHub Enterprise Cloud accounts hosted at `SUBDOMAIN.ghe.com`, install a recent [GitHub CLI](https://cli.github.com/) (`gh`) supporting `gh auth status --active --json hosts`, and set `COPILOT_GITHUB_HOST` for both authentication and the proxy. It must be installed on an absolute `PATH` entry outside the working directory and `node_modules/.bin`; the proxy resolves its absolute executable path rather than allowing a project-local `gh` to run. From an updated clone, on Windows:
 
 ```powershell
 $env:COPILOT_GITHUB_HOST = "microsoft.ghe.com"
@@ -115,6 +115,8 @@ node scripts/proxy.mjs
 ```
 
 Authentication uses GitHub CLI's enterprise device sign-in, not OpenCode's GitHub.com OAuth app. It keeps the enterprise credentials in GitHub CLI's credential store, separate from `COPILOT_AUTH_FILE`. Enterprise commands ignore inherited `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, and `GITHUB_ENTERPRISE_TOKEN`, so they use the stored account rather than a shell's token override. The proxy checks and refreshes them through `gh` at most once a minute, coalescing concurrent checks and caching failed checks for one minute, and sends catalog, inference, and hosted-search requests to `https://copilot-api.YOURSUBDOMAIN.ghe.com`. A caller stops waiting after 30 seconds, but `gh` can finish an in-progress credential rotation; later callers share that operation rather than starting competing refreshes. A failed credential check does not fall back to your GitHub.com account. The host must be `github.com` or a single-label `*.ghe.com` hostname, without a scheme, port, or path; GitHub Enterprise Server is not supported.
+
+If a credential refresh remains unfinished after 30 seconds, new requests fail immediately with a message to wait for `gh` to finish; they do not add more waiters or start competing refreshes. The proxy resumes using the result once it finishes. A standalone authentication or startup command may remain alive until its `gh` child finishes, even after reporting a timeout, because killing credential rotation can lose the sign-in. If it stays stalled, check the GitHub CLI process before restarting the proxy; do not repeatedly start authentication while a refresh is running.
 
 **Use direct Node mode.** Docker and the Docker-first `launch` command do not support enterprise credentials; `launch` refuses an enterprise host before reusing any proxy. The package command without a subcommand also supports direct enterprise mode. Start Claude Code separately as under [Windows (PowerShell)](#windows-powershell) or [Run the proxy yourself](#run-the-proxy-yourself), or configure [Orca](#desktop-apps-such-as-orca). Its local URL and key do not change. The host variable belongs to the proxy, not to Claude Code or Orca.
 

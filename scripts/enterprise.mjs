@@ -1,20 +1,51 @@
 import { execFile, spawn } from "node:child_process"
 import { once } from "node:events"
+import { accessSync, constants, realpathSync, statSync } from "node:fs"
+import { posix, win32 } from "node:path"
 import { promisify } from "node:util"
 
 const execute = promisify(execFile)
 const commandOptions = { maxBuffer: 64 * 1024, windowsHide: true }
+
+export function findGithubCli(env = process.env, {
+  platform = process.platform, cwd = process.cwd(), realpath = realpathSync,
+  executable = (file) => { accessSync(file, constants.X_OK); return statSync(file).isFile() },
+} = {}) {
+  const path = platform === "win32" ? win32 : posix
+  const insideCwd = (file) => {
+    const relative = path.relative(path.resolve(cwd), file)
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+  }
+  const searchPath = Object.entries(env).find(([name]) => platform === "win32" ? /^path$/i.test(name) : name === "PATH")?.[1] ?? ""
+  for (let directory of searchPath.split(platform === "win32" ? ";" : ":")) {
+    directory = directory.replace(/^"(.*)"$/, "$1")
+    if (!path.isAbsolute(directory) || /(?:^|[\\/])node_modules[\\/]\.bin(?:[\\/]|$)/i.test(directory)) continue
+    const file = path.resolve(directory, platform === "win32" ? "gh.exe" : "gh")
+    if (insideCwd(file)) continue
+    try {
+      const resolved = realpath(file)
+      if (!insideCwd(resolved) && executable(resolved)) return resolved
+    } catch {}
+  }
+  throw commandError({ code: "ENOENT" }, "")
+}
 
 function commandEnvironment(env = process.env) {
   return Object.fromEntries(Object.entries(env).filter(([name]) =>
     !/^(?:GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|GH_DEBUG)$/i.test(name)))
 }
 
+function refreshPendingError() {
+  const error = new Error("Enterprise GitHub credential refresh is still running; wait for gh to finish, then restart the proxy if it remains stalled")
+  error.code = "ERR_ENTERPRISE_REFRESH_PENDING"
+  return error
+}
+
 async function waitForCommand(promise, host, waitMs) {
   let timer
   try {
     return await Promise.race([promise, new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(commandError({}, host)), waitMs)
+      timer = setTimeout(() => reject(refreshPendingError()), waitMs)
     })])
   } finally { clearTimeout(timer) }
 }
@@ -39,11 +70,14 @@ function commandError(error, host) {
   return failure
 }
 
-export function createEnterpriseTokenProvider(host, { exec = execute, now = Date.now, env = process.env, waitMs = 30000 } = {}) {
+export function createEnterpriseTokenProvider(host, {
+  exec = execute, now = Date.now, env = process.env, waitMs = 30000, ghPath,
+} = {}) {
   host = validateGithubHost(host)
   if (host === "github.com") throw new Error("Enterprise credentials require a *.ghe.com host")
-  let cachedToken, cachedError, checkedAt, pending
+  let cachedToken, cachedError, checkedAt, pending, stalled = false
   return async () => {
+    if (pending && stalled) throw refreshPendingError()
     if (checkedAt !== undefined && now() - checkedAt < 60000) {
       if (cachedError) throw cachedError
       return cachedToken
@@ -52,8 +86,9 @@ export function createEnterpriseTokenProvider(host, { exec = execute, now = Date
       try {
         // gh api renews expiring credentials before gh auth token reads them.
         const options = { ...commandOptions, env: commandEnvironment(env) }
-        await exec("gh", ["api", "--hostname", host, "user", "--silent"], options)
-        const { stdout } = await exec("gh", ["auth", "token", "--hostname", host], options)
+        const command = ghPath ?? findGithubCli(env)
+        await exec(command, ["api", "--hostname", host, "user", "--silent"], options)
+        const { stdout } = await exec(command, ["auth", "token", "--hostname", host], options)
         const token = stdout.trim()
         if (!token || /[^\x21-\x7e]/.test(token)) throw new Error("Invalid enterprise token")
         cachedToken = token
@@ -67,26 +102,37 @@ export function createEnterpriseTokenProvider(host, { exec = execute, now = Date
         checkedAt = now()
         throw cachedError
       }
-    })().finally(() => { pending = undefined })
+    })().finally(() => { pending = undefined; stalled = false })
     // A caller may stop waiting, but never kill gh during credential rotation.
-    return waitForCommand(pending, host, waitMs)
+    try {
+      return await waitForCommand(pending, host, waitMs)
+    } catch (error) {
+      if (error.code === "ERR_ENTERPRISE_REFRESH_PENDING" && pending) stalled = true
+      throw error
+    }
   }
 }
 
 export async function signInEnterprise(host, {
-  switchAccount = false, exec = execute, spawnImpl = spawn, env = process.env, waitMs = 30000,
+  switchAccount = false, exec = execute, spawnImpl = spawn, env = process.env, waitMs = 30000, ghPath,
 } = {}) {
   host = validateGithubHost(host)
   const options = { ...commandOptions, env: commandEnvironment(env) }
+  const command = ghPath ?? findGithubCli(env)
   if (!switchAccount) {
     try {
-      const { stdout } = await waitForCommand(exec("gh",
+      const { stdout } = await waitForCommand(exec(command,
         ["auth", "status", "--active", "--hostname", host, "--json", "hosts"], options), host, waitMs)
-      const accounts = JSON.parse(stdout).hosts?.[host] ?? []
+      const { hosts } = JSON.parse(stdout)
+      if (!hosts || typeof hosts !== "object" || Array.isArray(hosts) ||
+          (Object.hasOwn(hosts, host) && !Array.isArray(hosts[host]))) throw new Error("Malformed GitHub CLI status")
+      const accounts = hosts[host] ?? []
+      if (accounts.some((account) => !account || typeof account !== "object")) throw new Error("Malformed GitHub CLI account")
       if (accounts.some((account) => account.active && account.state === "success")) return
       if (accounts.length) throw new Error("Enterprise account verification failed")
     } catch (error) {
       // Only a confirmed absence of credentials should open a browser automatically.
+      if (error.code === "ERR_ENTERPRISE_REFRESH_PENDING") throw error
       if (error.code !== 1 || !/^You are not logged into any accounts\b/.test(error.stderr ?? "")) {
         throw commandError(error, host)
       }
@@ -94,7 +140,7 @@ export async function signInEnterprise(host, {
   }
   let child
   try {
-    child = spawnImpl("gh", ["auth", "login", "--hostname", host, "--web", "--git-protocol", "https", "--skip-ssh-key"],
+    child = spawnImpl(command, ["auth", "login", "--hostname", host, "--web", "--skip-ssh-key"],
       { stdio: "inherit", env: options.env })
     const [code] = await once(child, "exit")
     if (code !== 0) throw new Error("Enterprise sign-in did not complete")
