@@ -83,6 +83,18 @@ test("enterprise stalled-refresh responses advise waiting, never competing reaut
   assert.equal((await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })).status, 200)
 })
 
+test("unexpected null or undefined credential rejections remain sanitized non-retryable 503 responses", async (t) => {
+  for (const value of [null, undefined]) {
+    const f = await fixture(t, () => assert.fail("no upstream expected"), {
+      tokenProvider: async () => { throw value },
+    })
+    const response = await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })
+    assert.equal(response.status, 503)
+    assert.equal(response.headers.get("x-should-retry"), "false")
+    assert.match((await response.json()).error.message, /cannot read the saved GitHub sign-in/)
+  }
+})
+
 test("model spelling normalization never substitutes a different version", () => {
   assert.equal(proxy.mapModel("claude-sonnet-4-5-20250929"), "claude-sonnet-4.5")
   assert.equal(proxy.mapModel("claude-opus-4-8-latest"), "claude-opus-4.8")

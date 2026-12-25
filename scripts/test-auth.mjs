@@ -1,7 +1,9 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
-import { readFile, writeFile, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, writeFile, rm, unlink } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { execFileAsync, TOKEN, OTHER_TOKEN, credentials, fixture } from "./test-helpers/credentials.mjs"
 import { EventEmitter } from "node:events"
@@ -219,6 +221,35 @@ test("enterprise gh resolution excludes current, relative, empty, and node_modul
       ...options, realpath: (file) => file === cwd ? trusted : windows ? "C:\\trusted\\gh.exe" : "/trusted/gh",
     }), /GitHub CLI/, "canonical working directories are excluded too")
   }
+})
+
+test("enterprise credentials recover after an upgraded gh executable replaces the cached path", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "copilot-enterprise-upgrade-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const first = join(directory, "v1"), second = join(directory, "v2")
+  await mkdir(first)
+  await mkdir(second)
+  const executable = process.platform === "win32" ? "gh.exe" : "gh"
+  await writeFile(join(first, executable), "fixture executable", { mode: 0o755 })
+  let time = 0
+  const commands = []
+  const provider = enterpriseProvider("microsoft.ghe.com", {
+    env: { PATH: [first, second].join(process.platform === "win32" ? ";" : ":") },
+    now: () => time,
+    exec: async (command) => {
+      commands.push(command)
+      if (!existsSync(command)) throw Object.assign(new Error("fixture executable replaced"), { code: "ENOENT" })
+      return { stdout: OTHER_TOKEN }
+    },
+  })
+  assert.equal(await provider(), OTHER_TOKEN)
+  await unlink(join(first, executable))
+  await writeFile(join(second, executable), "fixture replacement", { mode: 0o755 })
+  time = 60000
+  await assert.rejects(provider(), /GitHub CLI/)
+  time = 120000
+  assert.equal(await provider(), OTHER_TOKEN)
+  assert.equal(commands.at(-1), join(second, executable))
 })
 
 // The developer's own settings, such as COPILOT_OAUTH_CLIENT_ID for another

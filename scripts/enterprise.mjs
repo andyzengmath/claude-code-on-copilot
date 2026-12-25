@@ -72,14 +72,14 @@ export function copilotBaseUrl(host) {
 }
 
 function commandError(error, host) {
-  if (error.code === "ERR_ENTERPRISE_PATH") {
+  if (error?.code === "ERR_ENTERPRISE_PATH") {
     return Object.assign(new Error("Enterprise sign-in cannot run from a working directory containing the PATH delimiter; move to another directory"),
       { code: "ERR_ENTERPRISE_PATH" })
   }
-  const failure = new Error(error.code === "ENOENT"
+  const failure = new Error(error?.code === "ENOENT"
     ? "GitHub CLI (gh) is required for enterprise sign-in; install it first"
     : `Cannot read enterprise GitHub sign-in; run gh auth login --hostname ${host} --web`)
-  failure.code = error.code === "ENOENT" ? "ENOENT" : "ERR_ENTERPRISE_AUTH"
+  failure.code = error?.code === "ENOENT" ? "ENOENT" : "ERR_ENTERPRISE_AUTH"
   return failure
 }
 
@@ -111,6 +111,7 @@ export function createEnterpriseTokenProvider(host, {
         return token
       } catch (error) {
         // Child-process errors include stdout/stderr, which may contain tokens.
+        if (error?.code === "ENOENT" && ghPath === undefined) command = undefined
         cachedToken = undefined
         cachedError = commandError(error, host)
         checkedAt = now()

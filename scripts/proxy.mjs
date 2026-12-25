@@ -283,7 +283,7 @@ export function createProxyServer({
     try {
       return await readToken()
     } catch (error) {
-      if (error.code === "ERR_ENTERPRISE_REFRESH_PENDING") {
+      if (error?.code === "ERR_ENTERPRISE_REFRESH_PENDING") {
         const message = "Enterprise GitHub credential refresh is still running. Wait for gh to finish; do not start another sign-in. If it stays stalled, check gh before restarting the proxy."
         logger.error(message)
         const failure = new ProxyError(503, message, "api_error", { "x-should-retry": "false" })
