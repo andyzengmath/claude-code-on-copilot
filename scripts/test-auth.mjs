@@ -4,9 +4,102 @@ import { existsSync } from "node:fs"
 import { readFile, writeFile, rm } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { execFileAsync, TOKEN, OTHER_TOKEN, credentials, fixture } from "./test-helpers/credentials.mjs"
+import { EventEmitter } from "node:events"
+import { copilotBaseUrl, createEnterpriseTokenProvider, signInEnterprise } from "./enterprise.mjs"
+import { readConfig } from "./config.mjs"
 
 const authUrl = new URL("./auth.mjs", import.meta.url)
 const cliFile = fileURLToPath(new URL("./cli.mjs", import.meta.url))
+
+test("enterprise hosts select only their own Copilot endpoint and reject ambiguous hosts", () => {
+  assert.equal(copilotBaseUrl(readConfig({}).githubHost), "https://api.githubcopilot.com")
+  assert.equal(copilotBaseUrl(readConfig({ COPILOT_GITHUB_HOST: "Microsoft.ghe.com" }).githubHost),
+    "https://copilot-api.microsoft.ghe.com")
+  for (const host of ["", "https://microsoft.ghe.com", "microsoft.ghe.com:443", "microsoft.ghe.com/path",
+    "microsoft.ghe.com.attacker.test", "user@microsoft.ghe.com", "other.example.com", "-bad.ghe.com", "a.b.ghe.com"]) {
+    assert.throws(() => readConfig({ COPILOT_GITHUB_HOST: host }), /COPILOT_GITHUB_HOST/)
+  }
+})
+
+test("enterprise tokens refresh through gh api before retrieval, coalesce requests, and renew after one minute", async () => {
+  let time = 0, generation = 0
+  const calls = []
+  const provider = createEnterpriseTokenProvider("microsoft.ghe.com", {
+    now: () => time,
+    exec: async (command, args, options) => {
+      calls.push(args)
+      assert.equal(command, "gh")
+      assert.equal(options.timeout, 30000)
+      if (args[0] === "api") { generation++; return { stdout: "" } }
+      return { stdout: `enterprise-fixture-${generation}\n` }
+    },
+  })
+  assert.deepEqual(await Promise.all([provider(), provider()]), ["enterprise-fixture-1", "enterprise-fixture-1"])
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[0], ["api", "--hostname", "microsoft.ghe.com", "user", "--silent"])
+  assert.deepEqual(calls[1], ["auth", "token", "--hostname", "microsoft.ghe.com"])
+  time = 59999
+  assert.equal(await provider(), "enterprise-fixture-1")
+  assert.equal(calls.length, 2)
+  time = 60000
+  assert.equal(await provider(), "enterprise-fixture-2")
+  assert.equal(calls.length, 4)
+})
+
+test("failed enterprise refresh never uses stale tokens or exposes command output, and can recover", async () => {
+  let time = 0, fail = false
+  const provider = createEnterpriseTokenProvider("microsoft.ghe.com", {
+    now: () => time,
+    exec: async (command, args) => {
+      if (fail) throw Object.assign(new Error(`stderr contains ${TOKEN}`), { stdout: TOKEN, stderr: TOKEN })
+      return { stdout: args[0] === "api" ? "" : OTHER_TOKEN }
+    },
+  })
+  assert.equal(await provider(), OTHER_TOKEN)
+  time = 60000
+  fail = true
+  await assert.rejects(provider(), (error) => {
+    assert.match(error.message, /gh auth login --hostname microsoft.ghe.com/)
+    assert.equal(error.message.includes(TOKEN), false)
+    assert.equal(error.cause, undefined)
+    return true
+  })
+  fail = false
+  assert.equal(await provider(), OTHER_TOKEN)
+  const missingGh = createEnterpriseTokenProvider("microsoft.ghe.com", {
+    exec: async () => { throw Object.assign(new Error(TOKEN), { code: "ENOENT" }) },
+  })
+  await assert.rejects(missingGh(), /GitHub CLI \(gh\) is required/)
+})
+
+test("invalid enterprise token output fails without exposing the output", async () => {
+  for (const stdout of ["", "token\nother-token", "token with spaces", "\0secret"]) {
+    const provider = createEnterpriseTokenProvider("microsoft.ghe.com", {
+      exec: async () => ({ stdout }),
+    })
+    await assert.rejects(provider(), /Cannot read enterprise GitHub sign-in/)
+  }
+})
+
+test("enterprise sign-in reuses gh credentials unless switching, and sends device login to the selected host", async () => {
+  let logins = 0
+  const spawnImpl = (command, args, options) => {
+    logins++
+    assert.equal(command, "gh")
+    assert.deepEqual(args, ["auth", "login", "--hostname", "microsoft.ghe.com", "--web", "--git-protocol", "https", "--skip-ssh-key"])
+    assert.equal(options.stdio, "inherit")
+    const child = new EventEmitter()
+    process.nextTick(() => child.emit("exit", 0))
+    return child
+  }
+  const exec = async () => ({ stdout: "" })
+  await signInEnterprise("microsoft.ghe.com", { exec, spawnImpl })
+  assert.equal(logins, 0)
+  await signInEnterprise("microsoft.ghe.com", { switchAccount: true, exec, spawnImpl })
+  assert.equal(logins, 1)
+  await signInEnterprise("microsoft.ghe.com", { exec: async () => { throw new Error("not signed in") }, spawnImpl })
+  assert.equal(logins, 2)
+})
 
 // The developer's own settings, such as COPILOT_OAUTH_CLIENT_ID for another
 // OAuth app, would change what sign-in does here and in the commands these

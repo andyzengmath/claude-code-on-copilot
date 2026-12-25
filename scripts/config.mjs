@@ -1,3 +1,5 @@
+import { validateGithubHost } from "./enterprise.mjs"
+
 // Search providers that WEBSEARCH_PROVIDER can move to the front of the chain.
 export const PREFERRED_SEARCH_PROVIDERS = Object.freeze(["github", "exa", "parallel"])
 
@@ -33,6 +35,7 @@ const numbers = {
 }
 
 const strings = {
+  githubHost: ["COPILOT_GITHUB_HOST", "github.com"],
   host: ["COPILOT_PROXY_HOST", "127.0.0.1"],
   transport: ["COPILOT_TRANSPORT", "auto"],
   editorVersion: ["COPILOT_EDITOR_VERSION", "vscode/1.99.0"],
@@ -127,6 +130,7 @@ export function readConfig(env = process.env, overrides = {}) {
     if (![true, false, "0", "1"].includes(value)) throw new Error(`${name} must be 0 or 1`)
     config[property] = value === true || value === "1"
   }
+  config.githubHost = validateGithubHost(config.githubHost)
   if (!config.host.trim()) throw new Error("COPILOT_PROXY_HOST must not be empty")
   if (!["auto", "messages", "chat"].includes(config.transport)) {
     throw new Error("COPILOT_TRANSPORT must be auto, messages, or chat")

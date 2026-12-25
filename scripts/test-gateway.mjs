@@ -19,6 +19,44 @@ const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) 
 // stream before the test writes to it.
 const silentUpstreamMs = 60000
 
+test("enterprise host routes catalog, inference, and token counts to the enterprise without auth-file proofs", async (t) => {
+  const seen = []
+  const server = proxy.createProxyServer({
+    config: { githubHost: "microsoft.ghe.com" },
+    proxyKey: key,
+    tokenProvider: async () => token,
+    logger: { log() {}, warn() {}, error() {} },
+    fetchImpl: async (input, init) => {
+      const url = new URL(input)
+      assert.equal(url.origin, "https://copilot-api.microsoft.ghe.com")
+      assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${token}`)
+      seen.push(url.pathname)
+      if (url.pathname === "/models") return Response.json({ data: models })
+      if (url.pathname === "/v1/messages/count_tokens") return Response.json({ input_tokens: 12 })
+      assert.equal(url.pathname, "/v1/messages")
+      return Response.json(message())
+    },
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const base = `http://127.0.0.1:${server.address().port}`
+  const headers = { "x-api-key": key, "content-type": "application/json" }
+  const health = await (await fetch(`${base}/health?nonce=${"ab".repeat(16)}`)).json()
+  assert.ok(health.key_proof)
+  assert.equal(health.auth_proof, undefined)
+  assert.equal((await fetch(`${base}/v1/models`, { headers })).status, 200)
+  for (const route of ["/v1/messages", "/v1/messages/count_tokens"]) {
+    const response = await fetch(base + route, {
+      method: "POST", headers,
+      body: JSON.stringify({ model: models[0].id, max_tokens: 16, messages: [{ role: "user", content: "Hello" }] }),
+    })
+    assert.equal(response.status, 200)
+    await response.json()
+  }
+  assert.deepEqual(seen, ["/models", "/v1/messages", "/v1/messages/count_tokens"])
+})
+
 test("model spelling normalization never substitutes a different version", () => {
   assert.equal(proxy.mapModel("claude-sonnet-4-5-20250929"), "claude-sonnet-4.5")
   assert.equal(proxy.mapModel("claude-opus-4-8-latest"), "claude-opus-4.8")

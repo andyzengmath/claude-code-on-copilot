@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url"
 import { authFilePath, readAuthCredential, savePrivateJson } from "./credentials.mjs"
 import { USER_AGENT } from "./version.mjs"
 import { parseRetryAfterMs } from "./runtime.mjs"
+import { copilotBaseUrl, createEnterpriseTokenProvider, signInEnterprise, validateGithubHost } from "./enterprise.mjs"
 
 // OpenCode's public OAuth app: this project has none of its own, so GitHub
 // shows "OpenCode" when you authorize the sign-in (see NOTICE.md).
@@ -163,7 +164,7 @@ function unavailable(error) {
 
 async function checkCopilotAccess(token, options) {
   try {
-    const catalog = await requestJson("https://api.githubcopilot.com/models", {
+    const catalog = await requestJson(`${options.copilotBaseUrl ?? "https://api.githubcopilot.com"}/models`, {
       headers: {
         Authorization: `Bearer ${token}`,
         "User-Agent": USER_AGENT,
@@ -273,6 +274,27 @@ export async function authenticate({
 export async function main({ command, switchAccount = false } = {}) {
   const signIn = command ? `${command} auth` : "node scripts/auth.mjs"
   console.log("GitHub Copilot authentication for Claude Code\n")
+  const githubHost = validateGithubHost(process.env.COPILOT_GITHUB_HOST ?? "github.com")
+  if (githubHost !== "github.com") {
+    await signInEnterprise(githubHost, { switchAccount })
+    const token = await createEnterpriseTokenProvider(githubHost)()
+    const options = { fetchImpl: globalThis.fetch, timeoutMs: 10000, now: Date.now, copilotBaseUrl: copilotBaseUrl(githubHost) }
+    const user = await requestJson(`https://api.${githubHost}/user`, {
+      headers: { Authorization: `Bearer ${token}`, "User-Agent": USER_AGENT },
+    }, options, "Enterprise GitHub verification")
+    if (typeof user?.login !== "string" || !user.login.trim()) throw new Error("Enterprise GitHub returned an invalid user response")
+    console.log(`GitHub authenticated as: ${user.login} on ${githubHost}`)
+    const copilot = await checkCopilotAccess(token, options)
+    if (copilot.status !== "ready") {
+      console.warn(`Copilot not ready (${copilot.status}): ${copilot.message}`)
+      process.exitCode = 1
+      return
+    }
+    console.log("Copilot ready: enterprise model catalog is accessible.")
+    console.log("Enterprise credentials stay in GitHub CLI's credential store, separate from COPILOT_AUTH_FILE.")
+    console.log(`\nStart the proxy with COPILOT_GITHUB_HOST=${githubHost}: ${command ?? "node scripts/proxy.mjs"}`)
+    return
+  }
   const result = await authenticate({
     onNotice: (message) => console.log(message),
     switchAccount,

@@ -42,7 +42,9 @@ async function environment(t) {
 
 // Starts the CLI proxy with a fixture sign-in; resolves once it is listening.
 async function startProxy(t, env, file = proxyFile) {
-  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "cli-fixture-upstream-token" })
+  if (!env.COPILOT_GITHUB_HOST || env.COPILOT_GITHUB_HOST === "github.com") {
+    await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "cli-fixture-upstream-token" })
+  }
   const key = await getProxyKey({ filePath: env.COPILOT_PROXY_KEY_FILE })
   const child = spawn(process.execPath, [file], { env, stdio: ["ignore", "pipe", "pipe"] })
   const closed = new Promise((resolve) => child.once("close", resolve))
@@ -64,6 +66,79 @@ async function startProxy(t, env, file = proxyFile) {
   })
   return { key, port, output }
 }
+
+const enterpriseFixture = `data:text/javascript,${encodeURIComponent(`
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { promisify } from "node:util";
+childProcess.execFile = (file, args, options, callback) => {
+  if (file !== "gh" || !args.includes("microsoft.ghe.com")) throw new Error("unexpected command");
+  if (process.env.TEST_GH_MISSING) {
+    callback(Object.assign(new Error("fixture-private-token"), {code: "ENOENT"}));
+  } else {
+    callback(null, args[0] === "auth" && args[1] === "token" ? "enterprise-cli-fixture-token\\n" : "", "");
+  }
+};
+childProcess.execFile[promisify.custom] = (...args) => new Promise((resolve, reject) => {
+  childProcess.execFile(...args, (error, stdout, stderr) => error ? reject(error) : resolve({stdout, stderr}));
+});
+syncBuiltinESMExports();
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input);
+  if (!["https://api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com"].includes(url.origin)) {
+    throw new Error("unexpected upstream " + url.origin);
+  }
+  if (new Headers(init.headers).get("authorization") !== "Bearer enterprise-cli-fixture-token") {
+    throw new Error("unexpected credential");
+  }
+  if (url.pathname === "/user") return Response.json({login: "enterprise-fixture-user"});
+  if (url.pathname === "/models") return Response.json({data: [{id: "claude-sonnet-5", supported_endpoints: ["/v1/messages"]}]});
+  throw new Error("unexpected route");
+};
+`)}`
+
+test("enterprise startup and auth use gh credentials without a GitHub.com auth file, for both entry points", async (t) => {
+  for (const file of [proxyFile, cliFile]) {
+    const env = { ...await environment(t), COPILOT_GITHUB_HOST: "microsoft.ghe.com", NODE_OPTIONS: `--import=${enterpriseFixture}` }
+    const { key, port, output } = await startProxy(t, env, file)
+    const response = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { "x-api-key": key } })
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).data[0].id, "claude-sonnet-5")
+    assert.match(output.stdout, /Enterprise backend: microsoft.ghe.com/)
+    assert.equal(output.stdout.includes("enterprise-cli-fixture-token"), false)
+    assert.equal(output.stderr.includes("enterprise-cli-fixture-token"), false)
+    assert.equal(existsSync(env.COPILOT_AUTH_FILE), false)
+    const authFile = file === cliFile ? cliFile : fileURLToPath(new URL("./auth.mjs", import.meta.url))
+    const signedIn = await exec(process.execPath, [authFile, ...(file === cliFile ? ["auth"] : [])], { env, timeout: 15000 })
+    assert.match(signedIn.stdout, /GitHub authenticated as: enterprise-fixture-user on microsoft.ghe.com/)
+    assert.match(signedIn.stdout, /enterprise model catalog is accessible/)
+    assert.equal(signedIn.stdout.includes("enterprise-cli-fixture-token"), false)
+    assert.equal(existsSync(env.COPILOT_AUTH_FILE), false)
+  }
+})
+
+test("enterprise startup fails safely when gh is missing, instead of reading GitHub.com credentials", async (t) => {
+  const env = {
+    ...await environment(t), COPILOT_GITHUB_HOST: "microsoft.ghe.com",
+    NODE_OPTIONS: `--import=${enterpriseFixture}`, TEST_GH_MISSING: "1",
+  }
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "github-com-fixture-token" })
+  const failure = await exec(process.execPath, [cliFile], { env, timeout: 15000 })
+    .then(() => assert.fail("startup succeeded without gh"), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.match(failure.stderr, /GitHub CLI \(gh\) is required/)
+  assert.equal(failure.stderr.includes("fixture-private-token"), false)
+})
+
+test("enterprise launch rejects Docker-first mode before trying to reuse a proxy or start Claude", async (t) => {
+  if (process.platform === "win32" && !gitBin) { t.skip("Git Bash is unavailable"); return }
+  const env = { ...await environment(t), COPILOT_GITHUB_HOST: "microsoft.ghe.com" }
+  const failure = await exec(process.execPath, [cliFile, "launch"], { env, timeout: 15000 })
+    .then(() => assert.fail("enterprise launch succeeded"), (error) => error)
+  assert.equal(failure.code, 1)
+  assert.match(failure.stderr, /Enterprise hosts require direct Node mode/)
+  assert.equal(existsSync(env.COPILOT_PROXY_KEY_FILE), false)
+})
 
 async function listen(server, port, host) {
   server.listen(port, host)
