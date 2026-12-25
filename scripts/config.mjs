@@ -63,7 +63,7 @@ const aliases = { WEBSEARCH_PROVIDER: "WEB_SEARCH_PROVIDER" }
 const knownNames = new Set([
   ...Object.values(numbers).map(([name]) => name), ...Object.values(strings).map(([name]) => name),
   ...booleans.map(([, name]) => name), ...Object.values(aliases),
-  "COPILOT_AUTH_FILE", "COPILOT_PROXY_KEY_FILE", "COPILOT_OAUTH_CLIENT_ID",
+  "COPILOT_AUTH_FILE", "COPILOT_PROXY_KEY_FILE", "COPILOT_OAUTH_CLIENT_ID", "COPILOT_GH_HOST",
 ])
 // Names shaped like a setting: a setting prefix, or a COPILOT_ name with the
 // _MS or _BYTES ending of the proxy's limits, which GitHub Copilot CLI's names lack.

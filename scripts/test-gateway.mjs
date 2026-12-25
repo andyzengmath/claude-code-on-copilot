@@ -19,6 +19,16 @@ const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) 
 // stream before the test writes to it.
 const silentUpstreamMs = 60000
 
+test("enterprise catalog and inference use the enterprise Copilot endpoint", async (t) => {
+  const f = await fixture(t, () => Response.json(message()), { githubHost: "microsoft.ghe.com" })
+  const response = await f.request()
+  assert.equal(response.status, 200)
+  await response.json()
+  assert.deepEqual(f.calls.map(({ url }) => url.origin), [
+    "https://copilot-api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com",
+  ])
+})
+
 test("model spelling normalization never substitutes a different version", () => {
   assert.equal(proxy.mapModel("claude-sonnet-4-5-20250929"), "claude-sonnet-4.5")
   assert.equal(proxy.mapModel("claude-opus-4-8-latest"), "claude-opus-4.8")

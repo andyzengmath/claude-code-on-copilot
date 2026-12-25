@@ -4,6 +4,7 @@ import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
+import { normalizeGitHubHost } from "./github-host.mjs"
 
 const execFileAsync = promisify(execFile)
 
@@ -193,10 +194,22 @@ export async function readAuthToken(filePath = authFilePath()) {
   return readPrivateString(filePath, "access_token", "authentication credential")
 }
 
-/** The saved sign-in's token, and the client ID of the OAuth app that issued it if the file records one. */
+/** The saved sign-in and its optional OAuth app and GitHub host metadata. */
 export async function readAuthCredential(filePath = authFilePath()) {
   const value = await readPrivateJson(filePath, "access_token", "authentication credential")
-  return { accessToken: value.access_token, clientId: typeof value.client_id === "string" ? value.client_id : undefined }
+  let githubHost
+  if (value.github_host !== undefined) {
+    try {
+      githubHost = normalizeGitHubHost(value.github_host)
+    } catch {
+      throw storageError("Invalid authentication credential: github_host must name github.com or a SUBDOMAIN.ghe.com HTTPS host.", "ERR_CREDENTIAL_FORMAT")
+    }
+  }
+  return {
+    accessToken: value.access_token,
+    clientId: typeof value.client_id === "string" ? value.client_id : undefined,
+    ...(githubHost ? { githubHost } : {}),
+  }
 }
 
 function windowsSystem32() {

@@ -92,7 +92,14 @@ If your organization requires a registered device, Microsoft Entra ID may show a
 
 To switch to another account later, or to keep a managed account next to a personal one, see [Switching accounts](#switching-accounts).
 
-This covers managed users on GitHub.com. GitHub Enterprise Cloud with data residency, whose accounts sign in at `SUBDOMAIN.ghe.com`, isn't supported: the sign-in and the proxy use only GitHub.com's endpoints, github.com, api.github.com and api.githubcopilot.com.
+For GitHub Enterprise Cloud with data residency (`SUBDOMAIN.ghe.com`), set `COPILOT_GH_HOST` when signing in and keep the enterprise credential in its own file:
+
+```bash
+COPILOT_GH_HOST=company.ghe.com COPILOT_AUTH_FILE=~/.claude-copilot-auth-work.json node scripts/auth.mjs
+COPILOT_AUTH_FILE=~/.claude-copilot-auth-work.json ./scripts/launch.sh
+```
+
+The sign-in uses the enterprise's device flow and API, and saves the host with its credential. The proxy reads that host at startup and routes model discovery, inference and GitHub-hosted search to `https://copilot-api.SUBDOMAIN.ghe.com`; old credentials without a host still use GitHub.com. Restart the proxy when changing between GitHub.com and an enterprise host: an already-running proxy refuses a credential for another host rather than sending its token to the wrong endpoint. Self-hosted GitHub Enterprise Server is not supported.
 
 GitHub Copilot CLI and VS Code can also sign in with Microsoft Entra ID directly ([changelog](https://blog.github.com/changelog/2026-11-17-github-copilot-cli-adds-microsoft-entra-sign-in-as-a-preview/)). That sign-in uses [Enterprise-Managed Authorization](https://docs.github.com/enterprise-cloud@latest/admin/managing-iam/configuring-authentication-for-enterprise-managed-users/about-enterprise-managed-authorization), which GitHub currently limits to those apps, so the proxy can't reuse it. Copilot CLI's Microsoft 365 Copilot license option sends requests to Microsoft 365 instead of GitHub Copilot and isn't supported by the proxy.
 
