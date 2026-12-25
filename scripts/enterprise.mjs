@@ -12,19 +12,28 @@ export function findGithubCli(env = process.env, {
   executable = (file) => { accessSync(file, constants.X_OK); return statSync(file).isFile() },
 } = {}) {
   const path = platform === "win32" ? win32 : posix
+  const roots = [path.resolve(cwd)]
+  try { roots.push(path.resolve(realpath(cwd))) } catch {}
+  if (roots.some((root) => root.includes(platform === "win32" ? ";" : ":"))) {
+    throw Object.assign(new Error("Enterprise sign-in cannot run from a working directory containing the PATH delimiter; move to another directory"),
+      { code: "ERR_ENTERPRISE_PATH" })
+  }
+  const excluded = (file) => /(?:^|[\\/])node_modules[\\/]\.bin(?:[\\/]|$)/i.test(file)
   const insideCwd = (file) => {
-    const relative = path.relative(path.resolve(cwd), file)
-    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+    return roots.some((root) => {
+      const relative = path.relative(root, file)
+      return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+    })
   }
   const searchPath = Object.entries(env).find(([name]) => platform === "win32" ? /^path$/i.test(name) : name === "PATH")?.[1] ?? ""
   for (let directory of searchPath.split(platform === "win32" ? ";" : ":")) {
     directory = directory.replace(/^"(.*)"$/, "$1")
-    if (!path.isAbsolute(directory) || /(?:^|[\\/])node_modules[\\/]\.bin(?:[\\/]|$)/i.test(directory)) continue
+    if (!path.isAbsolute(directory) || excluded(directory)) continue
     const file = path.resolve(directory, platform === "win32" ? "gh.exe" : "gh")
     if (insideCwd(file)) continue
     try {
       const resolved = realpath(file)
-      if (!insideCwd(resolved) && executable(resolved)) return resolved
+      if (!excluded(resolved) && !insideCwd(resolved) && executable(resolved)) return resolved
     } catch {}
   }
   throw commandError({ code: "ENOENT" }, "")
@@ -63,9 +72,13 @@ export function copilotBaseUrl(host) {
 }
 
 function commandError(error, host) {
+  if (error.code === "ERR_ENTERPRISE_PATH") {
+    return Object.assign(new Error("Enterprise sign-in cannot run from a working directory containing the PATH delimiter; move to another directory"),
+      { code: "ERR_ENTERPRISE_PATH" })
+  }
   const failure = new Error(error.code === "ENOENT"
     ? "GitHub CLI (gh) is required for enterprise sign-in; install it first"
-    : `Cannot read enterprise GitHub sign-in; run gh auth login --hostname ${host} --web --git-protocol https`)
+    : `Cannot read enterprise GitHub sign-in; run gh auth login --hostname ${host} --web`)
   failure.code = error.code === "ENOENT" ? "ENOENT" : "ERR_ENTERPRISE_AUTH"
   return failure
 }
@@ -75,6 +88,7 @@ export function createEnterpriseTokenProvider(host, {
 } = {}) {
   host = validateGithubHost(host)
   if (host === "github.com") throw new Error("Enterprise credentials require a *.ghe.com host")
+  let command = ghPath
   let cachedToken, cachedError, checkedAt, pending, stalled = false
   return async () => {
     if (pending && stalled) throw refreshPendingError()
@@ -86,7 +100,7 @@ export function createEnterpriseTokenProvider(host, {
       try {
         // gh api renews expiring credentials before gh auth token reads them.
         const options = { ...commandOptions, env: commandEnvironment(env) }
-        const command = ghPath ?? findGithubCli(env)
+        command ??= findGithubCli(env)
         await exec(command, ["api", "--hostname", host, "user", "--silent"], options)
         const { stdout } = await exec(command, ["auth", "token", "--hostname", host], options)
         const token = stdout.trim()
@@ -125,10 +139,13 @@ export async function signInEnterprise(host, {
         ["auth", "status", "--active", "--hostname", host, "--json", "hosts"], options), host, waitMs)
       const { hosts } = JSON.parse(stdout)
       if (!hosts || typeof hosts !== "object" || Array.isArray(hosts) ||
+          Object.keys(hosts).some((key) => key !== host) ||
           (Object.hasOwn(hosts, host) && !Array.isArray(hosts[host]))) throw new Error("Malformed GitHub CLI status")
       const accounts = hosts[host] ?? []
-      if (accounts.some((account) => !account || typeof account !== "object")) throw new Error("Malformed GitHub CLI account")
-      if (accounts.some((account) => account.active && account.state === "success")) return
+      if (accounts.some((account) => !account || typeof account.active !== "boolean" || typeof account.state !== "string")) {
+        throw new Error("Malformed GitHub CLI account")
+      }
+      if (accounts.some((account) => account.active === true && account.state === "success")) return
       if (accounts.length) throw new Error("Enterprise account verification failed")
     } catch (error) {
       // Only a confirmed absence of credentials should open a browser automatically.

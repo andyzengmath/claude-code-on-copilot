@@ -120,6 +120,8 @@ If a credential refresh remains unfinished after 30 seconds, new requests fail i
 
 **Use direct Node mode.** Docker and the Docker-first `launch` command do not support enterprise credentials; `launch` refuses an enterprise host before reusing any proxy. The package command without a subcommand also supports direct enterprise mode. Start Claude Code separately as under [Windows (PowerShell)](#windows-powershell) or [Run the proxy yourself](#run-the-proxy-yourself), or configure [Orca](#desktop-apps-such-as-orca). Its local URL and key do not change. The host variable belongs to the proxy, not to Claude Code or Orca.
 
+Enterprise routing does not disable third-party provider search. Set `WEB_SEARCH_THIRD_PARTY=0` before starting the proxy when enterprise policy requires GitHub-only provider search; this limits provider fallback, not Copilot's hosted search.
+
 To change the enterprise account, stop the proxy, run `node scripts/auth.mjs --switch` with the same host set, and restart it: a running proxy can retain its previous account for up to a minute. To change hosts, stop your proxy and restart it with the new `COPILOT_GITHUB_HOST`; unsetting it restores the default GitHub.com backend and its saved auth file. Export the host before **every** enterprise startup; without it, the proxy selects GitHub.com. Enterprise health proofs bind the selected host into the HMAC (`claude-code-copilot health <nonce> <host>`), so even older GitHub.com launchers refuse to reuse an enterprise proxy with the same local key. The nonce response also identifies that host as `github_host`.
 
 ### Switching accounts

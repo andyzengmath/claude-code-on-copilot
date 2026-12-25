@@ -283,6 +283,13 @@ export function createProxyServer({
     try {
       return await readToken()
     } catch (error) {
+      if (error.code === "ERR_ENTERPRISE_REFRESH_PENDING") {
+        const message = "Enterprise GitHub credential refresh is still running. Wait for gh to finish; do not start another sign-in. If it stays stalled, check gh before restarting the proxy."
+        logger.error(message)
+        const failure = new ProxyError(503, message, "api_error", { "x-should-retry": "false" })
+        failure.logged = true
+        throw failure
+      }
       logger.error(`Cannot read the saved GitHub sign-in: ${typeof error?.code === "string" ? error.code : error?.name ?? "error"}; run ${signInCommand}`)
       const failure = new ProxyError(503, `The proxy cannot read the saved GitHub sign-in. Run ${signInCommand} to sign in again.`,
         "api_error", { "x-should-retry": "false" })

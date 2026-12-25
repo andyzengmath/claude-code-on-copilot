@@ -59,6 +59,30 @@ test("enterprise host routes catalog, inference, and token counts to the enterpr
   assert.deepEqual(seen, ["/models", "/v1/messages", "/v1/messages/count_tokens"])
 })
 
+test("enterprise stalled-refresh responses advise waiting, never competing reauthentication", async (t) => {
+  let pending = true
+  const logs = []
+  const f = await fixture(t, () => assert.fail("no inference expected"), {
+    config: { githubHost: "microsoft.ghe.com" },
+    tokenProvider: async () => {
+      if (pending) throw Object.assign(new Error("fixture-private-token"), { code: "ERR_ENTERPRISE_REFRESH_PENDING" })
+      return token
+    },
+    logger: { log() {}, warn() {}, error: (line) => logs.push(line) },
+  })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })
+    assert.equal(response.status, 503)
+    assert.equal(response.headers.get("x-should-retry"), "false")
+    const text = await response.text()
+    assert.match(text, /Wait for gh to finish/)
+    assert.doesNotMatch(text, /Run .*auth|sign in again|fixture-private-token/)
+  }
+  assert.ok(logs.every((line) => !line.includes("fixture-private-token") && !line.includes("run node")))
+  pending = false
+  assert.equal((await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })).status, 200)
+})
+
 test("model spelling normalization never substitutes a different version", () => {
   assert.equal(proxy.mapModel("claude-sonnet-4-5-20250929"), "claude-sonnet-4.5")
   assert.equal(proxy.mapModel("claude-opus-4-8-latest"), "claude-opus-4.8")

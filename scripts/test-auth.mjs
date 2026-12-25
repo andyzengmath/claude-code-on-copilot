@@ -150,7 +150,11 @@ test("enterprise callers can time out without killing or duplicating an unfinish
   })
   await assert.rejects(provider(), /credential refresh is still running/)
   assert.equal(calls, 1)
-  for (let attempt = 0; attempt < 3; attempt++) await assert.rejects(provider(), /credential refresh is still running/)
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const rejected = provider().then(() => assert.fail("stalled refresh succeeded"), () => true)
+    assert.equal(await Promise.race([rejected, new Promise((resolve) => setImmediate(() => resolve(false)))]), true,
+      "a stalled refresh rejects before another event-loop turn, not after another timeout")
+  }
   assert.equal(calls, 1, "stalled refreshes fail immediately without spawning competing commands")
   release({ stdout: "" })
   await new Promise((resolve) => setImmediate(resolve))
@@ -174,7 +178,9 @@ test("enterprise status outages and verification failures never start interactiv
 
 test("malformed enterprise status is never treated as missing credentials", async () => {
   for (const body of [{}, { hosts: null }, { hosts: [] }, { hosts: { "microsoft.ghe.com": null } },
-    { hosts: { "microsoft.ghe.com": [null] } }]) {
+    { hosts: { "microsoft.ghe.com": [null] } },
+    { hosts: { "microsoft.ghe.com": [{ active: "false", state: "success" }] } },
+    { hosts: { "other.ghe.com": [{ active: true, state: "success" }] } }]) {
     let loginAttempts = 0
     await assert.rejects(signInEnterprise("microsoft.ghe.com", {
       exec: async () => ({ stdout: JSON.stringify(body) }),
@@ -202,6 +208,16 @@ test("enterprise gh resolution excludes current, relative, empty, and node_modul
     assert.throws(() => findGithubCli({ PATH: trusted }, {
       ...options, realpath: () => windows ? "C:\\project\\gh.exe" : "/project/gh",
     }), /GitHub CLI/, "symlinks back into the project are refused")
+    assert.throws(() => findGithubCli({ PATH: trusted }, {
+      ...options,
+      realpath: (file) => file === cwd ? cwd : windows ? "C:\\another\\node_modules\\.bin\\gh.exe" : "/another/node_modules/.bin/gh",
+    }), /GitHub CLI/, "canonical paths into another project's node_modules/.bin are refused")
+    assert.throws(() => findGithubCli({ PATH: trusted }, {
+      ...options, cwd: windows ? "C:\\project;injected" : "/project:injected",
+    }), /PATH delimiter/)
+    assert.throws(() => findGithubCli({ PATH: trusted }, {
+      ...options, realpath: (file) => file === cwd ? trusted : windows ? "C:\\trusted\\gh.exe" : "/trusted/gh",
+    }), /GitHub CLI/, "canonical working directories are excluded too")
   }
 })
 
