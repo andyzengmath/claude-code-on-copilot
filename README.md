@@ -92,9 +92,37 @@ If your organization requires a registered device, Microsoft Entra ID may show a
 
 To switch to another account later, or to keep a managed account next to a personal one, see [Switching accounts](#switching-accounts).
 
-This covers managed users on GitHub.com. GitHub Enterprise Cloud with data residency, whose accounts sign in at `SUBDOMAIN.ghe.com`, isn't supported: the sign-in and the proxy use only GitHub.com's endpoints, github.com, api.github.com and api.githubcopilot.com.
+These steps cover managed users on GitHub.com. For accounts that sign in at `SUBDOMAIN.ghe.com`, see [Enterprise accounts](#enterprise-accounts).
 
 GitHub Copilot CLI and VS Code can also sign in with Microsoft Entra ID directly ([changelog](https://blog.github.com/changelog/2026-11-17-github-copilot-cli-adds-microsoft-entra-sign-in-as-a-preview/)). That sign-in uses [Enterprise-Managed Authorization](https://docs.github.com/enterprise-cloud@latest/admin/managing-iam/configuring-authentication-for-enterprise-managed-users/about-enterprise-managed-authorization), which GitHub currently limits to those apps, so the proxy can't reuse it. Copilot CLI's Microsoft 365 Copilot license option sends requests to Microsoft 365 instead of GitHub Copilot and isn't supported by the proxy.
+
+### Enterprise accounts
+
+For GitHub Enterprise Cloud accounts hosted at `SUBDOMAIN.ghe.com`, install a recent [GitHub CLI](https://cli.github.com/) (`gh`) supporting `gh auth status --active --json hosts`, and set `COPILOT_GITHUB_HOST` for both authentication and the proxy. It must be installed on an absolute `PATH` entry outside the working directory and `node_modules/.bin`; the proxy resolves its absolute executable path rather than allowing a project-local `gh` to run. From an updated clone, on Windows:
+
+```powershell
+$env:COPILOT_GITHUB_HOST = "microsoft.ghe.com"
+node scripts\auth.mjs
+node scripts\proxy.mjs
+```
+
+On macOS or Linux:
+
+```bash
+export COPILOT_GITHUB_HOST="YOURSUBDOMAIN.ghe.com"
+node scripts/auth.mjs
+node scripts/proxy.mjs
+```
+
+Authentication uses GitHub CLI's enterprise device sign-in, not OpenCode's GitHub.com OAuth app. It keeps the enterprise credentials in GitHub CLI's credential store, separate from `COPILOT_AUTH_FILE`. Enterprise commands ignore inherited `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, and `GITHUB_ENTERPRISE_TOKEN`, so they use the stored account rather than a shell's token override. The proxy checks and refreshes them through `gh` at most once a minute, coalescing concurrent checks and caching failed checks for one minute, and sends catalog, inference, and hosted-search requests to `https://copilot-api.YOURSUBDOMAIN.ghe.com`. A caller stops waiting after 30 seconds, but `gh` can finish an in-progress credential rotation; later callers share that operation rather than starting competing refreshes. A failed credential check does not fall back to your GitHub.com account. The host must be `github.com` or a single-label `*.ghe.com` hostname, without a scheme, port, or path; GitHub Enterprise Server is not supported.
+
+If a credential refresh remains unfinished after 30 seconds, new requests fail immediately with a message to wait for `gh` to finish; they do not add more waiters or start competing refreshes. The proxy resumes using the result once it finishes. A standalone authentication or startup command may remain alive until its `gh` child finishes, even after reporting a timeout, because killing credential rotation can lose the sign-in. If it stays stalled, check the GitHub CLI process before restarting the proxy; do not repeatedly start authentication while a refresh is running.
+
+**Use direct Node mode.** Docker and the Docker-first `launch` command do not support enterprise credentials; `launch` refuses an enterprise host before reusing any proxy. The package command without a subcommand also supports direct enterprise mode. Start Claude Code separately as under [Windows (PowerShell)](#windows-powershell) or [Run the proxy yourself](#run-the-proxy-yourself), or configure [Orca](#desktop-apps-such-as-orca). Its local URL and key do not change. The host variable belongs to the proxy, not to Claude Code or Orca.
+
+Enterprise routing does not disable third-party provider search. Set `WEB_SEARCH_THIRD_PARTY=0` before starting the proxy when enterprise policy requires GitHub-only provider search; this limits provider fallback, not Copilot's hosted search.
+
+To change the enterprise account, stop the proxy, run `node scripts/auth.mjs --switch` with the same host set, and restart it: a running proxy can retain its previous account for up to a minute. To change hosts, stop your proxy and restart it with the new `COPILOT_GITHUB_HOST`; unsetting it restores the default GitHub.com backend and its saved auth file. Export the host before **every** enterprise startup; without it, the proxy selects GitHub.com. Enterprise health proofs bind the selected host into the HMAC (`claude-code-copilot health <nonce> <host>`), so even older GitHub.com launchers refuse to reuse an enterprise proxy with the same local key. The nonce response also identifies that host as `github_host`.
 
 ### Switching accounts
 

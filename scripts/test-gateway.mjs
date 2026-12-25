@@ -19,6 +19,82 @@ const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) 
 // stream before the test writes to it.
 const silentUpstreamMs = 60000
 
+test("enterprise host routes catalog, inference, and token counts to the enterprise without auth-file proofs", async (t) => {
+  const seen = []
+  const server = proxy.createProxyServer({
+    config: { githubHost: "microsoft.ghe.com" },
+    proxyKey: key,
+    tokenProvider: async () => token,
+    logger: { log() {}, warn() {}, error() {} },
+    fetchImpl: async (input, init) => {
+      const url = new URL(input)
+      assert.equal(url.origin, "https://copilot-api.microsoft.ghe.com")
+      assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${token}`)
+      seen.push(url.pathname)
+      if (url.pathname === "/models") return Response.json({ data: models })
+      if (url.pathname === "/v1/messages/count_tokens") return Response.json({ input_tokens: 12 })
+      assert.equal(url.pathname, "/v1/messages")
+      return Response.json(message())
+    },
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const base = `http://127.0.0.1:${server.address().port}`
+  const headers = { "x-api-key": key, "content-type": "application/json" }
+  const health = await (await fetch(`${base}/health?nonce=${"ab".repeat(16)}`)).json()
+  assert.equal(health.github_host, "microsoft.ghe.com")
+  assert.equal(health.key_proof, createHmac("sha256", key).update(`claude-code-copilot health ${"ab".repeat(16)} microsoft.ghe.com`).digest("hex"))
+  assert.notEqual(health.key_proof, createHmac("sha256", key).update(`claude-code-copilot health ${"ab".repeat(16)}`).digest("hex"))
+  assert.equal(health.auth_proof, undefined)
+  assert.equal((await fetch(`${base}/v1/models`, { headers })).status, 200)
+  for (const route of ["/v1/messages", "/v1/messages/count_tokens"]) {
+    const response = await fetch(base + route, {
+      method: "POST", headers,
+      body: JSON.stringify({ model: models[0].id, max_tokens: 16, messages: [{ role: "user", content: "Hello" }] }),
+    })
+    assert.equal(response.status, 200)
+    await response.json()
+  }
+  assert.deepEqual(seen, ["/models", "/v1/messages", "/v1/messages/count_tokens"])
+})
+
+test("enterprise stalled-refresh responses advise waiting, never competing reauthentication", async (t) => {
+  let pending = true
+  const logs = []
+  const f = await fixture(t, () => assert.fail("no inference expected"), {
+    config: { githubHost: "microsoft.ghe.com" },
+    tokenProvider: async () => {
+      if (pending) throw Object.assign(new Error("fixture-private-token"), { code: "ERR_ENTERPRISE_REFRESH_PENDING" })
+      return token
+    },
+    logger: { log() {}, warn() {}, error: (line) => logs.push(line) },
+  })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })
+    assert.equal(response.status, 503)
+    assert.equal(response.headers.get("x-should-retry"), "false")
+    const text = await response.text()
+    assert.match(text, /Wait for gh to finish/)
+    assert.doesNotMatch(text, /Run .*auth|sign in again|fixture-private-token/)
+  }
+  assert.ok(logs.every((line) => !line.includes("fixture-private-token") && !line.includes("run node")))
+  pending = false
+  assert.equal((await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })).status, 200)
+})
+
+test("unexpected null or undefined credential rejections remain sanitized non-retryable 503 responses", async (t) => {
+  for (const value of [null, undefined]) {
+    const f = await fixture(t, () => assert.fail("no upstream expected"), {
+      tokenProvider: async () => { throw value },
+    })
+    const response = await fetch(`${f.base}/v1/models`, { headers: { "x-api-key": f.key } })
+    assert.equal(response.status, 503)
+    assert.equal(response.headers.get("x-should-retry"), "false")
+    assert.match((await response.json()).error.message, /cannot read the saved GitHub sign-in/)
+  }
+})
+
 test("model spelling normalization never substitutes a different version", () => {
   assert.equal(proxy.mapModel("claude-sonnet-4-5-20250929"), "claude-sonnet-4.5")
   assert.equal(proxy.mapModel("claude-opus-4-8-latest"), "claude-opus-4.8")
@@ -1565,6 +1641,32 @@ const emulationRound = (body, rounds) => {
     ? message([{ type: "tool_use", id: "toolu_s", name: "web_search", input: { query: "node lts" } }], "tool_use")
     : message([{ type: "text", text: "Emulated answer" }])))
 }
+
+test("enterprise hosted search and provider fallback use only the enterprise responses and MCP endpoints", async (t) => {
+  for (const mode of ["hosted", "providers", "fallback"]) {
+    const paths = [], rounds = []
+    const f = await fixture(t, (call) => {
+      assert.equal(call.url.origin, "https://copilot-api.microsoft.ghe.com")
+      paths.push(call.url.pathname)
+      if (call.url.pathname === "/responses") return mode === "fallback"
+        ? Response.json({ error: { message: "fixture hosted search outage" } }, { status: 500 })
+        : Response.json(hostedReply())
+      if (call.url.pathname === "/mcp/") return Response.json({
+        jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({
+          search_result_groups: [{ items: [{ url: "https://example.com/node", title: "Node", snippets: ["Fixture snippet"] }] }],
+        }) }] },
+      })
+      assert.equal(call.url.pathname, "/v1/messages")
+      return emulationRound(JSON.parse(call.body), rounds)
+    }, { ...withLuna, config: { githubHost: "microsoft.ghe.com", webSearchMode: mode === "providers" ? "providers" : "hosted", webSearchThirdParty: false } })
+    const response = await f.request(nestedWebSearch())
+    assert.equal(response.status, 200)
+    await response.text()
+    assert.deepEqual(paths, mode === "hosted" ? ["/responses"] : [
+      ...(mode === "fallback" ? ["/responses"] : []), "/v1/messages", "/mcp/", "/v1/messages",
+    ])
+  }
+})
 // Warnings, without the ID of the request that logged them.
 const warningsTo = (warnings) => ({ log() {}, error() {}, warn: (line) => warnings.push(line.replace(/ \(#[0-9a-z]{6}\)/, "")) })
 async function until(ready, ms = 2000) {

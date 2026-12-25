@@ -8,6 +8,7 @@ import { createServer as createTcpServer } from "node:net"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { authFilePath, getProxyKey, readAuthToken } from "./credentials.mjs"
+import { copilotBaseUrl, createEnterpriseTokenProvider } from "./enterprise.mjs"
 import { misspelledSettings, readConfig } from "./config.mjs"
 import { BUILD, VERSION } from "./version.mjs"
 import { adaptToModel, claudeApiId, createModelCatalog, isRoutable, withoutSafeguards } from "./models.mjs"
@@ -231,14 +232,15 @@ async function nativeMessage(upstream, onEvent, config) {
 
 export function createProxyServer({
   token, tokenProvider, proxyKey, fetchImpl: upstreamFetch = globalThis.fetch, searchProvider,
-  config: overrides = {}, logger: output = console, upstreamBaseUrl = "https://api.githubcopilot.com",
+  config: overrides = {}, logger: output = console, upstreamBaseUrl,
   signal: shutdownSignal, signInCommand = "node scripts/auth.mjs",
 } = {}) {
   if (typeof proxyKey !== "string" || !proxyKey) throw new TypeError("A local proxy API key is required")
   const key = Buffer.from(proxyKey)
   const config = readConfig({}, overrides)
-  const baseUrl = upstreamBaseUrl.replace(/\/$/, "")
-  const readToken = tokenProvider ?? (token ? async () => token : readAuthToken)
+  const baseUrl = (upstreamBaseUrl ?? copilotBaseUrl(config.githubHost)).replace(/\/$/, "")
+  const readToken = tokenProvider ?? (token ? async () => token : config.githubHost === "github.com"
+    ? readAuthToken : createEnterpriseTokenProvider(config.githubHost))
   // A proxy given its token reads no auth file, so it can't prove one.
   const readsAuthFile = readToken === readAuthToken
   const shutdown = new AbortController()
@@ -281,6 +283,13 @@ export function createProxyServer({
     try {
       return await readToken()
     } catch (error) {
+      if (error?.code === "ERR_ENTERPRISE_REFRESH_PENDING") {
+        const message = "Enterprise GitHub credential refresh is still running. Wait for gh to finish; do not start another sign-in. If it stays stalled, check gh before restarting the proxy."
+        logger.error(message)
+        const failure = new ProxyError(503, message, "api_error", { "x-should-retry": "false" })
+        failure.logged = true
+        throw failure
+      }
       logger.error(`Cannot read the saved GitHub sign-in: ${typeof error?.code === "string" ? error.code : error?.name ?? "error"}; run ${signInCommand}`)
       const failure = new ProxyError(503, `The proxy cannot read the saved GitHub sign-in. Run ${signInCommand} to sign in again.`,
         "api_error", { "x-should-retry": "false" })
@@ -330,7 +339,10 @@ export function createProxyServer({
     // still runs the code it started with after an update.
     const nonce = url.searchParams.get("nonce")
     const proof = nonce && /^[0-9a-f]{32,128}$/.test(nonce)
-      ? { key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"), version: VERSION, build: BUILD } : {}
+      ? { key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}${config.githubHost === "github.com" ? "" : ` ${config.githubHost}`}`).digest("hex"),
+        version: VERSION, build: BUILD } : {}
+    // Older GitHub.com launchers must not reuse an enterprise proxy with the same key.
+    if (proof.key_proof && config.githubHost !== "github.com") proof.github_host = config.githubHost
     // Also prove, keyed the same way, which sign-in this proxy reads now: in
     // Docker it reads a mounted copy of the auth file, which can still be the
     // file from before a new sign-in replaced it. The launcher compares this
@@ -646,15 +658,17 @@ export async function startServer({
   }
   for (const warning of misspelledSettings()) console.warn(warning)
   const config = readConfig()
+  const tokenProvider = config.githubHost === "github.com" ? undefined : createEnterpriseTokenProvider(config.githubHost)
   try {
-    await readAuthToken()
+    await (tokenProvider ?? readAuthToken)()
   } catch (error) {
+    if (tokenProvider) throw error
     if (error.code === "ENOENT") throw new Error(`No saved GitHub sign-in at ${resolve(authFilePath())}; run ${signInCommand} first`)
     throw error
   }
   const proxyKey = await getProxyKey()
   const shutdown = new AbortController()
-  const server = createProxyServer({ proxyKey, config, signal: shutdown.signal, signInCommand })
+  const server = createProxyServer({ proxyKey, config, tokenProvider, signal: shutdown.signal, signInCommand })
   server.listen(config.port, config.host)
   try {
     await once(server, "listening")
@@ -666,6 +680,7 @@ export async function startServer({
   const loopback = config.host === "127.0.0.1" ? await holdIPv6Loopback(server, port) : null
   console.log(`Claude Code / GitHub Copilot proxy ${VERSION} (build ${BUILD}) listening on ${config.host}:${port}`)
   console.log(`Transport: ${config.transport}; local API key required (retrieve with --print-api-key)`)
+  if (tokenProvider) console.log(`Enterprise backend: ${config.githubHost}; credentials managed by GitHub CLI`)
   const stop = () => {
     shutdown.abort(abortError("Proxy is shutting down"))
     server.close()
