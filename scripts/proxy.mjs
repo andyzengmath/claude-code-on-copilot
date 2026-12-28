@@ -243,6 +243,9 @@ export function createProxyServer({
   const readToken = tokenProvider ?? (token ? async () => token : readAuthToken)
   // A proxy given its token reads no auth file, so it can't prove one.
   const readsAuthFile = readToken === readAuthToken
+  if (readsAuthFile && new URL(baseUrl).origin !== endpoints.copilot) {
+    throw new TypeError("The upstream origin must match the GitHub host when using a saved sign-in.")
+  }
   const shutdown = new AbortController()
   const lifecycle = shutdownSignal ? AbortSignal.any([shutdownSignal, shutdown.signal]) : shutdown.signal
   // Every line logged while a request runs carries its ID, including the
@@ -292,10 +295,12 @@ export function createProxyServer({
       }
       return await readToken()
     } catch (error) {
-      logger.error(`Cannot read the saved GitHub sign-in: ${typeof error?.code === "string" ? error.code : error?.name ?? "error"}; run ${signInCommand}`)
-      const message = error?.code === "ERR_CREDENTIAL_HOST"
+      const code = typeof error?.code === "string" ? error.code : error?.name ?? "error"
+      const hostChanged = code === "ERR_CREDENTIAL_HOST"
+      const message = hostChanged
         ? "The saved GitHub sign-in host changed. Restart the proxy to use the new host."
         : `The proxy cannot read the saved GitHub sign-in. Run ${signInCommand} to sign in again.`
+      logger.error(hostChanged ? `${code}: ${message}` : `Cannot read the saved GitHub sign-in: ${code}; run ${signInCommand}`)
       const failure = new ProxyError(503, message,
         "api_error", { "x-should-retry": "false" })
       failure.logged = true
@@ -352,6 +357,8 @@ export function createProxyServer({
     if (proof.key_proof && readsAuthFile) {
       const digest = await readFile(authFilePath()).then((data) => createHash("sha256").update(data).digest("hex"), () => "missing")
       proof.auth_proof = createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex")
+      // The file can change, but the upstream clients retain their startup host.
+      proof.host_proof = createHmac("sha256", key).update(`claude-code-copilot host ${nonce} ${endpoints.host}`).digest("hex")
     }
     jsonResponse(res, 200, { status: "ok", provider: "github-copilot", api_key_required: true, ...proof })
   }

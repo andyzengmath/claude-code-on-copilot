@@ -104,6 +104,29 @@ test("launcher Node fallback stays available for other sessions after the initia
   assert.equal(response.status, 200)
 })
 
+test("launcher reuses a Node proxy after a same-host sign-in but refuses a different enterprise in the same file", {
+  ...options, timeout: 3 * options.timeout,
+}, async (t) => {
+  const port = await availablePort()
+  const { env } = await setup(t, port)
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "first-fixture", github_host: "microsoft.ghe.com" })
+  const first = await launch(t, env)
+  assert.equal(first.code, 0, first.stderr)
+
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "second-fixture", github_host: "https://MICROSOFT.ghe.com/" })
+  const same = await launch(t, env)
+  assert.equal(same.code, 0, same.stderr)
+  assert.match(same.stdout, /Reusing compatible proxy/)
+  await rm(env.TEST_CLIENT_RESULT)
+
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "third-fixture", github_host: "msft.ghe.com" })
+  const changed = await launch(t, env)
+  assert.equal(changed.code, 1)
+  assert.match(changed.stderr, /host.*restart/i)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200)
+})
+
 // Closing a terminal sends SIGHUP to the job it runs: the launcher's process group.
 test("the proxy that the launcher starts with Node survives the SIGHUP that closing the launcher's terminal sends", {
   ...options, skip: process.platform === "win32" ? "POSIX process groups and signals" : options.skip,

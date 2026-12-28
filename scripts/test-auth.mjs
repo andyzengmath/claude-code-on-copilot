@@ -405,6 +405,21 @@ test("auth CLI errors are safe and nonzero, using only a corrupt fixture", async
   }), (err) => err.code === 1 && /invalid|json/i.test(err.stderr) && !err.stderr.includes(TOKEN))
 })
 
+test("auth identifies the same login on distinct enterprise hosts for reused and new sign-ins", async (t) => {
+  const { filePath } = await fixture(t)
+  const routes = {
+    "/login/device/code": { body: device({ interval: 0.01 }) },
+    "/login/oauth/access_token": { body: { access_token: TOKEN } },
+    "/user": { body: { login: "fixture-user" } },
+    "/models": { body: { data: [{ id: "fixture-model" }] } },
+  }
+  for (const [host, args] of [["microsoft.ghe.com", []], ["msft.ghe.com", ["--switch"]]]) {
+    await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN, github_host: host }))
+    const { stdout } = await signIn([fileURLToPath(authUrl), ...args], filePath, routes)
+    assert.ok(stdout.includes(`fixture-user@${host}`), stdout)
+  }
+})
+
 test("an existing token without Copilot names how to sign in with another account", async (t) => {
   const { filePath } = await fixture(t)
   await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
@@ -413,7 +428,7 @@ test("an existing token without Copilot names how to sign in with another accoun
     for (const [args, command] of [[[fileURLToPath(authUrl)], "node scripts/auth.mjs"], [[cliFile, "auth"], "claude-code-on-copilot auth"]]) {
       const failure = await signIn(args, filePath, routes).then(() => assert.fail("auth succeeded"), (error) => error)
       assert.equal(failure.code, 1)
-      assert.ok(failure.stderr.includes("Copilot refused the saved GitHub account, octocat-personal."), failure.stderr)
+      assert.ok(failure.stderr.includes("Copilot refused the saved GitHub account, octocat-personal@github.com."), failure.stderr)
       assert.ok(failure.stderr.includes(`run: ${command} --switch\n`), failure.stderr)
       assert.ok(failure.stderr.includes(`set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${command}\n`), failure.stderr)
       // Starting Claude Code would not help.

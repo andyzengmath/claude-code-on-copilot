@@ -97,6 +97,16 @@ test("launcher reuses a proxy that proves it reads the current sign-in without a
   assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
 })
 
+test("launcher requires proof of the enterprise host even when an older proxy reads the same file", options, async (t) => {
+  const { result, env } = await reuseProvingProxy(t, {
+    reads: "current",
+    prepare: (env) => savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "fixture", github_host: "company.ghe.com" }),
+  })
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /host.*restart/i)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
 // The launcher stops only when it can prove that the proxy reads another
 // sign-in. With an auth file that it can't read, it has nothing to compare.
 test("launcher reuses a proxy whose sign-in it can't compare, as when it can't read the auth file", {

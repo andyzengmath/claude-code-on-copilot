@@ -87,8 +87,8 @@ BASE_URL="$DIRECT_BASE_URL"
 LEGACY_PROXY=false
 # The build that the last proxy proven healthy reports, if any.
 PROXY_BUILD=""
-# Whether that proxy reads the sign-in that COPILOT_AUTH_FILE holds: "same",
-# "other", or empty when it doesn't say or the launcher can't read the file.
+# "same" or "other" for the sign-in, "host" for a routing mismatch, or
+# empty when the launcher can't compare the sign-ins.
 PROXY_AUTH=""
 
 # The proxy proves that it holds our key by answering a fresh nonce with an
@@ -132,19 +132,35 @@ healthy() {
             // and whether it reads the sign-in in the auth file here.
             const build = typeof body.build !== "string" ? "" : /^[0-9a-f]{12}$/.test(body.build) ? body.build : "unknown";
             let auth = "";
-            if (typeof body.auth_proof === "string") {
-                try {
-                    const digest = createHash("sha256").update(require("node:fs").readFileSync(process.env.PROBE_AUTH_FILE)).digest("hex");
-                    auth = proves(body.auth_proof, `claude-code-copilot auth ${nonce} ${digest}`) ? "same" : "other";
-                } catch {
-                    // Without the file here, there is nothing to compare.
-                }
+            let data;
+            try {
+                data = require("node:fs").readFileSync(process.env.PROBE_AUTH_FILE);
+            } catch {
+                // Without the file here, there is nothing to compare.
+            }
+            if (data && typeof body.auth_proof === "string") {
+                const digest = createHash("sha256").update(data).digest("hex");
+                auth = proves(body.auth_proof, `claude-code-copilot auth ${nonce} ${digest}`) ? "same" : "other";
+            }
+            // A stale Docker mount needs the existing restart path first.
+            if (data && auth !== "other") {
+                const { normalizeGitHubHost } = await import(require("node:url").pathToFileURL(process.argv[1]));
+                const host = normalizeGitHubHost(JSON.parse(data).github_host);
+                // Older releases only support GitHub.com.
+                const matches = body.host_proof === undefined
+                    ? host === "github.com"
+                    : proves(body.host_proof, `claude-code-copilot host ${nonce} ${host}`);
+                if (!matches) auth = "host";
             }
             process.stdout.write(`${build} ${auth}`, () => process.exit(0));
         })();
-    ' 2>/dev/null)" || status=$?
+    ' "$SCRIPT_DIR/github-host.mjs" 2>/dev/null)" || status=$?
     PROXY_BUILD="${answer% *}"
     PROXY_AUTH="${answer##* }"
+    if [ "$PROXY_AUTH" = host ]; then
+        echo "✗ The proxy on port $PORT cannot confirm the saved GitHub host. Restart it with this version and the intended COPILOT_AUTH_FILE." >&2
+        exit 1
+    fi
     if [ "$status" = 2 ]; then LEGACY_PROXY=true; fi
     return "$status"
 }

@@ -149,7 +149,7 @@ async function verifyToken(token, options) {
     throw new RequestError("GitHub token verification returned an invalid user response.", "ERR_RESPONSE")
   }
   // Return only the fields used by the CLI, not arbitrary upstream response data.
-  return { login: user.login, name: typeof user.name === "string" ? user.name : null }
+  return { login: user.login, name: typeof user.name === "string" ? user.name : null, host: options.endpoints.host }
 }
 
 function unavailable(error) {
@@ -303,8 +303,9 @@ export async function main({ command, switchAccount = false } = {}) {
     process.exitCode = 1
     return
   }
-  const { login } = result.github.user
-  console.log(`GitHub authenticated as: ${login}`)
+  const { login, host } = result.github.user
+  const account = `${login}@${host}`
+  console.log(`GitHub authenticated as: ${account}`)
   if (result.copilot.status === "ready") {
     console.log("Copilot ready: model catalog is accessible.")
   } else {
@@ -312,7 +313,7 @@ export async function main({ command, switchAccount = false } = {}) {
     process.exitCode = 1
     if (result.copilot.status === "unauthorized" || result.copilot.status === "forbidden") {
       // GitHub still accepts this account, so signing in again would keep it.
-      console.warn(`Copilot refused the saved GitHub account, ${login}. If it should have Copilot, check its Copilot subscription or seat.`)
+      console.warn(`Copilot refused the saved GitHub account, ${account}. If it should have Copilot, check its Copilot subscription or seat.`)
       console.warn(`To sign in again, for example with another account, run: ${signIn} --switch`)
       console.warn(`To keep this sign-in as well, give the other account its own file: set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${signIn}`)
       return

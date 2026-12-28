@@ -29,6 +29,20 @@ test("enterprise catalog and inference use the enterprise Copilot endpoint", asy
   ])
 })
 
+test("file-backed proxies reject an upstream origin that disagrees with the GitHub host", () => {
+  const githubHost = "company.ghe.com"
+  for (const upstreamBaseUrl of ["https://api.githubcopilot.com", "https://copilot-api.company.ghe.com:444",
+    "http://copilot-api.company.ghe.com"]) {
+    assert.throws(() => proxy.createProxyServer({ proxyKey: key, githubHost, upstreamBaseUrl }), /upstream.*origin/i)
+  }
+})
+
+test("explicit tokens still allow a custom upstream origin", async (t) => {
+  const f = await fixture(t, () => Response.json(message()), { upstreamBaseUrl: "https://fixture.invalid" })
+  assert.equal((await f.request()).status, 200)
+  assert.deepEqual(f.calls.map(({ url }) => url.origin), ["https://fixture.invalid", "https://fixture.invalid"])
+})
+
 test("model spelling normalization never substitutes a different version", () => {
   assert.equal(proxy.mapModel("claude-sonnet-4-5-20250929"), "claude-sonnet-4.5")
   assert.equal(proxy.mapModel("claude-opus-4-8-latest"), "claude-opus-4.8")
