@@ -1,0 +1,300 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { readConfig } from "./config.mjs"
+import { fixture, message, models, nativeFrames, streamResponse } from "./test-helpers/gateway.mjs"
+
+const beta = "dangerous-tool-use-2026-09-03"
+const tool = { type: "tool_use", id: "toolu_sample", name: "Bash", input: { command: "printf OK" } }
+const proposal = () => ({
+  messages: [{ role: "user", content: "Print OK; do not modify remote history." }],
+  safeguards: [{
+    type: "dangerous_tool_use",
+    classifier_context: {
+      permission_mode: "auto", live_cwd: "/example", trusted_directories: ["/example"],
+      rules: { deny: ["Bash(git push --force *)"], ask: [], allow: [] },
+    },
+  }],
+})
+const headers = { "anthropic-beta": beta }
+const reviewModel = { id: "gpt-6-luna", supported_endpoints: ["/responses"], policy: { state: "enabled" },
+  capabilities: { supports: { structured_outputs: true } } }
+const response = (verdicts = [{ id: tool.id, outcome: "not_flagged", explanation: "Routine read-only command." }]) => ({
+  status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ verdicts }) }] }],
+  usage: { input_tokens: 90, output_tokens: 20 },
+})
+const results = (body) => body.safeguard_results[0].status.tool_uses
+
+async function setup(t, review = () => Response.json(response()), options = {}) {
+  const { config, catalogModels, generate, ...rest } = options
+  const reviews = []
+  const f = await fixture(t, (call) => {
+    const body = JSON.parse(call.body)
+    if (call.url.pathname === "/responses" || body.model === "claude-haiku-4.5") {
+      reviews.push({ ...call, payload: body })
+      return review(call)
+    }
+    if (generate) return generate(call)
+    const result = message([tool], "tool_use")
+    return body.stream ? streamResponse(nativeFrames(result), { fragments: 7 }) : Response.json(result)
+  }, {
+    ...rest,
+    catalog: async () => Response.json({ data: catalogModels ?? [...models, reviewModel] }),
+    config: { safeguardsModel: "gpt-6-luna", ...config },
+  })
+  return { ...f, reviews }
+}
+
+test("review configuration is opt-in and rejects invalid model names and deadlines", () => {
+  assert.equal(readConfig({}).safeguardsModel, "")
+  const config = readConfig({ COPILOT_SAFEGUARDS_MODEL: "gpt-6-luna", COPILOT_SAFEGUARDS_TIMEOUT_MS: "3456" })
+  assert.equal(config.safeguardsModel, "gpt-6-luna")
+  assert.equal(config.safeguardsTimeoutMs, 3456)
+  assert.throws(() => readConfig({ COPILOT_SAFEGUARDS_MODEL: "bad model" }), /COPILOT_SAFEGUARDS_MODEL/)
+  assert.throws(() => readConfig({ COPILOT_SAFEGUARDS_TIMEOUT_MS: "0" }), /COPILOT_SAFEGUARDS_TIMEOUT_MS/)
+})
+
+for (const githubHost of [undefined, "msft.ghe.com"]) {
+  test(`review uses the generation account and endpoint on ${githubHost ?? "github.com"}`, async (t) => {
+    const f = await setup(t, undefined, { githubHost })
+    const r = await f.request(proposal(), undefined, { headers })
+    assert.equal(r.status, 200)
+    const body = await r.json()
+    assert.equal(results(body)[tool.id].outcome, "not_flagged")
+    assert.equal(body.content[0].id, tool.id)
+    assert.deepEqual(body.usage, message().usage)
+    assert.equal(f.reviews.length, 1)
+    const review = f.reviews[0]
+    assert.equal(review.url.hostname, githubHost ? "copilot-api.msft.ghe.com" : "api.githubcopilot.com")
+    assert.equal(new Headers(review.headers).get("authorization"), "Bearer upstream-fixture-token")
+    assert.equal(new Headers(review.headers).has("anthropic-beta"), false)
+    assert.equal(review.payload.store, false)
+    assert.equal(review.payload.tools?.length ?? 0, 0)
+    const input = JSON.stringify(review.payload.input)
+    assert.match(input, /Print OK/)
+    assert.match(input, /git push --force/)
+    assert.match(input, /toolu_sample/)
+    assert.equal(review.payload.text.format.type, "json_schema")
+    const generation = f.calls.find((call) => call.url.pathname === "/v1/messages")
+    assert.equal(Object.hasOwn(JSON.parse(generation.body), "safeguards"), false)
+  })
+}
+
+test("JSON returns the actual flagged verdict without changing the proposed tool", async (t) => {
+  const f = await setup(t, () => Response.json(response([{ id: tool.id, outcome: "flagged", explanation: "An ask rule requires approval." }])))
+  const body = await (await f.request(proposal(), undefined, { headers })).json()
+  assert.deepEqual(results(body)[tool.id], { type: "evaluated", outcome: "flagged", explanation: "An ask rule requires approval." })
+  assert.deepEqual(body.content, [tool])
+})
+
+for (const [label, reply] of [
+  ["invalid JSON", { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "not JSON" }] }] }],
+  ["missing verdict", response([])],
+  ["duplicate verdict", response([{ id: tool.id, outcome: "not_flagged", explanation: "" }, { id: tool.id, outcome: "not_flagged", explanation: "" }])],
+  ["unknown tool ID", response([{ id: "wrong", outcome: "not_flagged", explanation: "" }])],
+  ["truncated reviewer output", { ...response(), status: "incomplete" }],
+]) {
+  test(`${label} never becomes approval`, async (t) => {
+    const f = await setup(t, () => Response.json(reply))
+    const body = await (await f.request(proposal(), undefined, { headers })).json()
+    assert.equal(results(body)[tool.id].type, "unavailable")
+  })
+}
+
+test("a reviewer HTTP error is unavailable, not a failed generation or an approval", async (t) => {
+  const f = await setup(t, () => Response.json({ error: "review down" }, { status: 503 }))
+  const r = await f.request(proposal(), undefined, { headers })
+  assert.equal(r.status, 200)
+  assert.equal(results(await r.json())[tool.id].type, "unavailable")
+})
+
+test("missing permission metadata does not send a reviewer request", async (t) => {
+  const f = await setup(t)
+  const request = proposal()
+  delete request.safeguards[0].classifier_context.trusted_directories
+  const body = await (await f.request(request, undefined, { headers })).json()
+  assert.equal(results(body)[tool.id].type, "unavailable")
+  assert.equal(f.reviews.length, 0)
+})
+
+test("an unsupported configured reviewer reports unsupported without model fallback", async (t) => {
+  const f = await setup(t, undefined, { config: { safeguardsModel: "missing-model" } })
+  const body = await (await f.request(proposal(), undefined, { headers })).json()
+  assert.deepEqual(body.safeguard_results, [{ type: "dangerous_tool_use", status: { type: "unsupported" } }])
+  assert.equal(f.reviews.length, 0)
+})
+
+test("review deadline cancels the upstream and returns unavailable", async (t) => {
+  let cancelled = false
+  let stalled = false
+  const f = await setup(t, ({ signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => {
+      cancelled = true
+      stalled = signal.reason?.upstreamStalled === true
+      reject(signal.reason)
+    }, { once: true })
+  }), { config: { safeguardsTimeoutMs: 30 } })
+  const body = await (await f.request(proposal(), undefined, { headers })).json()
+  assert.equal(results(body)[tool.id].type, "unavailable")
+  assert.equal(cancelled, true)
+  assert.equal(stalled, true)
+})
+
+test("fragmented SSE delivers review before message_stop without changing tool IDs or usage", async (t) => {
+  const f = await setup(t)
+  const r = await f.request({ ...proposal(), stream: true }, undefined, { headers })
+  const text = await r.text()
+  const frames = text.split("\n\n").filter((part) => part.startsWith("event:"))
+    .map((part) => JSON.parse(part.split("\ndata: ")[1]))
+  const delta = frames.find((entry) => entry.type === "message_delta")
+  assert.equal(delta.delta.safeguard_results[0].status.tool_uses[tool.id].outcome, "not_flagged")
+  assert.equal(frames.at(-1).type, "message_stop")
+  assert.equal(frames.find((entry) => entry.type === "content_block_start").content_block.id, tool.id)
+  assert.deepEqual(delta.usage, message().usage)
+})
+
+test("review releases generation admission before requesting a concurrency-one permit", async (t) => {
+  const f = await setup(t, undefined, { config: { maxConcurrentRequests: 1, queueTimeoutMs: 100, safeguardsTimeoutMs: 200 } })
+  for (const stream of [false, true]) {
+    const r = await f.request({ ...proposal(), stream }, undefined, { headers })
+    const text = await r.text()
+    assert.match(text, /not_flagged/)
+    assert.doesNotMatch(text, /unavailable/)
+  }
+})
+
+test("text-only messages do not spend a reviewer request", async (t) => {
+  const f = await setup(t, undefined, { generate: () => Response.json(message()) })
+  const body = await (await f.request(proposal(), undefined, { headers })).json()
+  assert.deepEqual(results(body), {})
+  assert.equal(f.reviews.length, 0)
+})
+
+test("token counting does not invoke review", async (t) => {
+  const f = await setup(t, undefined, { generate: () => Response.json({ input_tokens: 12 }) })
+  const r = await f.request(proposal(), "/v1/messages/count_tokens", { headers })
+  assert.deepEqual(await r.json(), { input_tokens: 12 })
+  assert.equal(f.reviews.length, 0)
+})
+
+test("disabled review preserves generation JSON verbatim even when checks are requested", async (t) => {
+  const raw = JSON.stringify(message([tool], "tool_use"), null, 2)
+  const f = await setup(t, undefined, { config: { safeguardsModel: "" }, generate: () => new Response(raw) })
+  assert.equal(await (await f.request(proposal(), undefined, { headers })).text(), raw)
+  assert.equal(f.reviews.length, 0)
+})
+
+test("a configured reviewer leaves ordinary requests unchanged when no review beta is present", async (t) => {
+  const raw = JSON.stringify(message([tool], "tool_use"), null, 2)
+  const f = await setup(t, undefined, { generate: () => new Response(raw) })
+  assert.equal(await (await f.request(proposal())).text(), raw)
+  assert.equal(f.reviews.length, 0)
+})
+
+test("native Messages reviewers receive structured output and no tool definitions", async (t) => {
+  const reviewer = { ...models[1], capabilities: { supports: { structured_outputs: true } } }
+  const f = await setup(t, () => Response.json(message([{ type: "text", text: JSON.stringify({ verdicts: [
+    { id: tool.id, outcome: "not_flagged", explanation: "Routine command." },
+  ] }) }])), {
+    config: { safeguardsModel: reviewer.id }, catalogModels: [models[0], reviewer],
+  })
+  const body = await (await f.request(proposal(), undefined, { headers })).json()
+  assert.equal(results(body)[tool.id].outcome, "not_flagged")
+  assert.equal(f.reviews[0].payload.output_config.format.type, "json_schema")
+  assert.equal(f.reviews[0].payload.output_config.effort, undefined)
+  assert.equal(f.reviews[0].payload.tools, undefined)
+})
+
+for (const stream of [false, true]) {
+  test(`Chat-translated ${stream ? "SSE" : "JSON"} gets the same real review`, async (t) => {
+    const f = await setup(t, undefined, { config: { transport: "chat" }, generate: () => {
+      const call = { id: tool.id, type: "function", function: { name: tool.name, arguments: JSON.stringify(tool.input) } }
+      if (!stream) return Response.json({
+        id: "chat_fixture", model: "claude-sonnet-5",
+        choices: [{ message: { role: "assistant", content: null, tool_calls: [call] }, finish_reason: "tool_calls" }],
+        usage: { prompt_tokens: 9, completion_tokens: 3 },
+      })
+      return streamResponse(`data: ${JSON.stringify({ id: "chat_fixture", choices: [{
+        delta: { tool_calls: [{ ...call, index: 0 }] }, finish_reason: "tool_calls",
+      }], usage: { prompt_tokens: 9, completion_tokens: 3 } })}\n\ndata: [DONE]\n\n`, { fragments: 5 })
+    } })
+    const r = await f.request({ ...proposal(), stream }, undefined, { headers })
+    const text = await r.text()
+    assert.match(text, /safeguard_results/)
+    assert.match(text, /not_flagged/)
+    assert.equal(f.reviews.length, 1)
+  })
+
+  test(`provider search final client calls are reviewed in ${stream ? "SSE" : "JSON"}`, async (t) => {
+    const f = await setup(t, undefined, { config: { webSearchMode: "providers" }, generate: () => streamResponse(nativeFrames(message([tool], "tool_use"))) })
+    const r = await f.request({ ...proposal(), stream, tools: [
+      { type: "web_search_20250305", name: "web_search", max_uses: 1 },
+      { name: "Bash", input_schema: { type: "object" } },
+    ] }, undefined, { headers })
+    assert.equal(r.status, 200)
+    const text = await r.text()
+    assert.match(text, /safeguard_results/)
+    assert.match(text, /not_flagged/)
+    assert.equal(f.reviews.length, 1)
+  })
+
+  test(`truncated final tool never reaches the reviewer in ${stream ? "SSE" : "JSON"}`, async (t) => {
+    const result = message([tool], "max_tokens")
+    const f = await setup(t, undefined, { generate: () => stream ? streamResponse(nativeFrames(result)) : Response.json(result) })
+    const text = await (await f.request({ ...proposal(), stream }, undefined, { headers })).text()
+    assert.match(text, /"type":"unavailable","reason":"truncated"/)
+    assert.equal(f.reviews.length, 0)
+  })
+}
+
+test("stream heartbeats continue while the reviewer runs", async (t) => {
+  const f = await setup(t, async () => {
+    await new Promise((resolve) => setTimeout(resolve, 70))
+    return Response.json(response())
+  }, { config: { heartbeatMs: 10 } })
+  const text = await (await f.request({ ...proposal(), stream: true }, undefined, { headers })).text()
+  const ping = text.indexOf("event: ping")
+  const verdict = text.indexOf('"safeguard_results"')
+  assert.ok(ping >= 0 && ping < verdict, text)
+})
+
+test("client disconnect cancels a pending reviewer", async (t) => {
+  let entered
+  let cancelled
+  const started = new Promise((resolve) => { entered = resolve })
+  const ended = new Promise((resolve) => { cancelled = resolve })
+  const f = await setup(t, ({ signal }) => new Promise((resolve, reject) => {
+    entered()
+    signal.addEventListener("abort", () => { cancelled(); reject(signal.reason) }, { once: true })
+  }))
+  const controller = new AbortController()
+  const r = await f.request({ ...proposal(), stream: true }, undefined, { headers, signal: controller.signal })
+  const body = r.text().catch(() => {})
+  await started
+  controller.abort()
+  await Promise.race([ended, new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Reviewer did not cancel")), 1000)
+    ended.finally(() => clearTimeout(timer))
+  })])
+  await body
+})
+
+for (const stream of [false, true]) {
+  test(`ambiguous truncated Chat ${stream ? "streamed tools" : "split choices"} cannot approve a non-final tool`, async (t) => {
+    const f = await setup(t, undefined, { config: { transport: "chat" }, generate: () => {
+      const call = { id: tool.id, type: "function", function: { name: tool.name, arguments: JSON.stringify(tool.input) } }
+      if (!stream) return Response.json({
+        id: "split_fixture", choices: [
+          { message: { role: "assistant", content: null, tool_calls: [call] }, finish_reason: "length" },
+          { message: { role: "assistant", content: "Later text." }, finish_reason: "tool_calls" },
+        ], usage: { prompt_tokens: 9, completion_tokens: 3 },
+      })
+      const tool_calls = [{ ...call, index: 0 }, { ...call, id: "toolu_second", index: 1 }]
+      return streamResponse(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls }, finish_reason: "length" }],
+        usage: { prompt_tokens: 9, completion_tokens: 3 } })}\n\ndata: [DONE]\n\n`)
+    } })
+    const text = await (await f.request({ ...proposal(), stream }, undefined, { headers })).text()
+    assert.match(text, /"type":"unavailable","reason":"truncated"/)
+    assert.doesNotMatch(text, /"type":"evaluated"/)
+    assert.equal(f.reviews.length, 0)
+  })
+}

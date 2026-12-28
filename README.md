@@ -455,9 +455,21 @@ By default the proxy uses Copilot's native Messages endpoint whenever the catalo
 
 ### Auto mode
 
-Claude Code's auto mode can ask the API to run its permission classifier server-side. Copilot doesn't support that, so Claude Code shows a notice that the session isn't eligible and runs the classifier itself, sending those requests through the proxy as before. `scripts/launch.sh` sets `CLAUDE_CODE_AUTO_MODE_SERVER=0` to skip the notice; set it yourself when you start `claude` another way.
+Copilot does not run Anthropic's server-side Auto mode classifier. You can opt in to an **independent gateway reviewer** that makes a separate model request for proposed tool calls:
 
-This depends on that fallback, which Claude Code calls its built-in safety check and may end. Claude Code 2.1.328 said an upcoming release would remove it, and Claude Code 2.1.354 says: "If that check has ended for your organization, you'll be asked to approve those actions instead." Expect auto mode through the proxy to work that way once it ends. Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` only for sessions that use the proxy, as the launcher does for the Claude Code it starts. Don't set it in `~/.claude/settings.json`: there it also turns off the server-side check in sessions that use Anthropic directly.
+```bash
+COPILOT_SAFEGUARDS_MODEL=gpt-6-luna ./scripts/launch.sh
+```
+
+The reviewer uses the same saved GitHub.com or enterprise `*.ghe.com` account as generation, with no second sign-in or dependency on another gateway. Select a model enabled for that account that advertises structured output and `/responses` or native `/v1/messages`; no alternative model is selected silently. GPT-6 Luna is one example. Review adds model usage and latency.
+
+The proxy submits permission metadata, retained user text, recent auxiliary context and proposed tool calls to the reviewer. It returns real `flagged` / `not_flagged` verdicts with the original tool IDs in JSON or streaming responses. Missing context, incomplete tools, invalid results, errors and timeouts never become approval. The reviewer has no tools and executes no commands. It reviews every proposed client tool, including `Read`. It stores no review history and does not log prompts or review context.
+
+This is **not Anthropic's classifier** and does not guarantee equivalent decisions. The policy distinguishes risk from authorization and instructs the reviewer to respect deny/ask rules; an explicit request can authorize some risky actions, but cannot override those rules. Claude Code retains its final permission handling. See [review configuration](docs/configuration.md#auto-mode-review).
+
+The launcher requests server checks by default when `COPILOT_SAFEGUARDS_MODEL` is set, while respecting an explicit `CLAUDE_CODE_AUTO_MODE_SERVER` value. For a separately managed proxy, set the reviewer model on the **proxy**, and `CLAUDE_CODE_AUTO_MODE_SERVER=1` on its **Claude Code client**, then start a new session. Keep these settings scoped to that proxy rather than globally changing unrelated Anthropic sessions.
+
+Without a configured reviewer, existing behavior is unchanged: unsupported review fields are removed and Claude Code can use its built-in check while available. [Anthropic says that fallback ends February 16, 2027, at 10 AM Pacific / 18:00 UTC](https://claude.com/docs/third-party/claude-desktop/gateway-auto-mode). Afterward, actions without an accepted verdict require approval or do not run. Merely disabling server checks does not provide a replacement reviewer.
 
 ## Troubleshooting
 

@@ -19,6 +19,8 @@ import { createSearchProvider } from "./search-providers.mjs"
 import { createWebSearchService, extractWebSearchConfig, prepareSearchRequest, runWebSearch } from "./search.mjs"
 import { createHostedSearch, emitHostedMessage, hostedSearchIneligibility } from "./hosted-search.mjs"
 import { createUpstreamClient, errorEnvelope, errorType, responseHeaders, upstreamError } from "./upstream.mjs"
+import { captureSafeguards, createSafeguardsReviewer } from "./safeguards.mjs"
+import { createSafeguardsSession } from "./safeguards-stream.mjs"
 
 export { createStreamTranslator, translateMessages, translateContentPart } from "./chat.mjs"
 export { mapModel } from "./models.mjs"
@@ -257,6 +259,13 @@ export function createProxyServer({
   const fetchImpl = connections.fetch
   const catalog = createModelCatalog({ fetchImpl, baseUrl, config, logger })
   const copilot = createUpstreamClient({ fetchImpl, baseUrl, config, logger })
+  const reviewClient = createUpstreamClient({
+    fetchImpl, baseUrl, logger, gate: copilot.gate, cooldown: false,
+    config: { ...config, maxRetries: 0, maxResponseBytes: Math.min(config.maxResponseBytes, 1024 * 1024),
+      requestTimeoutMs: Math.min(config.requestTimeoutMs, config.safeguardsTimeoutMs),
+      nonStreamingTimeoutMs: Math.min(config.nonStreamingTimeoutMs, config.safeguardsTimeoutMs) },
+  })
+  const evaluateSafeguards = createSafeguardsReviewer({ catalog, client: reviewClient, config, logger })
   // Hosted search makes one attempt with the search deadline, since provider
   // search is the fallback. It shares the admission gate, so the configured
   // concurrency and spacing limits cover all Copilot requests, but its
@@ -312,6 +321,12 @@ export function createProxyServer({
       onError: (error) => { ctx.controller.abort(error); ctx.res.destroy() },
     })
     ctx.writer.startPings()
+    if (ctx.review) ctx.writer = ctx.review.wrap(ctx.writer)
+  }
+
+  function messageResponse(ctx, status, body, headers = {}) {
+    if (ctx.review) ctx.review.deferJson(body, status, headers)
+    else jsonResponse(ctx.res, status, body, headers)
   }
 
   // Why a response ended early on the client's side, for the outcome log line.
@@ -384,6 +399,10 @@ export function createProxyServer({
     const token = await getToken()
     const { model, modelInfo, transport } = await catalogLookup(ctx, catalog.resolve(body.model, token, signal))
     ctx.nativeTransport = transport === "messages"
+    const reviewContext = !countOnly && config.safeguardsModel && captureSafeguards(body, req.headers["anthropic-beta"])
+    if (reviewContext) ctx.review = createSafeguardsSession({
+      evaluate: evaluateSafeguards, context: reviewContext, token, signal, config, ambiguousCutoff: !ctx.nativeTransport,
+    })
     // Validate the client's request as sent, then fit the upstream payload to
     // what this model and Copilot accept.
     const upstreamBody = (payload) => withoutSafeguards(adaptToModel(payload, modelInfo))
@@ -401,6 +420,11 @@ export function createProxyServer({
       await searchMessages(ctx, { body, request, preparedSearch, settings: searchSettings, queryString: url.search, token })
     } else {
       await forwardMessages(ctx, { body, request, model, modelInfo, queryString: url.search, token })
+    }
+    if (ctx.review) {
+      ctx.upstream?.dispose()
+      const reviewed = await ctx.review.finish()
+      if (reviewed) jsonResponse(ctx.res, reviewed.status, reviewed.body, reviewed.headers)
     }
   }
 
@@ -432,7 +456,7 @@ export function createProxyServer({
       if (request.stream) {
         startStream(ctx, headers)
         await emitHostedMessage(hosted.message, (type, data) => ctx.writer.event(type, data))
-      } else jsonResponse(ctx.res, 200, hosted.message, headers)
+      } else messageResponse(ctx, 200, hosted.message, headers)
       ctx.outcome = "complete"
       return
     }
@@ -454,7 +478,7 @@ export function createProxyServer({
         } finally { generation.dispose() }
       },
     })
-    if (!writer) jsonResponse(ctx.res, 200, result)
+    if (!writer) messageResponse(ctx, 200, result)
     ctx.outcome = "complete"
   }
 
@@ -472,9 +496,12 @@ export function createProxyServer({
           throw new ProxyError(502, "Copilot returned an incomplete native message")
         }
         for (const block of data.content) validateNativeContentBlock(block)
-        res.writeHead(upstream.response.status, responseHeaders(upstream.response.headers))
-        res.end(text)
-      } else jsonResponse(res, 200, translateResponseToAnthropic(data, body.model), responseHeaders(upstream.response.headers))
+        if (ctx.review) messageResponse(ctx, upstream.response.status, data, responseHeaders(upstream.response.headers))
+        else {
+          res.writeHead(upstream.response.status, responseHeaders(upstream.response.headers))
+          res.end(text)
+        }
+      } else messageResponse(ctx, 200, translateResponseToAnthropic(data, body.model), responseHeaders(upstream.response.headers))
       ctx.outcome = "complete"
       return
     }
