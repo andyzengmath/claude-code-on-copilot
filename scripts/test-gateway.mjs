@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { gzipSync } from "node:zlib"
 import test from "node:test"
-import { readAuthToken, savePrivateJson } from "./credentials.mjs"
+import { readAuthCredential, readAuthToken, savePrivateJson } from "./credentials.mjs"
 import * as proxy from "./proxy.mjs"
 import { NativeMessageState } from "./sse.mjs"
 import { BUILD, VERSION } from "./version.mjs"
@@ -36,15 +36,34 @@ test("enterprise catalog, inference and hosted search use the enterprise Copilot
   ])
 })
 
-test("a wrapped token reader cannot send an enterprise sign-in to GitHub.com", async (t) => {
+test("a wrapped token reader cannot cross GitHub hosts in either direction", async (t) => {
   const { filePath } = await authFixture(t)
-  await savePrivateJson(filePath, { enterprise_access_token: token, github_host: "company.ghe.com" })
-  const f = await fixture(t, () => assert.fail("no upstream calls expected"), { tokenProvider: () => readAuthToken(filePath) })
-  const response = await f.request()
-  assert.equal(response.status, 503)
-  assert.match((await response.json()).error.message, /host/i)
-  assert.equal(f.calls.length, 0)
-  assert.equal(await readAuthToken(filePath, "company.ghe.com"), token)
+  for (const [githubHost, saved] of [
+    ["github.com", { enterprise_access_token: token, github_host: "company.ghe.com" }],
+    ["company.ghe.com", { access_token: token }],
+  ]) {
+    await savePrivateJson(filePath, saved)
+    const f = await fixture(t, () => assert.fail("no upstream calls expected"), { githubHost, tokenProvider: () => readAuthToken(filePath) })
+    const response = await f.request()
+    assert.equal(response.status, 503)
+    assert.match((await response.json()).error.message, /host/i)
+    assert.equal(f.calls.length, 0)
+  }
+})
+
+test("a credential provider binds each request to the host of the returned sign-in", async (t) => {
+  const { filePath } = await authFixture(t)
+  const githubHost = "company.ghe.com"
+  const tokenProvider = () => readAuthCredential(filePath)
+  assert.throws(() => proxy.createProxyServer({ proxyKey: key, githubHost, tokenProvider,
+    upstreamBaseUrl: "https://fixture.invalid" }), /upstream.*origin/i)
+  const f = await fixture(t, () => Response.json(message()), { githubHost, tokenProvider })
+  await savePrivateJson(filePath, { enterprise_access_token: token, github_host: githubHost })
+  assert.equal((await f.request()).status, 200)
+  const before = f.calls.length
+  await savePrivateJson(filePath, { access_token: "fixture-personal" })
+  assert.equal((await f.request()).status, 503)
+  assert.equal(f.calls.length, before)
 })
 
 test("file-backed proxies reject an upstream origin that disagrees with the GitHub host", () => {

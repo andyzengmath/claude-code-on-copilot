@@ -144,18 +144,14 @@ healthy() {
             }
             // A stale Docker mount needs the existing restart path first.
             if (auth !== "other") {
-                const { authCredentialHost } = await import(require("node:url").pathToFileURL(process.argv[1]));
+                const { parseAuthCredential } = await import(require("node:url").pathToFileURL(process.argv[1]));
                 let host;
                 try {
-                    host = authCredentialHost(JSON.parse(data)) ?? "github.com";
+                    host = parseAuthCredential(JSON.parse(data), process.env.PROBE_AUTH_FILE).githubHost ?? "github.com";
                 } catch {
                     process.exit(3);
                 }
-                // Older releases only support GitHub.com.
-                const matches = body.host_proof === undefined
-                    ? host === "github.com"
-                    : proves(body.host_proof, `claude-code-copilot host ${nonce} ${host}`);
-                if (!matches) auth = "host";
+                if (!proves(body.host_proof, `claude-code-copilot host ${nonce} ${host}`)) auth = "host";
             }
             process.stdout.write(`${build} ${auth}`, () => process.exit(0));
         })();

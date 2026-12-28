@@ -152,6 +152,16 @@ test("invalid enterprise hosts are rejected before any credential or network acc
   }
 })
 
+test("switching away from a malformed token keeps the valid enterprise host", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ github_host: "company.ghe.com", enterprise_access_token: " " }), { mode: 0o600 })
+  const run = scenario()
+  await authenticate({ filePath, switchAccount: true, ...run.options })
+  assert.equal(run.requests[0].origin, "https://company.ghe.com")
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).github_host, "company.ghe.com")
+})
+
 test("an explicit switch can repair malformed saved host metadata without sending its token", async (t) => {
   const { authenticate } = await authentication()
   const { readAuthCredential } = await credentials()

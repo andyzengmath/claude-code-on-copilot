@@ -191,18 +191,22 @@ async function readProxyKey(target) {
   return privateString(await readPrivateJson(target, label), "api_key", target, label)
 }
 
-/** A token-only reader must know its destination. Legacy callers use GitHub.com. */
-export async function readAuthToken(filePath = authFilePath(), expectedHost = "github.com") {
-  const host = normalizeGitHubHost(expectedHost)
-  const saved = await readAuthCredential(filePath)
-  if ((saved.githubHost ?? "github.com") !== host) {
+export function tokenForHost(credential, host) {
+  if (typeof credential?.accessToken !== "string" || !credential.accessToken) {
+    throw storageError("Expected a GitHub sign-in with an access token.", "ERR_CREDENTIAL_FORMAT")
+  }
+  if ((credential.githubHost ?? "github.com") !== host) {
     throw storageError("The saved sign-in does not match the requested GitHub host.", "ERR_CREDENTIAL_HOST")
   }
-  return saved.accessToken
+  return credential.accessToken
 }
 
-// The launcher checks the host on the same bytes it compares with the proxy.
-export function authCredentialHost(value) {
+/** Legacy token-only callers use GitHub.com. Enterprise callers need the host too. */
+export async function readAuthToken(filePath = authFilePath()) {
+  return tokenForHost(await readAuthCredential(filePath), "github.com")
+}
+
+function authCredentialHost(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw storageError("Invalid authentication credential: expected a JSON object.", "ERR_CREDENTIAL_FORMAT")
   }
@@ -214,24 +218,32 @@ export function authCredentialHost(value) {
       throw storageError("Invalid authentication credential: github_host must name github.com or a SUBDOMAIN.ghe.com HTTPS host.", "ERR_CREDENTIAL_FORMAT")
     }
   }
+  return githubHost
+}
+
+// A switch can replace a malformed token without forgetting which host issued it.
+export async function readAuthHost(filePath = authFilePath()) {
+  return authCredentialHost(await readPrivateJson(checkedPath(filePath), "authentication credential"))
+}
+
+// The launcher validates the same bytes it compares with the proxy.
+export function parseAuthCredential(value, target) {
+  const githubHost = authCredentialHost(value)
   if (value.enterprise_access_token !== undefined && (!githubHost || githubHost === "github.com" || value.access_token !== undefined)) {
     throw storageError("Invalid authentication credential: enterprise_access_token requires an enterprise host and no access_token.", "ERR_CREDENTIAL_FORMAT")
   }
-  return githubHost
+  const field = value.enterprise_access_token === undefined ? "access_token" : "enterprise_access_token"
+  return {
+    accessToken: privateString(value, field, target, "authentication credential"),
+    clientId: typeof value.client_id === "string" ? value.client_id : undefined,
+    ...(githubHost ? { githubHost } : {}),
+  }
 }
 
 /** The saved sign-in and its optional OAuth app and GitHub host metadata. */
 export async function readAuthCredential(filePath = authFilePath()) {
   const target = checkedPath(filePath)
-  const label = "authentication credential"
-  const value = await readPrivateJson(target, label)
-  const githubHost = authCredentialHost(value)
-  const field = value.enterprise_access_token === undefined ? "access_token" : "enterprise_access_token"
-  return {
-    accessToken: privateString(value, field, target, label),
-    clientId: typeof value.client_id === "string" ? value.client_id : undefined,
-    ...(githubHost ? { githubHost } : {}),
-  }
+  return parseAuthCredential(await readPrivateJson(target, "authentication credential"), target)
 }
 
 function windowsSystem32() {

@@ -7,7 +7,7 @@ import { createServer } from "node:http"
 import { createServer as createTcpServer } from "node:net"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { authFilePath, getProxyKey, readAuthCredential, readAuthToken } from "./credentials.mjs"
+import { authFilePath, getProxyKey, readAuthCredential, readAuthToken, tokenForHost } from "./credentials.mjs"
 import { githubEndpoints } from "./github-host.mjs"
 import { misspelledSettings, readConfig } from "./config.mjs"
 import { BUILD, VERSION } from "./version.mjs"
@@ -234,7 +234,10 @@ function repairSignIn(signInCommand) {
   return `Set COPILOT_GH_HOST to the intended GitHub host and run ${signInCommand} --switch.`
 }
 
-/** For a saved enterprise sign-in, pass githubHost from readAuthCredential(), as startServer does. */
+/**
+ * Pass githubHost for an enterprise sign-in. Providers return a readAuthCredential()
+ * result or, for GitHub.com only, a string. Only an explicit token allows a custom origin.
+ */
 export function createProxyServer({
   token, tokenProvider, proxyKey, fetchImpl: upstreamFetch = globalThis.fetch, searchProvider,
   config: overrides = {}, logger: output = console, upstreamBaseUrl, githubHost,
@@ -245,12 +248,12 @@ export function createProxyServer({
   const config = readConfig({}, overrides)
   const endpoints = githubEndpoints(githubHost)
   const baseUrl = (upstreamBaseUrl ?? endpoints.copilot).replace(/\/$/, "")
-  // A proxy given its token reads no auth file, so it can't prove one.
-  const readsAuthFile = tokenProvider === readAuthToken || (tokenProvider == null && !token)
-  const readToken = readsAuthFile ? () => readAuthToken(authFilePath(), endpoints.host) : tokenProvider ?? (() => token)
+  const provider = tokenProvider ?? (token ? undefined : readAuthCredential)
+  // Only the built-in readers can prove which file they read.
+  const readsAuthFile = provider === readAuthCredential || provider === readAuthToken
   const matchesHost = new URL(baseUrl).origin === endpoints.copilot
-  if (readsAuthFile && !matchesHost) {
-    throw new TypeError("The upstream origin must match the GitHub host when using a saved sign-in.")
+  if (provider && !matchesHost) {
+    throw new TypeError("The upstream origin must match the GitHub host unless an explicit token is supplied.")
   }
   const shutdown = new AbortController()
   const lifecycle = shutdownSignal ? AbortSignal.any([shutdownSignal, shutdown.signal]) : shutdown.signal
@@ -290,7 +293,9 @@ export function createProxyServer({
   // or become unreadable since startup. Log only the error code, never the file.
   async function getToken() {
     try {
-      return await readToken()
+      if (!provider) return token
+      const credential = readsAuthFile ? await readAuthCredential() : await provider()
+      return tokenForHost(typeof credential === "string" ? { accessToken: credential } : credential, endpoints.host)
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : error?.name ?? "error"
       let message
@@ -356,11 +361,8 @@ export function createProxyServer({
     const proof = nonce && /^[0-9a-f]{32,128}$/.test(nonce)
       ? { key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"), version: VERSION, build: BUILD } : {}
     // The upstream clients retain their startup host, even if the file changes.
-    // A custom origin must not look like a GitHub.com-only proxy with no host_proof.
-    if (proof.key_proof) {
-      proof.host_proof = matchesHost
-        ? createHmac("sha256", key).update(`claude-code-copilot host ${nonce} ${endpoints.host}`).digest("hex")
-        : null
+    if (proof.key_proof && matchesHost) {
+      proof.host_proof = createHmac("sha256", key).update(`claude-code-copilot host ${nonce} ${endpoints.host}`).digest("hex")
     }
     // Also prove, keyed the same way, which sign-in this proxy reads now: in
     // Docker it reads a mounted copy of the auth file, which can still be the

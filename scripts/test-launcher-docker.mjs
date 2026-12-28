@@ -22,7 +22,7 @@ import { BUILD } from "./version.mjs"
 // but the proxy still reads the old sign-in), "late" (it reports a failure,
 // but the proxy reads the current sign-in by then), or "unproven" and
 // "unproven-fail" (it succeeds or fails, and the proxy then proves no sign-in).
-async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok", prepare }) {
+async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok", prepare, legacy = false }) {
   const key = "launcher-fixture-key"
   let env
   const server = createServer(async (req, res) => {
@@ -40,6 +40,7 @@ async function reuseProvingProxy(t, { reads, container = true, mounts, restart =
     res.end(JSON.stringify(nonce ? {
       status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build: BUILD,
       key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+      host_proof: legacy ? undefined : createHmac("sha256", key).update(`claude-code-copilot host ${nonce} github.com`).digest("hex"),
       auth_proof: existsSync(env.TEST_UNPROVEN) ? undefined
         : createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex"),
     } : {}))
@@ -97,15 +98,18 @@ test("launcher reuses a proxy that proves it reads the current sign-in without a
   assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
 })
 
-test("launcher requires proof of the enterprise host even when an older proxy reads the same file", options, async (t) => {
-  const { result, env } = await reuseProvingProxy(t, {
-    reads: "current",
-    prepare: (env) => savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "fixture", github_host: "company.ghe.com" }),
+for (const github_host of ["github.com", "company.ghe.com"]) {
+  test(`launcher requires proof of ${github_host} even when an older proxy reads the same file`, options, async (t) => {
+    const { result, env } = await reuseProvingProxy(t, {
+      reads: "current", legacy: true,
+      prepare: github_host === "github.com" ? undefined
+        : (env) => savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "fixture", github_host }),
+    })
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /host.*restart/i)
+    assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
   })
-  assert.equal(result.code, 1)
-  assert.match(result.stderr, /host.*restart/i)
-  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
-})
+}
 
 test("launcher stops when it cannot read the selected sign-in to check its host", {
   ...options, skip: process.getuid?.() === 0 ? "root can read any file" : options.skip,

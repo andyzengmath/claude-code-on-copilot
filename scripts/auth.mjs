@@ -7,7 +7,7 @@
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { authFilePath, readAuthCredential, savePrivateJson } from "./credentials.mjs"
+import { authFilePath, readAuthCredential, readAuthHost, savePrivateJson } from "./credentials.mjs"
 import { USER_AGENT } from "./version.mjs"
 import { parseRetryAfterMs } from "./runtime.mjs"
 import { githubEndpoints, normalizeGitHubHost } from "./github-host.mjs"
@@ -209,12 +209,16 @@ export async function authenticate({
   try {
     // A switch ignores the saved sign-in but still reads it, so that an unusable
     // path fails before the user authorizes. The file stays until a new grant replaces it.
-    const saved = await readAuthCredential(filePath)
-    savedHost = saved.githubHost ?? "github.com"
-    if (!switchAccount && (requestedHost === undefined || requestedHost === savedHost)) {
-      token = saved.accessToken
-      // A file without client_id predates it: OpenCode's app issued that sign-in.
-      savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
+    if (switchAccount) {
+      savedHost = await readAuthHost(filePath)
+    } else {
+      const saved = await readAuthCredential(filePath)
+      savedHost = saved.githubHost ?? "github.com"
+      if (requestedHost === undefined || requestedHost === savedHost) {
+        token = saved.accessToken
+        // A file without client_id predates it: OpenCode's app issued that sign-in.
+        savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
+      }
     }
   } catch (error) {
     // A switch replaces a malformed file too.
