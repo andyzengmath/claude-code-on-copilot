@@ -245,9 +245,9 @@ export function createProxyServer({
   const config = readConfig({}, overrides)
   const endpoints = githubEndpoints(githubHost)
   const baseUrl = (upstreamBaseUrl ?? endpoints.copilot).replace(/\/$/, "")
-  const readToken = tokenProvider ?? (token ? async () => token : readAuthToken)
   // A proxy given its token reads no auth file, so it can't prove one.
-  const readsAuthFile = readToken === readAuthToken
+  const readsAuthFile = tokenProvider === readAuthToken || (tokenProvider == null && !token)
+  const readToken = readsAuthFile ? () => readAuthToken(authFilePath(), endpoints.host) : tokenProvider ?? (() => token)
   const matchesHost = new URL(baseUrl).origin === endpoints.copilot
   if (readsAuthFile && !matchesHost) {
     throw new TypeError("The upstream origin must match the GitHub host when using a saved sign-in.")
@@ -290,21 +290,14 @@ export function createProxyServer({
   // or become unreadable since startup. Log only the error code, never the file.
   async function getToken() {
     try {
-      if (readsAuthFile) {
-        const saved = await readAuthCredential()
-        if ((saved.githubHost ?? "github.com") !== endpoints.host) {
-          const error = new Error("Saved GitHub host changed")
-          error.code = "ERR_CREDENTIAL_HOST"
-          throw error
-        }
-        return saved.accessToken
-      }
       return await readToken()
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : error?.name ?? "error"
       let message
       if (code === "ERR_CREDENTIAL_HOST") {
-        message = "The saved GitHub sign-in host changed. Restart the proxy to use the new host."
+        message = githubHost === undefined && readsAuthFile
+          ? "The saved sign-in is for an enterprise. Pass its githubHost to createProxyServer."
+          : "The saved GitHub sign-in host changed. Restart the proxy to use the new host."
         logger.error(`${code}: ${message}`)
       } else if (code === "ERR_CREDENTIAL_FORMAT") {
         message = `The saved GitHub sign-in is invalid. ${repairSignIn(signInCommand)}`
@@ -694,7 +687,7 @@ export async function startServer({
   }
   const proxyKey = await getProxyKey()
   const shutdown = new AbortController()
-  const server = createProxyServer({ proxyKey, config, githubHost: saved.githubHost, signal: shutdown.signal, signInCommand })
+  const server = createProxyServer({ proxyKey, config, githubHost: saved.githubHost ?? "github.com", signal: shutdown.signal, signInCommand })
   server.listen(config.port, config.host)
   try {
     await once(server, "listening")

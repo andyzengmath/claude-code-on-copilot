@@ -7,10 +7,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { gzipSync } from "node:zlib"
 import test from "node:test"
-import { readAuthToken } from "./credentials.mjs"
+import { readAuthToken, savePrivateJson } from "./credentials.mjs"
 import * as proxy from "./proxy.mjs"
 import { NativeMessageState } from "./sse.mjs"
 import { BUILD, VERSION } from "./version.mjs"
+import { fixture as authFixture } from "./test-helpers/credentials.mjs"
 import { fixture, event, message, nativeFrames, streamResponse, key, token, models } from "./test-helpers/gateway.mjs"
 
 const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) => JSON.parse(match[1]))
@@ -19,14 +20,31 @@ const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) 
 // stream before the test writes to it.
 const silentUpstreamMs = 60000
 
-test("enterprise catalog and inference use the enterprise Copilot endpoint", async (t) => {
-  const f = await fixture(t, () => Response.json(message()), { githubHost: "microsoft.ghe.com" })
+test("enterprise catalog, inference and hosted search use the enterprise Copilot endpoint", async (t) => {
+  const f = await fixture(t, ({ url }) => Response.json(url.pathname === "/responses" ? hostedReply() : message()),
+    { ...withLuna, githubHost: "microsoft.ghe.com" })
   const response = await f.request()
   assert.equal(response.status, 200)
   await response.json()
-  assert.deepEqual(f.calls.map(({ url }) => url.origin), [
-    "https://copilot-api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com",
+  const search = await f.request(nestedWebSearch({ stream: false }))
+  assert.equal(search.status, 200)
+  await search.json()
+  assert.deepEqual(f.calls.map(({ url }) => url.origin + url.pathname), [
+    "https://copilot-api.microsoft.ghe.com/models",
+    "https://copilot-api.microsoft.ghe.com/v1/messages",
+    "https://copilot-api.microsoft.ghe.com/responses",
   ])
+})
+
+test("a wrapped token reader cannot send an enterprise sign-in to GitHub.com", async (t) => {
+  const { filePath } = await authFixture(t)
+  await savePrivateJson(filePath, { enterprise_access_token: token, github_host: "company.ghe.com" })
+  const f = await fixture(t, () => assert.fail("no upstream calls expected"), { tokenProvider: () => readAuthToken(filePath) })
+  const response = await f.request()
+  assert.equal(response.status, 503)
+  assert.match((await response.json()).error.message, /host/i)
+  assert.equal(f.calls.length, 0)
+  assert.equal(await readAuthToken(filePath, "company.ghe.com"), token)
 })
 
 test("file-backed proxies reject an upstream origin that disagrees with the GitHub host", () => {

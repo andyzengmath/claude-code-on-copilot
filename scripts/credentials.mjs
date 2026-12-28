@@ -191,8 +191,14 @@ async function readProxyKey(target) {
   return privateString(await readPrivateJson(target, label), "api_key", target, label)
 }
 
-export async function readAuthToken(filePath = authFilePath()) {
-  return (await readAuthCredential(filePath)).accessToken
+/** A token-only reader must know its destination. Legacy callers use GitHub.com. */
+export async function readAuthToken(filePath = authFilePath(), expectedHost = "github.com") {
+  const host = normalizeGitHubHost(expectedHost)
+  const saved = await readAuthCredential(filePath)
+  if ((saved.githubHost ?? "github.com") !== host) {
+    throw storageError("The saved sign-in does not match the requested GitHub host.", "ERR_CREDENTIAL_HOST")
+  }
+  return saved.accessToken
 }
 
 // The launcher checks the host on the same bytes it compares with the proxy.

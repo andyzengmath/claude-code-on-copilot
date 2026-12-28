@@ -65,8 +65,8 @@ fi
 check_sign_in() {
     node --input-type=module -e '
         import { pathToFileURL } from "node:url";
-        const { readAuthToken } = await import(pathToFileURL(process.argv[1]));
-        await readAuthToken(process.argv[2]).catch((error) => {
+        const { readAuthCredential } = await import(pathToFileURL(process.argv[1]));
+        await readAuthCredential(process.argv[2]).catch((error) => {
             console.error(`✗ ${error.message}`);
             process.exit(1);
         });
