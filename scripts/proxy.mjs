@@ -379,6 +379,9 @@ export function createProxyServer({
     if (proof.key_proof && matchesHost) {
       proof.host_proof = createHmac("sha256", key).update(`claude-code-copilot host ${nonce} ${endpoints.host}`).digest("hex")
     }
+    if (proof.key_proof && config.safeguardsModel) {
+      proof.safeguards_proof = createHmac("sha256", key).update(`claude-code-copilot safeguards ${nonce} ${config.safeguardsModel}`).digest("hex")
+    }
     // Also prove, keyed the same way, which sign-in this proxy reads now: in
     // Docker it reads a mounted copy of the auth file, which can still be the
     // file from before a new sign-in replaced it. The launcher compares this

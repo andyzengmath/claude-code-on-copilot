@@ -152,6 +152,9 @@ healthy() {
                     process.exit(3);
                 }
                 if (!proves(body.host_proof, `claude-code-copilot host ${nonce} ${host}`)) auth = "host";
+                const reviewer = process.env.COPILOT_SAFEGUARDS_MODEL;
+                if (auth !== "host" && reviewer && process.env.CLAUDE_CODE_AUTO_MODE_SERVER !== "0" &&
+                    !proves(body.safeguards_proof, `claude-code-copilot safeguards ${nonce} ${reviewer}`)) process.exit(5);
             }
             process.stdout.write(`${build} ${auth}`, () => process.exit(0));
         })();
@@ -162,6 +165,10 @@ healthy() {
     fi
     if [ "$status" = 4 ]; then
         echo "✗ Cannot read the sign-in in COPILOT_AUTH_FILE. Check the file path and permissions before reusing the proxy." >&2
+        exit 1
+    fi
+    if [ "$status" = 5 ]; then
+        echo "✗ The proxy on port $PORT cannot confirm the requested Auto mode reviewer. Restart it with COPILOT_SAFEGUARDS_MODEL set to the requested model, or recreate its Docker container." >&2
         exit 1
     fi
     PROXY_BUILD="${answer% *}"

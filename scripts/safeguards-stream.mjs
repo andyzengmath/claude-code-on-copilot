@@ -11,6 +11,7 @@ const readTool = (block) => block?.type === "tool_use" && typeof block.id === "s
 export function createSafeguardsSession({ evaluate, context, token, signal, config, ambiguousCutoff = false }) {
   let json
   let writer
+  let observe
   let stopReason
   let latestIndex
   let failed = false
@@ -24,7 +25,7 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
     deferJson(body, status, headers) { json = { body, status, headers } },
     wrap(base) {
       writer = base
-      const observe = async (frame) => {
+      observe = async (frame) => {
         if (frame.data === null) {
           if (!terminal.length) await base.write(frame.raw)
           return
@@ -81,7 +82,10 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
         })
         return { ...json, body: { ...body, safeguard_results: await review(tools) } }
       }
-      if (failed || !writer) return null
+      if (!writer) return null
+      // A trailing CR is held until the decoder knows whether an LF follows.
+      for (const frame of decoder.finish()) await observe(frame)
+      if (failed) return null
       if (!complete) throw new ProxyError(502, "Review stream ended without message_stop")
       const tools = [...blocks].map(([index, block]) => {
         const tool = { ...block.tool }

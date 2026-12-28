@@ -56,16 +56,24 @@ const schema = {
   } },
 }
 
+function hasPermissionContext(source) {
+  if (!record(source) || !nonempty(source.permission_mode) || !nonempty(source.live_cwd) || !record(source.rules)) return false
+  for (const key of ["allow", "ask", "deny"]) {
+    const rules = source.rules[key]
+    if (!Array.isArray(rules) || !rules.every((entry) => nonempty(entry) || nonempty(entry?.rule))) return false
+  }
+  const directories = source.trusted_directories
+  const paths = Array.isArray(directories) ? directories : directories?.primary?.resolved
+  return (Array.isArray(directories) || nonempty(directories?.primary?.path)) &&
+    Array.isArray(paths) && paths.length > 0 && paths.every(nonempty)
+}
+
 export function captureSafeguards(body, beta) {
   if (!beta?.split(",").some((value) => value.trim() === BETA) || !Array.isArray(body.safeguards)) return null
   const safeguard = body.safeguards.find((value) => record(value) && value.type === TYPE)
   if (!safeguard) return null
   const source = safeguard.classifier_context
-  const directories = source?.trusted_directories
-  const trusted = Array.isArray(directories) ? directories.every(nonempty)
-    : record(directories?.primary) && nonempty(directories.primary.path) &&
-      Array.isArray(directories.primary.resolved) && directories.primary.resolved.every(nonempty)
-  const environment = record(source) && nonempty(source.permission_mode) && nonempty(source.live_cwd) && trusted ? source : null
+  const environment = hasPermissionContext(source) ? source : null
   const transcript = []
   let userTurns = 0
   let olderEvidenceOmitted = false
@@ -109,12 +117,25 @@ function readVerdicts(text, actions) {
 }
 
 function reviewerText(body, native) {
+  if (!record(body) || body.error != null || body.incomplete_details != null) throw new Error("Incomplete review")
+  let blocks
   if (native) {
-    if (body?.type !== "message" || body.stop_reason !== "end_turn") throw new Error("Incomplete review")
-  } else if (body?.status !== "completed") throw new Error("Incomplete review")
-  const blocks = native ? body.content : body.output?.flatMap((item) => item.type === "message" ? item.content : [])
+    if (body.type !== "message" || body.role !== "assistant" || body.stop_reason !== "end_turn") throw new Error("Incomplete review")
+    blocks = body.content
+  } else {
+    if (body.status !== "completed" || !Array.isArray(body.output)) throw new Error("Incomplete review")
+    for (const item of body.output) {
+      if (!record(item) || item.error != null || item.incomplete_details != null ||
+        (item.status !== undefined && item.status !== "completed")) throw new Error("Incomplete review")
+      if (item.type === "reasoning") continue
+      if (item.type !== "message" || item.role !== "assistant" || item.status !== "completed" || blocks !== undefined) {
+        throw new Error("Invalid review message")
+      }
+      blocks = item.content
+    }
+  }
   if (!Array.isArray(blocks) || blocks.some((block) => block.type === "refusal")) throw new Error("Missing review")
-  const text = blocks.filter((block) => ["text", "output_text"].includes(block.type) && typeof block.text === "string")
+  const text = blocks.filter((block) => block.type === (native ? "text" : "output_text") && typeof block.text === "string")
     .map((block) => block.text).join("")
   if (!text) throw new Error("Missing review")
   return text

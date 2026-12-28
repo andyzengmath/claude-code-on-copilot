@@ -19,7 +19,8 @@ const headers = { "anthropic-beta": beta }
 const reviewModel = { id: "gpt-6-luna", supported_endpoints: ["/responses"], policy: { state: "enabled" },
   capabilities: { supports: { structured_outputs: true } } }
 const response = (verdicts = [{ id: tool.id, outcome: "not_flagged", explanation: "Routine read-only command." }]) => ({
-  status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ verdicts }) }] }],
+  status: "completed", error: null, incomplete_details: null,
+  output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: JSON.stringify({ verdicts }) }] }],
   usage: { input_tokens: 90, output_tokens: 20 },
 })
 const results = (body) => body.safeguard_results[0].status.tool_uses
@@ -86,12 +87,18 @@ test("JSON returns the actual flagged verdict without changing the proposed tool
   assert.deepEqual(body.content, [tool])
 })
 
+const [answer] = response().output
 for (const [label, reply] of [
-  ["invalid JSON", { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "not JSON" }] }] }],
+  ["invalid JSON", { ...response(), output: [{ ...answer, content: [{ type: "output_text", text: "not JSON" }] }] }],
   ["missing verdict", response([])],
   ["duplicate verdict", response([{ id: tool.id, outcome: "not_flagged", explanation: "" }, { id: tool.id, outcome: "not_flagged", explanation: "" }])],
   ["unknown tool ID", response([{ id: "wrong", outcome: "not_flagged", explanation: "" }])],
   ["truncated reviewer output", { ...response(), status: "incomplete" }],
+  ["completed response with an error", { ...response(), error: { code: "server_error" } }],
+  ["completed response with incomplete details", { ...response(), incomplete_details: { reason: "max_output_tokens" } }],
+  ["incomplete output message", { ...response(), output: [{ ...answer, status: "incomplete" }] }],
+  ["non-assistant output message", { ...response(), output: [{ ...answer, role: "user" }] }],
+  ["failed output item alongside a verdict", { ...response(), output: [{ type: "reasoning", status: "failed" }, answer] }],
 ]) {
   test(`${label} never becomes approval`, async (t) => {
     const f = await setup(t, () => Response.json(reply))
@@ -100,6 +107,14 @@ for (const [label, reply] of [
   })
 }
 
+test("streaming never publishes an approval from an incomplete reviewer message", async (t) => {
+  const f = await setup(t, () => Response.json({ ...response(), output: [{ ...answer, status: "incomplete" }] }))
+  const text = await (await f.request({ ...proposal(), stream: true }, undefined, { headers })).text()
+  assert.match(text, /"type":"unavailable"/)
+  assert.doesNotMatch(text, /not_flagged/)
+  assert.match(text, /event: message_stop/)
+})
+
 test("a reviewer HTTP error is unavailable, not a failed generation or an approval", async (t) => {
   const f = await setup(t, () => Response.json({ error: "review down" }, { status: 503 }))
   const r = await f.request(proposal(), undefined, { headers })
@@ -107,13 +122,33 @@ test("a reviewer HTTP error is unavailable, not a failed generation or an approv
   assert.equal(results(await r.json())[tool.id].type, "unavailable")
 })
 
-test("missing permission metadata does not send a reviewer request", async (t) => {
-  const f = await setup(t)
+for (const [label, invalid] of [
+  ["missing directories", { trusted_directories: undefined }],
+  ["empty directories", { trusted_directories: [] }],
+  ["unresolved primary directory", { trusted_directories: { primary: { path: "/example", resolved: [] } } }],
+  ["missing rules", { rules: undefined }],
+  ["missing ask rules", { rules: { allow: [], deny: [] } }],
+  ["malformed deny rule", { rules: { allow: [], ask: [], deny: [{ source: "user" }] } }],
+]) {
+  test(`${label} makes review unavailable without sending a request`, async (t) => {
+    const f = await setup(t)
+    const request = proposal()
+    Object.assign(request.safeguards[0].classifier_context, invalid)
+    const body = await (await f.request(request, undefined, { headers })).json()
+    assert.equal(results(body)[tool.id].type, "unavailable")
+    assert.equal(f.reviews.length, 0)
+  })
+}
+
+test("Claude Code permission objects and resolved directories reach the reviewer intact", async (t) => {
+  const f = await setup(t, () => Response.json({ ...response(), output: [{ type: "reasoning", summary: [] }, answer] }))
   const request = proposal()
-  delete request.safeguards[0].classifier_context.trusted_directories
+  const context = request.safeguards[0].classifier_context
+  context.trusted_directories = { primary: { path: "/example", resolved: ["/example"] }, additional: [] }
+  context.rules = { allow: [], ask: [{ rule: "Read(./file)", source: "user", pattern: "./file" }], deny: [] }
   const body = await (await f.request(request, undefined, { headers })).json()
-  assert.equal(results(body)[tool.id].type, "unavailable")
-  assert.equal(f.reviews.length, 0)
+  assert.equal(results(body)[tool.id].outcome, "not_flagged")
+  assert.deepEqual(JSON.parse(f.reviews[0].payload.input[0].content).environment, context)
 })
 
 test("an unsupported configured reviewer reports unsupported without model fallback", async (t) => {
@@ -150,6 +185,16 @@ test("fragmented SSE delivers review before message_stop without changing tool I
   assert.equal(frames.at(-1).type, "message_stop")
   assert.equal(frames.find((entry) => entry.type === "content_block_start").content_block.id, tool.id)
   assert.deepEqual(delta.usage, message().usage)
+})
+
+test("a CR-only stream delivers the reviewed delta and final message_stop exactly once", async (t) => {
+  const frames = nativeFrames(message([tool], "tool_use")).replaceAll("\n", "\r")
+  const f = await setup(t, undefined, { generate: () => streamResponse(frames, { fragments: 5 }) })
+  const text = await (await f.request({ ...proposal(), stream: true }, undefined, { headers })).text()
+  assert.match(text, /"not_flagged"[\s\S]*event: message_stop/)
+  assert.equal(text.match(/event: message_stop/g)?.length, 1)
+  assert.doesNotMatch(text, /event: error/)
+  assert.equal(f.reviews.length, 1)
 })
 
 test("review releases generation admission before requesting a concurrency-one permit", async (t) => {
@@ -202,6 +247,15 @@ test("native Messages reviewers receive structured output and no tool definition
   assert.equal(f.reviews[0].payload.output_config.format.type, "json_schema")
   assert.equal(f.reviews[0].payload.output_config.effort, undefined)
   assert.equal(f.reviews[0].payload.tools, undefined)
+})
+
+test("native review cannot approve an end_turn response carrying an error", async (t) => {
+  const reviewer = { ...models[1], capabilities: { supports: { structured_outputs: true } } }
+  const reply = message([{ type: "text", text: answer.content[0].text }])
+  const f = await setup(t, () => Response.json({ ...reply, error: { type: "api_error" } }), {
+    config: { safeguardsModel: reviewer.id }, catalogModels: [models[0], reviewer],
+  })
+  assert.equal(results(await (await f.request(proposal(), undefined, { headers })).json())[tool.id].type, "unavailable")
 })
 
 for (const stream of [false, true]) {
