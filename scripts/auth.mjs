@@ -7,7 +7,7 @@
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { authFilePath, readAuthCredential, savePrivateJson } from "./credentials.mjs"
+import { authFilePath, readAuthCredential, readAuthHost, savePrivateJson } from "./credentials.mjs"
 import { USER_AGENT } from "./version.mjs"
 import { parseRetryAfterMs } from "./runtime.mjs"
 import { githubEndpoints, normalizeGitHubHost } from "./github-host.mjs"
@@ -149,7 +149,7 @@ async function verifyToken(token, options) {
     throw new RequestError("GitHub token verification returned an invalid user response.", "ERR_RESPONSE")
   }
   // Return only the fields used by the CLI, not arbitrary upstream response data.
-  return { login: user.login, name: typeof user.name === "string" ? user.name : null }
+  return { login: user.login, name: typeof user.name === "string" ? user.name : null, host: options.endpoints.host }
 }
 
 function unavailable(error) {
@@ -209,12 +209,16 @@ export async function authenticate({
   try {
     // A switch ignores the saved sign-in but still reads it, so that an unusable
     // path fails before the user authorizes. The file stays until a new grant replaces it.
-    const saved = await readAuthCredential(filePath)
-    savedHost = saved.githubHost ?? "github.com"
-    if (!switchAccount && (requestedHost === undefined || requestedHost === savedHost)) {
-      token = saved.accessToken
-      // A file without client_id predates it: OpenCode's app issued that sign-in.
-      savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
+    if (switchAccount) {
+      savedHost = await readAuthHost(filePath)
+    } else {
+      const saved = await readAuthCredential(filePath)
+      savedHost = saved.githubHost ?? "github.com"
+      if (requestedHost === undefined || requestedHost === savedHost) {
+        token = saved.accessToken
+        // A file without client_id predates it: OpenCode's app issued that sign-in.
+        savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
+      }
     }
   } catch (error) {
     // A switch replaces a malformed file too.
@@ -259,8 +263,10 @@ export async function authenticate({
   // Compose mounts the file itself, so a proxy in Docker keeps the one this replaces.
   const replaced = existsSync(filePath)
   await savePrivateJson(filePath, {
-    access_token: token, provider: "github-copilot", client_id: options.clientId, created_at: new Date(now()).toISOString(),
-    ...(options.endpoints.host !== "github.com" ? { github_host: options.endpoints.host } : {}),
+    // A running GitHub.com-only proxy looks for access_token even after the file changes.
+    ...(options.endpoints.host === "github.com" ? { access_token: token }
+      : { github_host: options.endpoints.host, enterprise_access_token: token }),
+    provider: "github-copilot", client_id: options.clientId, created_at: new Date(now()).toISOString(),
   })
   let user
   try {
@@ -303,8 +309,9 @@ export async function main({ command, switchAccount = false } = {}) {
     process.exitCode = 1
     return
   }
-  const { login } = result.github.user
-  console.log(`GitHub authenticated as: ${login}`)
+  const { login, host } = result.github.user
+  const account = `${login}@${host}`
+  console.log(`GitHub authenticated as: ${account}`)
   if (result.copilot.status === "ready") {
     console.log("Copilot ready: model catalog is accessible.")
   } else {
@@ -312,7 +319,7 @@ export async function main({ command, switchAccount = false } = {}) {
     process.exitCode = 1
     if (result.copilot.status === "unauthorized" || result.copilot.status === "forbidden") {
       // GitHub still accepts this account, so signing in again would keep it.
-      console.warn(`Copilot refused the saved GitHub account, ${login}. If it should have Copilot, check its Copilot subscription or seat.`)
+      console.warn(`Copilot refused the saved GitHub account, ${account}. If it should have Copilot, check its Copilot subscription or seat.`)
       console.warn(`To sign in again, for example with another account, run: ${signIn} --switch`)
       console.warn(`To keep this sign-in as well, give the other account its own file: set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${signIn}`)
       return

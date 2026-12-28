@@ -109,6 +109,7 @@ test("importing auth has no network, filesystem, or CLI side effects", async (t)
 
 test("enterprise sign-in binds OAuth, verification and catalog requests to the saved host", async (t) => {
   const { authenticate } = await authentication()
+  const { readAuthCredential } = await credentials()
   const { filePath } = await fixture(t)
   const run = scenario()
   const result = await authenticate({ filePath, host: "https://microsoft.ghe.com/", ...run.options })
@@ -117,7 +118,10 @@ test("enterprise sign-in binds OAuth, verification and catalog requests to the s
     "https://microsoft.ghe.com", "https://microsoft.ghe.com",
     "https://api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com",
   ])
-  assert.equal(JSON.parse(await readFile(filePath, "utf8")).github_host, "microsoft.ghe.com")
+  const saved = JSON.parse(await readFile(filePath, "utf8"))
+  assert.equal(saved.github_host, "microsoft.ghe.com")
+  assert.equal(saved.access_token, undefined, "a running GitHub.com-only proxy must not pick up an enterprise token")
+  assert.equal((await readAuthCredential(filePath)).accessToken, TOKEN)
   const reuse = scenario()
   assert.equal((await authenticate({ filePath, ...reuse.options })).source, "existing")
   assert.deepEqual(reuse.requests.map(({ origin }) => origin), [
@@ -148,8 +152,19 @@ test("invalid enterprise hosts are rejected before any credential or network acc
   }
 })
 
+test("switching away from a malformed token keeps the valid enterprise host", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  await writeFile(filePath, JSON.stringify({ github_host: "company.ghe.com", enterprise_access_token: " " }), { mode: 0o600 })
+  const run = scenario()
+  await authenticate({ filePath, switchAccount: true, ...run.options })
+  assert.equal(run.requests[0].origin, "https://company.ghe.com")
+  assert.equal(JSON.parse(await readFile(filePath, "utf8")).github_host, "company.ghe.com")
+})
+
 test("an explicit switch can repair malformed saved host metadata without sending its token", async (t) => {
   const { authenticate } = await authentication()
+  const { readAuthCredential } = await credentials()
   const { filePath } = await fixture(t)
   for (const github_host of [null, 42, "https://unrelated.example/path"]) {
     await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN, github_host }), { mode: 0o600 })
@@ -167,7 +182,7 @@ test("an explicit switch can repair malformed saved host metadata without sendin
       "https://api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com",
     ])
     const saved = JSON.parse(await readFile(filePath, "utf8"))
-    assert.equal(saved.access_token, TOKEN)
+    assert.equal((await readAuthCredential(filePath)).accessToken, TOKEN)
     assert.equal(saved.github_host, "microsoft.ghe.com")
   }
 })
@@ -405,6 +420,21 @@ test("auth CLI errors are safe and nonzero, using only a corrupt fixture", async
   }), (err) => err.code === 1 && /invalid|json/i.test(err.stderr) && !err.stderr.includes(TOKEN))
 })
 
+test("auth identifies the same login on distinct enterprise hosts for reused and new sign-ins", async (t) => {
+  const { filePath } = await fixture(t)
+  const routes = {
+    "/login/device/code": { body: device({ interval: 0.01 }) },
+    "/login/oauth/access_token": { body: { access_token: TOKEN } },
+    "/user": { body: { login: "fixture-user" } },
+    "/models": { body: { data: [{ id: "fixture-model" }] } },
+  }
+  for (const [host, args] of [["microsoft.ghe.com", []], ["msft.ghe.com", ["--switch"]]]) {
+    await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN, github_host: host }))
+    const { stdout } = await signIn([fileURLToPath(authUrl), ...args], filePath, routes)
+    assert.ok(stdout.includes(`fixture-user@${host}`), stdout)
+  }
+})
+
 test("an existing token without Copilot names how to sign in with another account", async (t) => {
   const { filePath } = await fixture(t)
   await writeFile(filePath, JSON.stringify({ access_token: TOKEN }))
@@ -413,7 +443,7 @@ test("an existing token without Copilot names how to sign in with another accoun
     for (const [args, command] of [[[fileURLToPath(authUrl)], "node scripts/auth.mjs"], [[cliFile, "auth"], "claude-code-on-copilot auth"]]) {
       const failure = await signIn(args, filePath, routes).then(() => assert.fail("auth succeeded"), (error) => error)
       assert.equal(failure.code, 1)
-      assert.ok(failure.stderr.includes("Copilot refused the saved GitHub account, octocat-personal."), failure.stderr)
+      assert.ok(failure.stderr.includes("Copilot refused the saved GitHub account, octocat-personal@github.com."), failure.stderr)
       assert.ok(failure.stderr.includes(`run: ${command} --switch\n`), failure.stderr)
       assert.ok(failure.stderr.includes(`set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${command}\n`), failure.stderr)
       // Starting Claude Code would not help.

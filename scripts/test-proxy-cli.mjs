@@ -153,6 +153,12 @@ test("startup reads the saved enterprise host and refuses a cross-host credentia
   assert.equal(replaced.status, 503)
   assert.equal(replaced.headers.get("x-should-retry"), "false")
   assert.match((await replaced.json()).error.message, /restart.*proxy/i)
+  assert.match(output.stderr, /ERR_CREDENTIAL_HOST.*restart/i)
+  assert.doesNotMatch(output.stderr, /run node scripts\/auth\.mjs/)
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { enterprise_access_token: "fixture", github_host: "invalid.test" })
+  const malformed = await discover()
+  assert.equal(malformed.status, 503)
+  assert.match((await malformed.json()).error.message, /COPILOT_GH_HOST.*node scripts\/auth\.mjs --switch/)
 })
 
 // One commit has the same build ID as a clone, an npm package and a Docker

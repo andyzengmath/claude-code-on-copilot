@@ -22,7 +22,7 @@ import { BUILD } from "./version.mjs"
 // but the proxy still reads the old sign-in), "late" (it reports a failure,
 // but the proxy reads the current sign-in by then), or "unproven" and
 // "unproven-fail" (it succeeds or fails, and the proxy then proves no sign-in).
-async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok", prepare }) {
+async function reuseProvingProxy(t, { reads, container = true, mounts, restart = "ok", prepare, legacy = false }) {
   const key = "launcher-fixture-key"
   let env
   const server = createServer(async (req, res) => {
@@ -40,6 +40,7 @@ async function reuseProvingProxy(t, { reads, container = true, mounts, restart =
     res.end(JSON.stringify(nonce ? {
       status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build: BUILD,
       key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+      host_proof: legacy ? undefined : createHmac("sha256", key).update(`claude-code-copilot host ${nonce} github.com`).digest("hex"),
       auth_proof: existsSync(env.TEST_UNPROVEN) ? undefined
         : createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex"),
     } : {}))
@@ -97,9 +98,20 @@ test("launcher reuses a proxy that proves it reads the current sign-in without a
   assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
 })
 
-// The launcher stops only when it can prove that the proxy reads another
-// sign-in. With an auth file that it can't read, it has nothing to compare.
-test("launcher reuses a proxy whose sign-in it can't compare, as when it can't read the auth file", {
+for (const github_host of ["github.com", "company.ghe.com"]) {
+  test(`launcher requires proof of ${github_host} even when an older proxy reads the same file`, options, async (t) => {
+    const { result, env } = await reuseProvingProxy(t, {
+      reads: "current", legacy: true,
+      prepare: github_host === "github.com" ? undefined
+        : (env) => savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "fixture", github_host }),
+    })
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /host.*restart/i)
+    assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+  })
+}
+
+test("launcher stops when it cannot read the selected sign-in to check its host", {
   ...options, skip: process.getuid?.() === 0 ? "root can read any file" : options.skip,
 }, async (t) => {
   const outcome = await reuseProvingProxy(t, {
@@ -119,10 +131,10 @@ test("launcher reuses a proxy whose sign-in it can't compare, as when it can't r
   })
   if (!outcome) { t.skip("this account's processes can read a file it denies itself"); return }
   const { result, calls, env } = outcome
-  assert.equal(result.code, 0, result.stderr)
+  assert.equal(result.code, 1, result.stderr)
   assert.deepEqual(calls, [])
-  assert.doesNotMatch(result.stdout, /doesn't read the sign-in/)
-  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+  assert.match(result.stderr, /cannot read.*COPILOT_AUTH_FILE/i)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })
 
 // A restart that reports a failure may still have given the proxy the current sign-in.
@@ -178,8 +190,7 @@ for (const [restart, stale] of [
   })
 }
 
-// Once the proxy proved another sign-in, a proxy that proves none, as when the
-// launcher can't read the auth file any more, may still read the other.
+// Once the proxy proved another sign-in, a proxy that proves none may still read the other.
 for (const restart of ["unproven", "unproven-fail"]) {
   test(`launcher stops when this project's Docker proxy proved another sign-in and proves none after ${restart === "unproven" ? "its restart" : "a failed restart"}`, options, async (t) => {
     const { result, ran, env } = await reuseProvingProxy(t, { reads: "old", restart })
