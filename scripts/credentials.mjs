@@ -142,9 +142,7 @@ export function onlyAllows(dacl, sid) {
   })
 }
 
-// Reads a private JSON file and checks that `field` holds a safe string.
-async function readPrivateJson(filePath, field, label) {
-  const target = checkedPath(filePath)
+async function readPrivateJson(target, label) {
   let handle
   let data
   let info
@@ -171,32 +169,37 @@ async function readPrivateJson(filePath, field, label) {
     await handle.close()
   }
   if (process.platform === "win32") await restrictAccess(target, info, data)
-  let value
   try {
-    value = JSON.parse(data.toString("utf8"))
+    return JSON.parse(data.toString("utf8"))
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error
     // SyntaxError messages can contain excerpts of the credential: never forward them.
     throw storageError(`Invalid JSON in ${label} file: ${target}. Repair or remove it explicitly.`, "ERR_CREDENTIAL_FORMAT")
   }
-  if (!value || typeof value[field] !== "string" || !value[field] ||
-      value[field] !== value[field].trim() || /[^\x20-\x7e]/.test(value[field])) {
-    throw storageError(`Invalid ${label} file: ${target}; ${field} must be a nonempty printable ASCII string without surrounding whitespace.`, "ERR_CREDENTIAL_FORMAT")
-  }
-  return value
 }
 
-async function readPrivateString(filePath, field, label) {
-  return (await readPrivateJson(filePath, field, label))[field]
+function privateString(value, field, target, label) {
+  const text = value?.[field]
+  if (typeof text !== "string" || !text || text !== text.trim() || /[^\x20-\x7e]/.test(text)) {
+    throw storageError(`Invalid ${label} file: ${target}; ${field} must be a nonempty printable ASCII string without surrounding whitespace.`, "ERR_CREDENTIAL_FORMAT")
+  }
+  return text
+}
+
+async function readProxyKey(target) {
+  const label = "proxy API key"
+  return privateString(await readPrivateJson(target, label), "api_key", target, label)
 }
 
 export async function readAuthToken(filePath = authFilePath()) {
-  return readPrivateString(filePath, "access_token", "authentication credential")
+  return (await readAuthCredential(filePath)).accessToken
 }
 
-/** The saved sign-in and its optional OAuth app and GitHub host metadata. */
-export async function readAuthCredential(filePath = authFilePath()) {
-  const value = await readPrivateJson(filePath, "access_token", "authentication credential")
+// The launcher checks the host on the same bytes it compares with the proxy.
+export function authCredentialHost(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw storageError("Invalid authentication credential: expected a JSON object.", "ERR_CREDENTIAL_FORMAT")
+  }
   let githubHost
   if (value.github_host !== undefined) {
     try {
@@ -205,8 +208,21 @@ export async function readAuthCredential(filePath = authFilePath()) {
       throw storageError("Invalid authentication credential: github_host must name github.com or a SUBDOMAIN.ghe.com HTTPS host.", "ERR_CREDENTIAL_FORMAT")
     }
   }
+  if (value.enterprise_access_token !== undefined && (!githubHost || githubHost === "github.com" || value.access_token !== undefined)) {
+    throw storageError("Invalid authentication credential: enterprise_access_token requires an enterprise host and no access_token.", "ERR_CREDENTIAL_FORMAT")
+  }
+  return githubHost
+}
+
+/** The saved sign-in and its optional OAuth app and GitHub host metadata. */
+export async function readAuthCredential(filePath = authFilePath()) {
+  const target = checkedPath(filePath)
+  const label = "authentication credential"
+  const value = await readPrivateJson(target, label)
+  const githubHost = authCredentialHost(value)
+  const field = value.enterprise_access_token === undefined ? "access_token" : "enterprise_access_token"
   return {
-    accessToken: value.access_token,
+    accessToken: privateString(value, field, target, label),
     clientId: typeof value.client_id === "string" ? value.client_id : undefined,
     ...(githubHost ? { githubHost } : {}),
   }
@@ -380,7 +396,7 @@ export async function savePrivateJson(filePath, value) {
 export async function getProxyKey({ filePath = proxyKeyFilePath(), create = true } = {}) {
   const target = checkedPath(filePath)
   try {
-    return await readPrivateString(target, "api_key", "proxy API key")
+    return await readProxyKey(target)
   } catch (error) {
     if (error.code !== "ENOENT" || !create) throw error
   }
@@ -394,7 +410,7 @@ export async function getProxyKey({ filePath = proxyKeyFilePath(), create = true
     } catch (error) {
       if (error.code !== "EEXIST") throw error
     }
-    return await readPrivateString(target, "api_key", "proxy API key")
+    return await readProxyKey(target)
   } finally {
     await temporary.cleanup()
   }

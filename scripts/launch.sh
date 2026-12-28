@@ -136,16 +136,21 @@ healthy() {
             try {
                 data = require("node:fs").readFileSync(process.env.PROBE_AUTH_FILE);
             } catch {
-                // Without the file here, there is nothing to compare.
+                process.exit(4);
             }
-            if (data && typeof body.auth_proof === "string") {
+            if (typeof body.auth_proof === "string") {
                 const digest = createHash("sha256").update(data).digest("hex");
                 auth = proves(body.auth_proof, `claude-code-copilot auth ${nonce} ${digest}`) ? "same" : "other";
             }
             // A stale Docker mount needs the existing restart path first.
-            if (data && auth !== "other") {
-                const { normalizeGitHubHost } = await import(require("node:url").pathToFileURL(process.argv[1]));
-                const host = normalizeGitHubHost(JSON.parse(data).github_host);
+            if (auth !== "other") {
+                const { authCredentialHost } = await import(require("node:url").pathToFileURL(process.argv[1]));
+                let host;
+                try {
+                    host = authCredentialHost(JSON.parse(data)) ?? "github.com";
+                } catch {
+                    process.exit(3);
+                }
                 // Older releases only support GitHub.com.
                 const matches = body.host_proof === undefined
                     ? host === "github.com"
@@ -154,7 +159,15 @@ healthy() {
             }
             process.stdout.write(`${build} ${auth}`, () => process.exit(0));
         })();
-    ' "$SCRIPT_DIR/github-host.mjs" 2>/dev/null)" || status=$?
+    ' "$SCRIPT_DIR/credentials.mjs" 2>/dev/null)" || status=$?
+    if [ "$status" = 3 ]; then
+        echo "✗ Invalid saved sign-in. Set COPILOT_GH_HOST to the intended GitHub host and run ${COPILOT_SIGN_IN_COMMAND:-node scripts/auth.mjs} --switch." >&2
+        exit 1
+    fi
+    if [ "$status" = 4 ]; then
+        echo "✗ Cannot read the sign-in in COPILOT_AUTH_FILE. Check the file path and permissions before reusing the proxy." >&2
+        exit 1
+    fi
     PROXY_BUILD="${answer% *}"
     PROXY_AUTH="${answer##* }"
     if [ "$PROXY_AUTH" = host ]; then

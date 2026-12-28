@@ -113,13 +113,13 @@ test("launcher reuses a Node proxy after a same-host sign-in but refuses a diffe
   const first = await launch(t, env)
   assert.equal(first.code, 0, first.stderr)
 
-  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "second-fixture", github_host: "https://MICROSOFT.ghe.com/" })
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { enterprise_access_token: "second-fixture", github_host: "https://MICROSOFT.ghe.com/" })
   const same = await launch(t, env)
   assert.equal(same.code, 0, same.stderr)
   assert.match(same.stdout, /Reusing compatible proxy/)
   await rm(env.TEST_CLIENT_RESULT)
 
-  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "third-fixture", github_host: "msft.ghe.com" })
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { enterprise_access_token: "third-fixture", github_host: "msft.ghe.com" })
   const changed = await launch(t, env)
   assert.equal(changed.code, 1)
   assert.match(changed.stderr, /host.*restart/i)

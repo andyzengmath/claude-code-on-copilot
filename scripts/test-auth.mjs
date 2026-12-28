@@ -109,6 +109,7 @@ test("importing auth has no network, filesystem, or CLI side effects", async (t)
 
 test("enterprise sign-in binds OAuth, verification and catalog requests to the saved host", async (t) => {
   const { authenticate } = await authentication()
+  const { readAuthCredential } = await credentials()
   const { filePath } = await fixture(t)
   const run = scenario()
   const result = await authenticate({ filePath, host: "https://microsoft.ghe.com/", ...run.options })
@@ -117,7 +118,10 @@ test("enterprise sign-in binds OAuth, verification and catalog requests to the s
     "https://microsoft.ghe.com", "https://microsoft.ghe.com",
     "https://api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com",
   ])
-  assert.equal(JSON.parse(await readFile(filePath, "utf8")).github_host, "microsoft.ghe.com")
+  const saved = JSON.parse(await readFile(filePath, "utf8"))
+  assert.equal(saved.github_host, "microsoft.ghe.com")
+  assert.equal(saved.access_token, undefined, "a running GitHub.com-only proxy must not pick up an enterprise token")
+  assert.equal((await readAuthCredential(filePath)).accessToken, TOKEN)
   const reuse = scenario()
   assert.equal((await authenticate({ filePath, ...reuse.options })).source, "existing")
   assert.deepEqual(reuse.requests.map(({ origin }) => origin), [
@@ -150,6 +154,7 @@ test("invalid enterprise hosts are rejected before any credential or network acc
 
 test("an explicit switch can repair malformed saved host metadata without sending its token", async (t) => {
   const { authenticate } = await authentication()
+  const { readAuthCredential } = await credentials()
   const { filePath } = await fixture(t)
   for (const github_host of [null, 42, "https://unrelated.example/path"]) {
     await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN, github_host }), { mode: 0o600 })
@@ -167,7 +172,7 @@ test("an explicit switch can repair malformed saved host metadata without sendin
       "https://api.microsoft.ghe.com", "https://copilot-api.microsoft.ghe.com",
     ])
     const saved = JSON.parse(await readFile(filePath, "utf8"))
-    assert.equal(saved.access_token, TOKEN)
+    assert.equal((await readAuthCredential(filePath)).accessToken, TOKEN)
     assert.equal(saved.github_host, "microsoft.ghe.com")
   }
 })

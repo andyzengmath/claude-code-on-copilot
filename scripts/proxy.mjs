@@ -230,6 +230,11 @@ async function nativeMessage(upstream, onEvent, config) {
   return state.message
 }
 
+function repairSignIn(signInCommand) {
+  return `Set COPILOT_GH_HOST to the intended GitHub host and run ${signInCommand} --switch.`
+}
+
+/** For a saved enterprise sign-in, pass githubHost from readAuthCredential(), as startServer does. */
 export function createProxyServer({
   token, tokenProvider, proxyKey, fetchImpl: upstreamFetch = globalThis.fetch, searchProvider,
   config: overrides = {}, logger: output = console, upstreamBaseUrl, githubHost,
@@ -243,7 +248,8 @@ export function createProxyServer({
   const readToken = tokenProvider ?? (token ? async () => token : readAuthToken)
   // A proxy given its token reads no auth file, so it can't prove one.
   const readsAuthFile = readToken === readAuthToken
-  if (readsAuthFile && new URL(baseUrl).origin !== endpoints.copilot) {
+  const matchesHost = new URL(baseUrl).origin === endpoints.copilot
+  if (readsAuthFile && !matchesHost) {
     throw new TypeError("The upstream origin must match the GitHub host when using a saved sign-in.")
   }
   const shutdown = new AbortController()
@@ -296,11 +302,17 @@ export function createProxyServer({
       return await readToken()
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : error?.name ?? "error"
-      const hostChanged = code === "ERR_CREDENTIAL_HOST"
-      const message = hostChanged
-        ? "The saved GitHub sign-in host changed. Restart the proxy to use the new host."
-        : `The proxy cannot read the saved GitHub sign-in. Run ${signInCommand} to sign in again.`
-      logger.error(hostChanged ? `${code}: ${message}` : `Cannot read the saved GitHub sign-in: ${code}; run ${signInCommand}`)
+      let message
+      if (code === "ERR_CREDENTIAL_HOST") {
+        message = "The saved GitHub sign-in host changed. Restart the proxy to use the new host."
+        logger.error(`${code}: ${message}`)
+      } else if (code === "ERR_CREDENTIAL_FORMAT") {
+        message = `The saved GitHub sign-in is invalid. ${repairSignIn(signInCommand)}`
+        logger.error(`${code}: ${message}`)
+      } else {
+        message = `The proxy cannot read the saved GitHub sign-in. Run ${signInCommand} to sign in again.`
+        logger.error(`Cannot read the saved GitHub sign-in: ${code}; run ${signInCommand}`)
+      }
       const failure = new ProxyError(503, message,
         "api_error", { "x-should-retry": "false" })
       failure.logged = true
@@ -350,6 +362,13 @@ export function createProxyServer({
     const nonce = url.searchParams.get("nonce")
     const proof = nonce && /^[0-9a-f]{32,128}$/.test(nonce)
       ? { key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"), version: VERSION, build: BUILD } : {}
+    // The upstream clients retain their startup host, even if the file changes.
+    // A custom origin must not look like a GitHub.com-only proxy with no host_proof.
+    if (proof.key_proof) {
+      proof.host_proof = matchesHost
+        ? createHmac("sha256", key).update(`claude-code-copilot host ${nonce} ${endpoints.host}`).digest("hex")
+        : null
+    }
     // Also prove, keyed the same way, which sign-in this proxy reads now: in
     // Docker it reads a mounted copy of the auth file, which can still be the
     // file from before a new sign-in replaced it. The launcher compares this
@@ -357,8 +376,6 @@ export function createProxyServer({
     if (proof.key_proof && readsAuthFile) {
       const digest = await readFile(authFilePath()).then((data) => createHash("sha256").update(data).digest("hex"), () => "missing")
       proof.auth_proof = createHmac("sha256", key).update(`claude-code-copilot auth ${nonce} ${digest}`).digest("hex")
-      // The file can change, but the upstream clients retain their startup host.
-      proof.host_proof = createHmac("sha256", key).update(`claude-code-copilot host ${nonce} ${endpoints.host}`).digest("hex")
     }
     jsonResponse(res, 200, { status: "ok", provider: "github-copilot", api_key_required: true, ...proof })
   }
@@ -672,6 +689,7 @@ export async function startServer({
     saved = await readAuthCredential()
   } catch (error) {
     if (error.code === "ENOENT") throw new Error(`No saved GitHub sign-in at ${resolve(authFilePath())}; run ${signInCommand} first`)
+    if (error.code === "ERR_CREDENTIAL_FORMAT") throw new Error(`${error.message} ${repairSignIn(signInCommand)}`)
     throw error
   }
   const proxyKey = await getProxyKey()

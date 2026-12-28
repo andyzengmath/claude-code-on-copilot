@@ -259,8 +259,10 @@ export async function authenticate({
   // Compose mounts the file itself, so a proxy in Docker keeps the one this replaces.
   const replaced = existsSync(filePath)
   await savePrivateJson(filePath, {
-    access_token: token, provider: "github-copilot", client_id: options.clientId, created_at: new Date(now()).toISOString(),
-    ...(options.endpoints.host !== "github.com" ? { github_host: options.endpoints.host } : {}),
+    // A running GitHub.com-only proxy looks for access_token even after the file changes.
+    ...(options.endpoints.host === "github.com" ? { access_token: token }
+      : { github_host: options.endpoints.host, enterprise_access_token: token }),
+    provider: "github-copilot", client_id: options.clientId, created_at: new Date(now()).toISOString(),
   })
   let user
   try {

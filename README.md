@@ -107,7 +107,7 @@ GitHub Copilot CLI and VS Code can also sign in with Microsoft Entra ID directly
 
 The sign-in keeps a saved account that still works instead of asking again. To replace it with another account, add `--switch`: `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth --switch`, or `node scripts/auth.mjs --switch` from a clone. The saved file is replaced only once the new sign-in succeeds.
 
-A Node proxy uses the new sign-in on its next request **only if the GitHub host and file path stay the same**. Restart the proxy when changing hosts, including between two `ghe.com` enterprises. The launcher won't start Claude Code if the proxy can't confirm the selected enterprise host. If the proxy predates enterprise support, restart it with the updated version.
+A Node proxy uses the new sign-in on its next request **only if the GitHub host and file path stay the same**. Restart the proxy when changing hosts, including between two `ghe.com` enterprises. The launcher won't start Claude Code if it can't read the selected sign-in or confirm the host. Older GitHub.com-only proxies can't read new enterprise sign-ins; restart them with the updated version.
 
 A proxy in Docker can keep seeing the old file until its container restarts, because Compose mounts the file by itself. The `launch` command asks the proxy which sign-in it reads, and restarts this project's container when it reads an old one, so run it again. If the proxy reads another file, or still the old one after that restart, `launch` stops with the steps to fix it rather than start Claude Code with the other account. Without the launcher, run `docker compose restart proxy` from the checkout, with `COPILOT_AUTH_FILE` and `COPILOT_PROXY_KEY_FILE` exported as under [Docker](#docker).
 

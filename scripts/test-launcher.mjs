@@ -21,6 +21,30 @@ test("launcher refuses a healthy service whose API key differs from its configur
   assert.equal((await fetch(`${f.base}/health`)).status, 200)
 })
 
+for (const [name, upstream] of [
+  ["enterprise", { githubHost: "company.ghe.com" }],
+  ["custom", { upstreamBaseUrl: "https://fixture.invalid" }],
+]) {
+  test(`a personal sign-in cannot reuse the ${name} upstream with an injected token`, options, async (t) => {
+    const f = await fixture(t, () => assert.fail("no upstream calls expected"), upstream)
+    const { env } = await setup(t, f.server.address().port, f.key)
+    const result = await launch(t, env)
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /host.*restart/i)
+    assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+  })
+}
+
+test("launcher gives sign-in recovery steps instead of blaming the listener for malformed host metadata", options, async (t) => {
+  const f = await fixture(t, () => assert.fail("no upstream calls expected"))
+  const { env } = await setup(t, f.server.address().port, f.key)
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "fixture", github_host: "invalid.test" })
+  const result = await launch(t, env)
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /COPILOT_GH_HOST.*--switch/)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
 test("launcher hands the configured key to Claude as its auth token and unsets an inherited API key", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
   const { env } = await setup(t, f.server.address().port, f.key)
