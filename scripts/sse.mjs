@@ -90,10 +90,15 @@ export class SSEDecoder {
   }
 }
 
-export function parseSSEData(frame) {
+export function parseSSEData(frame, inputReviver) {
   try {
     const data = JSON.parse(frame.data)
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Expected an object")
+    // Keep event indices and usage as numbers; only inline arguments need lossless re-encoding.
+    if (inputReviver && data.type === "content_block_start" && data.content_block?.type === "tool_use" &&
+        data.content_block.input && Object.keys(data.content_block.input).length) {
+      data.content_block.input = JSON.parse(frame.data, inputReviver).content_block.input
+    }
     return data
   } catch {
     throw new ProxyError(502, "Copilot returned malformed SSE JSON")
@@ -168,8 +173,9 @@ export function createSSEWriter(res, {
 }
 
 export class NativeMessageState {
-  constructor({ collect = false } = {}) {
+  constructor({ collect = false, inputReviver } = {}) {
     this.collect = collect
+    this.inputReviver = inputReviver
     this.message = null
     this.blocks = new Map()
     this.stopReason = null
@@ -193,7 +199,9 @@ export class NativeMessageState {
         !data.content_block || typeof data.content_block !== "object" || Array.isArray(data.content_block) || typeof data.content_block.type !== "string") {
         throw new ProxyError(502, "Invalid native content block start")
       }
-      const block = structuredClone(data.content_block)
+      // Raw JSON numbers cannot be structured-cloned. Tool input is replaced, never mutated.
+      const block = this.inputReviver && data.content_block.type === "tool_use"
+        ? { ...data.content_block } : structuredClone(data.content_block)
       validateNativeContentBlock(block)
       this.hasOutputUsage = false
       this.blocks.set(data.index, { block, stopped: false, json: null })
@@ -208,7 +216,7 @@ export class NativeMessageState {
           // reads it. Any other arguments must be complete JSON.
           let input = entry.block.input
           if (entry.json !== "") {
-            try { input = JSON.parse(entry.json) } catch { throw new ProxyError(502, "Copilot returned malformed tool input JSON") }
+            try { input = JSON.parse(entry.json, this.inputReviver) } catch { throw new ProxyError(502, "Copilot returned malformed tool input JSON") }
           }
           validateNativeContentBlock({ ...entry.block, input })
           if (this.collect) entry.block.input = input
@@ -268,7 +276,7 @@ export function validateNativeContentBlock(block) {
   }
   if (!["tool_use", "server_tool_use", "mcp_tool_use"].includes(block.type)) return
   if (typeof block.id !== "string" || !block.id.trim() || typeof block.name !== "string" || !block.name.trim() ||
-      !block.input || typeof block.input !== "object" || Array.isArray(block.input)) {
+      !block.input || typeof block.input !== "object" || Array.isArray(block.input) || JSON.isRawJSON(block.input)) {
     throw new ProxyError(502, "Copilot returned an invalid native tool header or input object")
   }
 }

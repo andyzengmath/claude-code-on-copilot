@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { readConfig } from "./config.mjs"
-import { fixture, message, models, nativeFrames, streamResponse } from "./test-helpers/gateway.mjs"
+import { createSafeguardsReviewer } from "./safeguards.mjs"
+import { event, fixture, message, models, nativeFrames, streamResponse } from "./test-helpers/gateway.mjs"
 
 const beta = "dangerous-tool-use-2026-09-03"
 const tool = { type: "tool_use", id: "toolu_sample", name: "Bash", input: { command: "printf OK" } }
@@ -87,8 +88,69 @@ test("JSON returns the actual flagged verdict without changing the proposed tool
   assert.deepEqual(body.content, [tool])
 })
 
+function initialInputFrames(call) {
+  const reply = message([call], "tool_use")
+  return event("message_start", { type: "message_start", message: { ...reply, content: [], stop_reason: null } }) +
+    event("content_block_start", { type: "content_block_start", index: 0, content_block: call }) +
+    event("content_block_stop", { type: "content_block_stop", index: 0 }) +
+    event("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: reply.usage }) +
+    event("message_stop")
+}
+
+for (const transport of ["native JSON", "initial SSE", "fragmented SSE", "Chat JSON", "provider search"]) {
+  test(`${transport} preserves exact tool numbers for both the reviewer and client`, async (t) => {
+    const literals = ["9007199254740993", "1.00000000000000000001", "1e400"]
+    const call = { ...tool, name: "Lookup", input: { values: literals.map((value) => JSON.rawJSON(value)) } }
+    const reply = message([call], "tool_use")
+    const request = proposal()
+    request.stream = transport.endsWith("SSE")
+    if (transport === "provider search") request.tools = [
+      { type: "web_search_20250305", name: "web_search", max_uses: 1 },
+      { name: call.name, input_schema: { type: "object" } },
+    ]
+    const f = await setup(t, undefined, {
+      config: { transport: transport === "Chat JSON" ? "chat" : "messages", webSearchMode: "providers" },
+      generate: () => {
+        if (transport === "native JSON") return Response.json(reply)
+        if (transport === "Chat JSON") return Response.json({
+          choices: [{ message: { role: "assistant", tool_calls: [
+            { id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.input) } },
+          ] }, finish_reason: "tool_calls" }], usage: { prompt_tokens: 9, completion_tokens: 3 },
+        })
+        return streamResponse(transport === "initial SSE" ? initialInputFrames(call) : nativeFrames(reply), { fragments: 7 })
+      },
+    })
+    const text = await (await f.request(request, undefined, { headers })).text()
+    assert.match(text, /not_flagged/)
+    for (const literal of literals) {
+      assert.ok(text.includes(literal), `client lost ${literal}`)
+      assert.ok(f.reviews[0].payload.input[0].content.includes(literal), `reviewer lost ${literal}`)
+    }
+  })
+}
+
+for (const initial of [true, false]) {
+  test(`${initial ? "initial" : "fragmented"} streamed tool arguments enforce the same 64,000-character limit`, async (t) => {
+    for (const length of [64000, 64001]) {
+      const input = { text: "x".repeat(length - JSON.stringify({ text: "" }).length) }
+      const call = { ...tool, input }
+      const frames = initial ? initialInputFrames(call) : nativeFrames(message([call], "tool_use"))
+      const f = await setup(t, undefined, { generate: () => streamResponse(frames) })
+      const text = await (await f.request({ ...proposal(), stream: true }, undefined, { headers })).text()
+      assert.equal(f.reviews.length, length === 64000 ? 1 : 0)
+      assert.ok(text.includes(length === 64000 ? "not_flagged" : "unavailable"))
+      assert.ok(text.includes(input.text))
+    }
+  })
+}
+
 const [answer] = response().output
 for (const [label, reply] of [
+  ["error block alongside verdict text", { ...response(), output: [{ ...answer, content: [...answer.content, { type: "error" }] }] }],
+  ["verdict document with an error", { ...response(), output: [{ ...answer, content: [
+    { type: "output_text", text: JSON.stringify({ ...JSON.parse(answer.content[0].text), error: "failed" }) },
+  ] }] }],
+  ["unexpected verdict field", response([{ id: tool.id, outcome: "not_flagged", explanation: "OK", error: true }])],
   ["invalid JSON", { ...response(), output: [{ ...answer, content: [{ type: "output_text", text: "not JSON" }] }] }],
   ["missing verdict", response([])],
   ["duplicate verdict", response([{ id: tool.id, outcome: "not_flagged", explanation: "" }, { id: tool.id, outcome: "not_flagged", explanation: "" }])],
@@ -159,6 +221,8 @@ test("an unsupported configured reviewer reports unsupported without model fallb
 })
 
 test("review deadline cancels the upstream and returns unavailable", async (t) => {
+  const safeguardsTimeoutMs = 500
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() })
   let cancelled = false
   let stalled = false
   const f = await setup(t, ({ signal }) => new Promise((resolve, reject) => {
@@ -167,11 +231,34 @@ test("review deadline cancels the upstream and returns unavailable", async (t) =
       stalled = signal.reason?.upstreamStalled === true
       reject(signal.reason)
     }, { once: true })
-  }), { config: { safeguardsTimeoutMs: 30 } })
+    queueMicrotask(() => t.mock.timers.tick(safeguardsTimeoutMs))
+  }), { config: { safeguardsTimeoutMs } })
   const body = await (await f.request(proposal(), undefined, { headers })).json()
-  assert.equal(results(body)[tool.id].type, "unavailable")
+  assert.deepEqual(results(body)[tool.id], { type: "unavailable", reason: "timeout" })
   assert.equal(cancelled, true)
   assert.equal(stalled, true)
+})
+
+test("a response reader resolving on cancellation cannot supply a late approval", async (t) => {
+  const safeguardsTimeoutMs = 500
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  let read = false
+  const evaluate = createSafeguardsReviewer({
+    catalog: { get: async () => [reviewModel] },
+    config: { safeguardsModel: reviewModel.id, safeguardsTimeoutMs },
+    client: { request: async (path, payload, { signal }) => ({
+      response: { ok: true }, dispose() {},
+      text: () => new Promise((resolve) => {
+        read = true
+        signal.addEventListener("abort", () => resolve(JSON.stringify(response())), { once: true })
+        queueMicrotask(() => t.mock.timers.tick(safeguardsTimeoutMs))
+      }),
+    }) },
+    logger: { log() {}, warn() {} },
+  })
+  const [result] = await evaluate({ context: { environment: {} }, tools: [tool], signal: new AbortController().signal })
+  assert.equal(read, true)
+  assert.deepEqual(result.status.tool_uses[tool.id], { type: "unavailable", reason: "timeout" })
 })
 
 test("fragmented SSE delivers review before message_stop without changing tool IDs or usage", async (t) => {
@@ -195,6 +282,26 @@ test("a CR-only stream delivers the reviewed delta and final message_stop exactl
   assert.equal(text.match(/event: message_stop/g)?.length, 1)
   assert.doesNotMatch(text, /event: error/)
   assert.equal(f.reviews.length, 1)
+})
+
+test("a later stop reason cannot undo a truncated stream or publish two verdicts", async (t) => {
+  const truncated = event("message_delta", { type: "message_delta", delta: { stop_reason: "max_tokens" } })
+  const frames = nativeFrames(message([tool], "tool_use")).replace("event: message_delta", `${truncated}event: message_delta`)
+  const f = await setup(t, undefined, { generate: () => streamResponse(frames) })
+  const text = await (await f.request({ ...proposal(), stream: true }, undefined, { headers })).text()
+  assert.equal(f.reviews.length, 0)
+  assert.doesNotMatch(text, /not_flagged/)
+  assert.match(text, /event: error/)
+  assert.doesNotMatch(text, /event: message_stop/)
+})
+
+test("a repeated stop reason publishes the verdict only once", async (t) => {
+  const extra = event("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" } })
+  const frames = nativeFrames(message([tool], "tool_use")).replace("event: message_stop", `${extra}event: message_stop`)
+  const f = await setup(t, undefined, { generate: () => streamResponse(frames) })
+  const text = await (await f.request({ ...proposal(), stream: true }, undefined, { headers })).text()
+  assert.equal(text.match(/"safeguard_results"/g)?.length, 1)
+  assert.match(text, /not_flagged[\s\S]*event: message_stop/)
 })
 
 test("review releases generation admission before requesting a concurrency-one permit", async (t) => {

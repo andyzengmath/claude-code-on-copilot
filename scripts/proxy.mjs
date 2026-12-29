@@ -205,14 +205,14 @@ const errorStatus = {
   request_too_large: 413, rate_limit_error: 429, api_error: 500, overloaded_error: 529,
 }
 
-async function nativeMessage(upstream, onEvent, config) {
+async function nativeMessage(upstream, onEvent, config, inputReviver) {
   if (!upstream.response.headers.get("content-type")?.includes("text/event-stream")) {
     throw new ProxyError(502, "Copilot returned a non-SSE payload for a streaming request")
   }
-  const state = new NativeMessageState({ collect: true })
+  const state = new NativeMessageState({ collect: true, inputReviver })
   const terminal = await consumeSSE(upstream, async (frame) => {
     if (frame.data === null) return false
-    const data = parseSSEData(frame)
+    const data = parseSSEData(frame, inputReviver)
     const done = state.accept(data, frame.event)
     if (data.type?.startsWith("content_block_") && onEvent) await onEvent(data)
     return done
@@ -496,7 +496,7 @@ export function createProxyServer({
         const generation = await copilot.request(`/v1/messages${queryString}`, payload, { token, headers: ctx.req.headers, signal: ctx.signal })
         try {
           if (!generation.response.ok) throw copilotError(await upstreamError(generation))
-          return await nativeMessage(generation, onEvent, config)
+          return await nativeMessage(generation, onEvent, config, ctx.review?.inputReviver)
         } finally { generation.dispose() }
       },
     })
@@ -512,7 +512,9 @@ export function createProxyServer({
     if (!request.stream) {
       const text = await upstream.text()
       let data
-      try { data = JSON.parse(text) } catch { throw new ProxyError(502, "Copilot returned invalid response JSON") }
+      try { data = JSON.parse(text, nativeTransport ? ctx.review?.inputReviver : undefined) } catch {
+        throw new ProxyError(502, "Copilot returned invalid response JSON")
+      }
       if (nativeTransport) {
         if (data?.type !== "message" || !Array.isArray(data.content) || typeof data.stop_reason !== "string") {
           throw new ProxyError(502, "Copilot returned an incomplete native message")
@@ -523,7 +525,7 @@ export function createProxyServer({
           res.writeHead(upstream.response.status, responseHeaders(upstream.response.headers))
           res.end(text)
         }
-      } else messageResponse(ctx, 200, translateResponseToAnthropic(data, body.model), responseHeaders(upstream.response.headers))
+      } else messageResponse(ctx, 200, translateResponseToAnthropic(data, body.model, ctx.review?.inputReviver), responseHeaders(upstream.response.headers))
       ctx.outcome = "complete"
       return
     }

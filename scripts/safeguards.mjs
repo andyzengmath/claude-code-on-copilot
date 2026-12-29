@@ -1,4 +1,5 @@
 import { isRoutable, mapModel } from "./models.mjs"
+import { abortable } from "./runtime.mjs"
 
 const TYPE = "dangerous_tool_use"
 const BETA = "dangerous-tool-use-2026-09-03"
@@ -101,13 +102,14 @@ export function captureSafeguards(body, beta) {
 
 function readVerdicts(text, actions) {
   const parsed = JSON.parse(text)
-  if (!record(parsed) || !Array.isArray(parsed.verdicts)) throw new Error("Invalid verdict")
+  if (!record(parsed) || !Array.isArray(parsed.verdicts) || Object.keys(parsed).length !== 1) throw new Error("Invalid verdict")
   const expected = new Set(actions.map(({ id }) => id))
   const verdicts = new Map()
   for (const value of parsed.verdicts) {
     if (!record(value) || !expected.has(value.id)) throw new Error("Unknown verdict ID")
     const { id, outcome, explanation } = value
-    if (verdicts.has(id) || !["flagged", "not_flagged"].includes(outcome) || typeof explanation !== "string") {
+    if (verdicts.has(id) || Object.keys(value).length !== 3 ||
+        !["flagged", "not_flagged"].includes(outcome) || typeof explanation !== "string") {
       verdicts.set(id, unavailable())
     } else {
       verdicts.set(id, { type: "evaluated", outcome, explanation: explanation.slice(0, 500) })
@@ -134,9 +136,14 @@ function reviewerText(body, native) {
       blocks = item.content
     }
   }
-  if (!Array.isArray(blocks) || blocks.some((block) => block.type === "refusal")) throw new Error("Missing review")
-  const text = blocks.filter((block) => block.type === (native ? "text" : "output_text") && typeof block.text === "string")
-    .map((block) => block.text).join("")
+  if (!Array.isArray(blocks)) throw new Error("Missing review")
+  let text = ""
+  for (const block of blocks) {
+    if (!record(block) || block.error != null || block.incomplete_details != null) throw new Error("Invalid review content")
+    if (native && ["thinking", "redacted_thinking"].includes(block.type)) continue
+    if (block.type !== (native ? "text" : "output_text") || typeof block.text !== "string") throw new Error("Invalid review text")
+    text += block.text
+  }
   if (!text) throw new Error("Missing review")
   return text
 }
@@ -155,6 +162,7 @@ export function createSafeguardsReviewer({ catalog, client, config, logger }) {
     }
     if (!pending.size) return result(Object.fromEntries(verdicts))
     const timeout = new AbortController()
+    const deadline = performance.now() + config.safeguardsTimeoutMs
     let dispatchedAt
     const timer = setTimeout(() => {
       const error = new Error("Review deadline")
@@ -162,6 +170,11 @@ export function createSafeguardsReviewer({ catalog, client, config, logger }) {
       timeout.abort(error)
     }, config.safeguardsTimeoutMs)
     const reviewSignal = AbortSignal.any([signal, timeout.signal])
+    function checkDeadline() {
+      // A synchronous parse can finish after the deadline but before the timer gets to run.
+      if (performance.now() >= deadline) timeout.abort()
+      reviewSignal.throwIfAborted()
+    }
     let upstream
     try {
       const available = await catalog.get(token, reviewSignal)
@@ -185,12 +198,15 @@ export function createSafeguardsReviewer({ catalog, client, config, logger }) {
         text: { format: { type: "json_schema", name: "safeguards_verdicts", strict: true, schema } },
         ...(lowEffort && { reasoning: { effort: "low" } }), max_output_tokens: 4096, stream: false, store: false,
       }
+      checkDeadline()
       upstream = await client.request(native ? "/v1/messages" : "/responses", payload, {
         token, signal: reviewSignal, headers: native ? { "anthropic-version": "2023-06-01" } : undefined,
         onDispatch: () => { dispatchedAt = Date.now() },
       })
       if (!upstream.response.ok) throw new Error("Reviewer failed")
-      const values = readVerdicts(reviewerText(JSON.parse(await upstream.text()), native), actions)
+      const text = await abortable(upstream.text(), reviewSignal)
+      const values = readVerdicts(reviewerText(JSON.parse(text), native), actions)
+      checkDeadline()
       for (const { id } of actions) verdicts.set(id, values.get(id) ?? unavailable())
       logger.log(`  safeguards: ${actions.length} reviewed; ${[...verdicts.values()].filter((value) => value.outcome === "flagged").length} flagged`)
     } catch {
