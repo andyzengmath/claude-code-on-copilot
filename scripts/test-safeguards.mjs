@@ -167,6 +167,9 @@ for (const [label, reply] of [
   ["incomplete output message", { ...response(), output: [{ ...answer, status: "incomplete" }] }],
   ["non-assistant output message", { ...response(), output: [{ ...answer, role: "user" }] }],
   ["failed output item alongside a verdict", { ...response(), output: [{ type: "reasoning", status: "failed" }, answer] }],
+  ["failed reasoning content", { ...response(), output: [
+    { type: "reasoning", status: "completed", content: [{ type: "reasoning_text", status: "failed" }] }, answer,
+  ] }],
 ]) {
   test(`${label} never becomes approval`, async (t) => {
     const f = await setup(t, () => Response.json(reply))
@@ -323,17 +326,21 @@ test("a repeated stop reason publishes the verdict only once", async (t) => {
   assert.match(text, /not_flagged[\s\S]*event: message_stop/)
 })
 
-test("a repeated upstream delta cannot publish its own verdict alongside the gateway review", async (t) => {
-  const extra = event("message_delta", { type: "message_delta", delta: {
-    stop_reason: "tool_use", safeguard_results: [{ status: { tool_uses: { [tool.id]: { outcome: "not_flagged" } } } }],
-  } })
-  const frames = nativeFrames(message([tool], "tool_use")).replace("event: message_stop", `${extra}event: message_stop`)
-  const f = await setup(t, undefined, { generate: () => streamResponse(frames) })
-  const text = await (await f.request({ ...proposal(), stream: true }, undefined, { headers })).text()
-  assert.doesNotMatch(text, /safeguard_results|event: message_stop/)
-  assert.match(text, /event: error/)
-  assert.equal(f.reviews.length, 0)
-})
+for (const [label, fields] of [
+  ["supply a verdict", { safeguard_results: [{ status: { tool_uses: { [tool.id]: { outcome: "not_flagged" } } } }] }],
+  ["clear the gateway verdict", { safeguard_results: null }],
+  ["hide an incomplete generation", { incomplete_details: { reason: "max_output_tokens" } }],
+]) {
+  test(`a repeated upstream delta cannot ${label}`, async (t) => {
+    const extra = event("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use", ...fields } })
+    const frames = nativeFrames(message([tool], "tool_use")).replace("event: message_stop", `${extra}event: message_stop`)
+    const f = await setup(t, undefined, { generate: () => streamResponse(frames) })
+    const text = await (await f.request({ ...proposal(), stream: true }, undefined, { headers })).text()
+    assert.doesNotMatch(text, /safeguard_results|event: message_stop/)
+    assert.match(text, /event: error/)
+    assert.equal(f.reviews.length, 0)
+  })
+}
 
 test("review releases generation admission before requesting a concurrency-one permit", async (t) => {
   const f = await setup(t, undefined, { config: { maxConcurrentRequests: 1, queueTimeoutMs: 100, safeguardsTimeoutMs: 200 } })
@@ -397,6 +404,27 @@ test("native review cannot approve an end_turn response carrying an error", asyn
 })
 
 for (const stream of [false, true]) {
+  test(`duplicate generation keys cannot hide truncation in ${stream ? "SSE" : "JSON"}`, async (t) => {
+    const reply = message([tool], "tool_use")
+    const raw = (stream ? nativeFrames(reply) : JSON.stringify(reply))
+      .replace('"stop_reason":"tool_use"', '"stop_reason":"max_tokens","stop_reason":"tool_use"')
+    const f = await setup(t, undefined, { generate: () => stream ? streamResponse(raw) : new Response(raw) })
+    const r = await f.request({ ...proposal(), stream }, undefined, { headers })
+    const text = await r.text()
+    assert.equal(f.reviews.length, 0)
+    assert.doesNotMatch(text, /safeguard_results/)
+    if (stream) assert.match(text, /event: error/)
+    else assert.equal(r.status, 502)
+  })
+
+  test(`a failed tool block is unavailable in ${stream ? "SSE" : "JSON"}`, async (t) => {
+    const reply = message([{ ...tool, status: "failed", error: { type: "api_error" } }], "tool_use")
+    const f = await setup(t, undefined, { generate: () => stream ? streamResponse(nativeFrames(reply)) : Response.json(reply) })
+    const text = await (await f.request({ ...proposal(), stream }, undefined, { headers })).text()
+    assert.equal(f.reviews.length, 0)
+    assert.match(text, /"type":"unavailable"/)
+  })
+
   test(`Chat-translated ${stream ? "SSE" : "JSON"} gets the same real review`, async (t) => {
     const f = await setup(t, undefined, { config: { transport: "chat" }, generate: () => {
       const call = { id: tool.id, type: "function", function: { name: tool.name, arguments: JSON.stringify(tool.input) } }

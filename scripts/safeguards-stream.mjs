@@ -1,16 +1,16 @@
 import { ProxyError } from "./runtime.mjs"
+import { completePart, parseReviewJSON } from "./safeguards.mjs"
 import { SSEDecoder, parseSSEData } from "./sse.mjs"
 
 const maxInputChars = 64000
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value) && !JSON.isRawJSON(value)
-const validStopReason = (reason) => typeof reason === "string" && reason.trim().length > 0
+const validStopReason = (reason) => typeof reason === "string" && reason.length > 0 && reason.trim() === reason
 const truncated = (reason) => ["max_tokens", "model_context_window_exceeded"].includes(reason)
-const readTool = (block) => block?.type === "tool_use" && typeof block.id === "string" && block.id
-  ? { id: block.id, name: block.name, input: typeof block.name === "string" && block.name && record(block.input) ? block.input : null } : null
 
-// Re-encoding an argument for review must not round it or turn an overflow into null.
-function preserveNumber(key, value, context) {
-  return typeof value === "number" && String(value) !== context.source ? JSON.rawJSON(context.source) : value
+function readTool(block) {
+  if (block?.type !== "tool_use" || typeof block.id !== "string" || !block.id) return null
+  const valid = completePart(block) && typeof block.name === "string" && block.name && record(block.input)
+  return { id: block.id, name: block.name, input: valid ? block.input : null }
 }
 
 // Only review-enabled requests use this observer. Terminal frames wait until
@@ -29,7 +29,7 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
   const decoder = new SSEDecoder({ maxEventBytes: config.maxEventBytes })
   const review = (tools) => evaluate({ context, tools, token, signal })
   return {
-    inputReviver: preserveNumber,
+    parseInput: parseReviewJSON,
     deferJson(body, status, headers) { json = { body, status, headers } },
     wrap(base) {
       writer = base
@@ -38,8 +38,9 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
           if (!terminal.length) await base.write(frame.raw)
           return
         }
-        const data = parseSSEData(frame, preserveNumber)
-        if (data.safeguard_results != null || data.message?.safeguard_results != null || data.delta?.safeguard_results != null) {
+        const data = parseSSEData(frame, parseReviewJSON)
+        const envelopes = [data, data.message, data.delta].filter(record)
+        if (envelopes.some((part) => Object.hasOwn(part, "safeguard_results"))) {
           throw new ProxyError(502, "Unexpected upstream safeguards results during review")
         }
         if (data.type === "error") {
@@ -48,7 +49,7 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
           await base.write(frame.raw)
           return
         }
-        if (data.error != null || data.message?.error != null || data.delta?.error != null) {
+        if (!envelopes.every(completePart)) {
           throw new ProxyError(502, "Upstream generation failed during review")
         }
         if (data.type === "content_block_start") {
@@ -93,7 +94,7 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
     async finish() {
       if (json) {
         const { body } = json
-        if (!validStopReason(body.stop_reason) || body.error != null || body.incomplete_details != null) {
+        if (!validStopReason(body.stop_reason) || !completePart(body)) {
           throw new ProxyError(502, "Incomplete upstream generation during review")
         }
         const content = Array.isArray(body.content) ? body.content : []
@@ -115,7 +116,7 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
         const tool = { ...block.tool }
         if (!block.stopped || (truncated(stopDelta.stop_reason) && (ambiguousCutoff || index === latestIndex))) tool.input = null
         else if (tool.input !== null && block.fragments) {
-          try { tool.input = JSON.parse(block.fragments, preserveNumber) } catch { tool.input = null }
+          try { tool.input = parseReviewJSON(block.fragments) } catch { tool.input = null }
           if (!record(tool.input)) tool.input = null
         }
         return tool

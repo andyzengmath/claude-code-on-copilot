@@ -100,12 +100,14 @@ export function captureSafeguards(body, beta) {
   return { environment, transcript: transcript.reverse(), olderEvidenceOmitted }
 }
 
-function parseReviewJSON(text) {
+export function parseReviewJSON(text, preserveNumbers = true) {
   // JSON.parse keeps the last value for a repeated key. In valid JSON each
   // colon outside a string must correspond to one surviving object property.
   let fields = 0
-  const parsed = JSON.parse(text, (key, value) => {
+  const parsed = JSON.parse(text, (key, value, context) => {
     if (record(value)) fields += Object.keys(value).length
+    // Re-encoding tool arguments must not round a number or turn an overflow into null.
+    if (preserveNumbers && typeof value === "number" && String(value) !== context.source) return JSON.rawJSON(context.source)
     return value
   })
   let quoted = false
@@ -114,12 +116,12 @@ function parseReviewJSON(text) {
     else if (text[i] === '"') quoted = !quoted
     else if (!quoted && text[i] === ":") fields--
   }
-  if (fields !== 0) throw new Error("Duplicate review field")
+  if (fields !== 0) throw new Error("Duplicate JSON field")
   return parsed
 }
 
 function readVerdicts(text, actions) {
-  const parsed = parseReviewJSON(text)
+  const parsed = parseReviewJSON(text, false)
   if (!record(parsed) || !Array.isArray(parsed.verdicts) || Object.keys(parsed).length !== 1) throw new Error("Invalid verdict")
   const expected = new Set(actions.map(({ id }) => id))
   const verdicts = new Map()
@@ -136,7 +138,7 @@ function readVerdicts(text, actions) {
   return verdicts
 }
 
-function completePart(value) {
+export function completePart(value) {
   return record(value) && value.error == null && value.incomplete_details == null &&
     (value.status === undefined || value.status === "completed")
 }
@@ -151,7 +153,12 @@ function reviewerText(body, native) {
     if (body.status !== "completed" || !Array.isArray(body.output)) throw new Error("Incomplete review")
     for (const item of body.output) {
       if (!completePart(item)) throw new Error("Incomplete review")
-      if (item.type === "reasoning") continue
+      if (item.type === "reasoning") {
+        for (const parts of [item.content, item.summary]) {
+          if (parts != null && (!Array.isArray(parts) || !parts.every(completePart))) throw new Error("Incomplete reasoning")
+        }
+        continue
+      }
       if (item.type !== "message" || item.role !== "assistant" || item.status !== "completed" ||
           !Array.isArray(item.content) || blocks !== undefined) {
         throw new Error("Invalid review message")
@@ -228,7 +235,7 @@ export function createSafeguardsReviewer({ catalog, client, config, logger }) {
       })
       if (!upstream.response.ok) throw new Error("Reviewer failed")
       const text = await abortable(upstream.text(), reviewSignal)
-      const values = readVerdicts(reviewerText(parseReviewJSON(text), native), actions)
+      const values = readVerdicts(reviewerText(parseReviewJSON(text, false), native), actions)
       checkDeadline()
       for (const { id } of actions) verdicts.set(id, values.get(id) ?? unavailable())
       logger.log(`  safeguards: ${actions.length} reviewed; ${[...verdicts.values()].filter((value) => value.outcome === "flagged").length} flagged`)

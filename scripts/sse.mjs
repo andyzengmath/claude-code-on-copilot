@@ -90,14 +90,14 @@ export class SSEDecoder {
   }
 }
 
-export function parseSSEData(frame, inputReviver) {
+export function parseSSEData(frame, parseInput) {
   try {
-    const data = JSON.parse(frame.data)
+    const data = parseInput ? parseInput(frame.data, false) : JSON.parse(frame.data)
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Expected an object")
     // Keep event indices and usage as numbers; only inline arguments need lossless re-encoding.
-    if (inputReviver && data.type === "content_block_start" && data.content_block?.type === "tool_use" &&
+    if (parseInput && data.type === "content_block_start" && data.content_block?.type === "tool_use" &&
         data.content_block.input && Object.keys(data.content_block.input).length) {
-      data.content_block.input = JSON.parse(frame.data, inputReviver).content_block.input
+      data.content_block.input = parseInput(frame.data).content_block.input
     }
     return data
   } catch {
@@ -173,9 +173,9 @@ export function createSSEWriter(res, {
 }
 
 export class NativeMessageState {
-  constructor({ collect = false, inputReviver } = {}) {
+  constructor({ collect = false, parseInput } = {}) {
     this.collect = collect
-    this.inputReviver = inputReviver
+    this.parseInput = parseInput
     this.message = null
     this.blocks = new Map()
     this.stopReason = null
@@ -200,7 +200,7 @@ export class NativeMessageState {
         throw new ProxyError(502, "Invalid native content block start")
       }
       // Raw JSON numbers cannot be structured-cloned. Tool input is replaced, never mutated.
-      const block = this.inputReviver && data.content_block.type === "tool_use"
+      const block = this.parseInput && data.content_block.type === "tool_use"
         ? { ...data.content_block } : structuredClone(data.content_block)
       validateNativeContentBlock(block)
       this.hasOutputUsage = false
@@ -216,7 +216,7 @@ export class NativeMessageState {
           // reads it. Any other arguments must be complete JSON.
           let input = entry.block.input
           if (entry.json !== "") {
-            try { input = JSON.parse(entry.json, this.inputReviver) } catch { throw new ProxyError(502, "Copilot returned malformed tool input JSON") }
+            try { input = (this.parseInput ?? JSON.parse)(entry.json) } catch { throw new ProxyError(502, "Copilot returned malformed tool input JSON") }
           }
           validateNativeContentBlock({ ...entry.block, input })
           if (this.collect) entry.block.input = input
