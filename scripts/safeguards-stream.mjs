@@ -3,6 +3,7 @@ import { SSEDecoder, parseSSEData } from "./sse.mjs"
 
 const maxInputChars = 64000
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value) && !JSON.isRawJSON(value)
+const validStopReason = (reason) => typeof reason === "string" && reason.trim().length > 0
 const truncated = (reason) => ["max_tokens", "model_context_window_exceeded"].includes(reason)
 const readTool = (block) => block?.type === "tool_use" && typeof block.id === "string" && block.id
   ? { id: block.id, name: block.name, input: typeof block.name === "string" && block.name && record(block.input) ? block.input : null } : null
@@ -38,11 +39,17 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
           return
         }
         const data = parseSSEData(frame, preserveNumber)
+        if (data.safeguard_results != null || data.message?.safeguard_results != null || data.delta?.safeguard_results != null) {
+          throw new ProxyError(502, "Unexpected upstream safeguards results during review")
+        }
         if (data.type === "error") {
           failed = true
           terminal.length = 0
           await base.write(frame.raw)
           return
+        }
+        if (data.error != null || data.message?.error != null || data.delta?.error != null) {
+          throw new ProxyError(502, "Upstream generation failed during review")
         }
         if (data.type === "content_block_start") {
           latestIndex = data.index
@@ -63,8 +70,7 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
         }
         if (data.type === "content_block_stop" && block) block.stopped = true
         if (data.type === "message_delta" && data.delta?.stop_reason != null) {
-          if (typeof data.delta.stop_reason !== "string" || !data.delta.stop_reason ||
-              (stopDelta && stopDelta.stop_reason !== data.delta.stop_reason)) {
+          if (!validStopReason(data.delta.stop_reason) || (stopDelta && stopDelta.stop_reason !== data.delta.stop_reason)) {
             throw new ProxyError(502, "Invalid or conflicting stop reasons during review")
           }
           stopDelta ??= data.delta
@@ -87,6 +93,9 @@ export function createSafeguardsSession({ evaluate, context, token, signal, conf
     async finish() {
       if (json) {
         const { body } = json
+        if (!validStopReason(body.stop_reason) || body.error != null || body.incomplete_details != null) {
+          throw new ProxyError(502, "Incomplete upstream generation during review")
+        }
         const content = Array.isArray(body.content) ? body.content : []
         const tools = content.flatMap((block, index) => {
           const tool = readTool(block)

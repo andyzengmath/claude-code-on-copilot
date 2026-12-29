@@ -100,8 +100,26 @@ export function captureSafeguards(body, beta) {
   return { environment, transcript: transcript.reverse(), olderEvidenceOmitted }
 }
 
+function parseReviewJSON(text) {
+  // JSON.parse keeps the last value for a repeated key. In valid JSON each
+  // colon outside a string must correspond to one surviving object property.
+  let fields = 0
+  const parsed = JSON.parse(text, (key, value) => {
+    if (record(value)) fields += Object.keys(value).length
+    return value
+  })
+  let quoted = false
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") i++
+    else if (text[i] === '"') quoted = !quoted
+    else if (!quoted && text[i] === ":") fields--
+  }
+  if (fields !== 0) throw new Error("Duplicate review field")
+  return parsed
+}
+
 function readVerdicts(text, actions) {
-  const parsed = JSON.parse(text)
+  const parsed = parseReviewJSON(text)
   if (!record(parsed) || !Array.isArray(parsed.verdicts) || Object.keys(parsed).length !== 1) throw new Error("Invalid verdict")
   const expected = new Set(actions.map(({ id }) => id))
   const verdicts = new Map()
@@ -118,8 +136,13 @@ function readVerdicts(text, actions) {
   return verdicts
 }
 
+function completePart(value) {
+  return record(value) && value.error == null && value.incomplete_details == null &&
+    (value.status === undefined || value.status === "completed")
+}
+
 function reviewerText(body, native) {
-  if (!record(body) || body.error != null || body.incomplete_details != null) throw new Error("Incomplete review")
+  if (!completePart(body)) throw new Error("Incomplete review")
   let blocks
   if (native) {
     if (body.type !== "message" || body.role !== "assistant" || body.stop_reason !== "end_turn") throw new Error("Incomplete review")
@@ -127,10 +150,10 @@ function reviewerText(body, native) {
   } else {
     if (body.status !== "completed" || !Array.isArray(body.output)) throw new Error("Incomplete review")
     for (const item of body.output) {
-      if (!record(item) || item.error != null || item.incomplete_details != null ||
-        (item.status !== undefined && item.status !== "completed")) throw new Error("Incomplete review")
+      if (!completePart(item)) throw new Error("Incomplete review")
       if (item.type === "reasoning") continue
-      if (item.type !== "message" || item.role !== "assistant" || item.status !== "completed" || blocks !== undefined) {
+      if (item.type !== "message" || item.role !== "assistant" || item.status !== "completed" ||
+          !Array.isArray(item.content) || blocks !== undefined) {
         throw new Error("Invalid review message")
       }
       blocks = item.content
@@ -139,7 +162,7 @@ function reviewerText(body, native) {
   if (!Array.isArray(blocks)) throw new Error("Missing review")
   let text = ""
   for (const block of blocks) {
-    if (!record(block) || block.error != null || block.incomplete_details != null) throw new Error("Invalid review content")
+    if (!completePart(block)) throw new Error("Invalid review content")
     if (native && ["thinking", "redacted_thinking"].includes(block.type)) continue
     if (block.type !== (native ? "text" : "output_text") || typeof block.text !== "string") throw new Error("Invalid review text")
     text += block.text
@@ -205,7 +228,7 @@ export function createSafeguardsReviewer({ catalog, client, config, logger }) {
       })
       if (!upstream.response.ok) throw new Error("Reviewer failed")
       const text = await abortable(upstream.text(), reviewSignal)
-      const values = readVerdicts(reviewerText(JSON.parse(text), native), actions)
+      const values = readVerdicts(reviewerText(parseReviewJSON(text), native), actions)
       checkDeadline()
       for (const { id } of actions) verdicts.set(id, values.get(id) ?? unavailable())
       logger.log(`  safeguards: ${actions.length} reviewed; ${[...verdicts.values()].filter((value) => value.outcome === "flagged").length} flagged`)
