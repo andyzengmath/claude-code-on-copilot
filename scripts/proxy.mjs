@@ -433,6 +433,7 @@ export function createProxyServer({
     if (!searchSettings) request = prepareSearchRequest(request, config, null)
     ctx.inference = true
     output.log(`[${new Date().toISOString()}] #${ctx.id} ${req.method} ${url.pathname} | model: ${JSON.stringify(model)} | transport: ${transport}${searchSettings ? " + search" : ""}`)
+    let outcome
     if (countOnly) {
       if (!ctx.nativeTransport) {
         throw new ProxyError(501, "Authoritative token counting requires native Messages transport", "api_error")
@@ -441,13 +442,15 @@ export function createProxyServer({
     } else if (searchSettings) {
       await searchMessages(ctx, { body, request, preparedSearch, settings: searchSettings, queryString: url.search, token })
     } else {
-      await forwardMessages(ctx, { body, request, model, modelInfo, queryString: url.search, token })
+      outcome = await forwardMessages(ctx, { body, request, model, modelInfo, queryString: url.search, token })
     }
     if (ctx.review) {
       ctx.upstream?.dispose()
       const reviewed = await ctx.review.finish()
+      signal.throwIfAborted()
       if (reviewed) jsonResponse(ctx.res, reviewed.status, reviewed.body, reviewed.headers)
     }
+    ctx.outcome = outcome ?? "complete"
   }
 
   async function countTokens(ctx, { payload, queryString, token }) {
@@ -458,7 +461,6 @@ export function createProxyServer({
     if (!Number.isSafeInteger(data?.input_tokens) || data.input_tokens < 0) throw new ProxyError(502, "Copilot returned an invalid token count")
     ctx.res.writeHead(upstream.response.status, responseHeaders(upstream.response.headers))
     ctx.res.end(text)
-    ctx.outcome = "complete"
   }
 
   // A request with the server web_search tool: hosted search when it can
@@ -479,7 +481,6 @@ export function createProxyServer({
         startStream(ctx, headers)
         await emitHostedMessage(hosted.message, (type, data) => ctx.writer.event(type, data))
       } else messageResponse(ctx, 200, hosted.message, headers)
-      ctx.outcome = "complete"
       return
     }
     if (!ctx.nativeTransport) {
@@ -501,7 +502,6 @@ export function createProxyServer({
       },
     })
     if (!writer) messageResponse(ctx, 200, result)
-    ctx.outcome = "complete"
   }
 
   // Any other Messages request, on the model's own transport.
@@ -526,7 +526,6 @@ export function createProxyServer({
           res.end(text)
         }
       } else messageResponse(ctx, 200, translateResponseToAnthropic(data, body.model, ctx.review?.parseInput), responseHeaders(upstream.response.headers))
-      ctx.outcome = "complete"
       return
     }
     if (!upstream.response.headers.get("content-type")?.includes("text/event-stream")) {
@@ -547,9 +546,11 @@ export function createProxyServer({
       if (!terminal) throw new ProxyError(502, "Copilot stream ended before a complete message_stop")
       // A Copilot error event reaches the client as sent; the log names its
       // type and Copilot's request ID.
-      const type = errorTypeName(state.error?.error?.type)
-      const requestId = copilotRequestId((name) => upstream.response.headers.get(name))
-      ctx.outcome = state.error ? `upstream error${type ? `: ${type}` : ""}${requestId ? `, request-id ${requestId}` : ""}` : "complete"
+      if (state.error) {
+        const type = errorTypeName(state.error.error?.type)
+        const requestId = copilotRequestId((name) => upstream.response.headers.get(name))
+        return `upstream error${type ? `: ${type}` : ""}${requestId ? `, request-id ${requestId}` : ""}`
+      }
     } else {
       const frames = []
       const translator = createStreamTranslator(body.model, { write(frame) { frames.push(frame); return true } })
@@ -561,7 +562,6 @@ export function createProxyServer({
         return done
       }, config.maxEventBytes)
       if (!terminal) { translator.processChunk(null); await flush() }
-      ctx.outcome = "complete"
     }
   }
 

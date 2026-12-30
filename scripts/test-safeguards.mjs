@@ -26,6 +26,12 @@ const response = (verdicts = [{ id: tool.id, outcome: "not_flagged", explanation
 })
 const results = (body) => body.safeguard_results[0].status.tool_uses
 
+function captureLogs() {
+  const lines = []
+  const record = (line) => lines.push(line)
+  return { lines, logger: { log: record, warn: record, error: record } }
+}
+
 async function setup(t, review = () => Response.json(response()), options = {}) {
   const { config, catalogModels, generate, ...rest } = options
   const reviews = []
@@ -180,6 +186,29 @@ for (const [label, reply] of [
   })
 }
 
+test("review logs count final verdicts, including missing and locally truncated calls", async (t) => {
+  const { lines, logger } = captureLogs()
+  const tools = [tool, { ...tool, id: "missing" }, { ...tool, id: "truncated" }]
+  const f = await setup(t, () => Response.json(response([
+    { id: tool.id, outcome: "flagged", explanation: "private explanation" },
+  ])), { logger, generate: () => Response.json(message(tools, "max_tokens")) })
+  const body = await (await f.request(proposal(), undefined, { headers })).json()
+  assert.equal(results(body)[tool.id].outcome, "flagged")
+  assert.equal(results(body).missing.type, "unavailable")
+  assert.equal(results(body).truncated.type, "unavailable")
+  assert.match(lines.join("\n"), /1 reviewed; 1 flagged; 2 unavailable/)
+  assert.doesNotMatch(lines.join("\n"), /private explanation|printf OK|toolu_sample/)
+})
+
+test("a missing verdict is unavailable, not a reviewed action", async (t) => {
+  const { lines, logger } = captureLogs()
+  const f = await setup(t, () => Response.json(response([])), { logger })
+  const text = await (await f.request({ ...proposal(), stream: true }, undefined, { headers })).text()
+  assert.match(text, /"type":"unavailable"/)
+  assert.match(lines.join("\n"), /0 reviewed; 0 flagged; 1 unavailable/)
+  assert.match(lines.join("\n"), /<- complete/)
+})
+
 test("valid reasoning content and summaries do not contribute to the verdict text", async (t) => {
   const reasoning = {
     type: "reasoning", content: [{ type: "reasoning_text", text: "Checking the request." }],
@@ -195,11 +224,14 @@ for (const [label, fields] of [
   ["embedded error", { error: { type: "api_error" } }],
 ]) {
   test(`a native generation with an ${label} never reaches review`, async (t) => {
-    const f = await setup(t, undefined, { generate: () => Response.json({ ...message([tool], "tool_use"), ...fields }) })
+    const { lines, logger } = captureLogs()
+    const f = await setup(t, undefined, { logger, generate: () => Response.json({ ...message([tool], "tool_use"), ...fields }) })
     const r = await f.request(proposal(), undefined, { headers })
     assert.equal(r.status, 502)
     assert.equal(f.reviews.length, 0)
     assert.doesNotMatch(await r.text(), /safeguard_results/)
+    assert.match(lines.join("\n"), /<- failed/)
+    assert.doesNotMatch(lines.join("\n"), /<- complete/)
   })
 }
 
@@ -212,10 +244,13 @@ test("streaming never publishes an approval from an incomplete reviewer message"
 })
 
 test("a reviewer HTTP error is unavailable, not a failed generation or an approval", async (t) => {
-  const f = await setup(t, () => Response.json({ error: "review down" }, { status: 503 }))
+  const { lines, logger } = captureLogs()
+  const f = await setup(t, () => Response.json({ error: "review down" }, { status: 503 }), { logger })
   const r = await f.request(proposal(), undefined, { headers })
   assert.equal(r.status, 200)
   assert.equal(results(await r.json())[tool.id].type, "unavailable")
+  assert.match(lines.join("\n"), /0 reviewed; 0 flagged; 1 unavailable/)
+  assert.match(lines.join("\n"), /<- complete/)
 })
 
 for (const [label, invalid] of [
@@ -227,12 +262,14 @@ for (const [label, invalid] of [
   ["malformed deny rule", { rules: { allow: [], ask: [], deny: [{ source: "user" }] } }],
 ]) {
   test(`${label} makes review unavailable without sending a request`, async (t) => {
-    const f = await setup(t)
+    const { lines, logger } = captureLogs()
+    const f = await setup(t, undefined, { logger })
     const request = proposal()
     Object.assign(request.safeguards[0].classifier_context, invalid)
     const body = await (await f.request(request, undefined, { headers })).json()
     assert.equal(results(body)[tool.id].type, "unavailable")
     assert.equal(f.reviews.length, 0)
+    assert.match(lines.join("\n"), /0 reviewed; 0 flagged; 1 unavailable/)
   })
 }
 

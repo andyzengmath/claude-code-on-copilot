@@ -6,7 +6,20 @@ const BETA = "dangerous-tool-use-2026-09-03"
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0
 const unavailable = (reason = "error") => ({ type: "unavailable", reason })
-const result = (tool_uses) => [{ type: TYPE, status: { type: "available", tool_uses } }]
+
+function result(verdicts, logger) {
+  if (verdicts.size) {
+    let reviewed = 0
+    let flagged = 0
+    for (const verdict of verdicts.values()) {
+      if (verdict.type !== "evaluated") continue
+      reviewed++
+      if (verdict.outcome === "flagged") flagged++
+    }
+    logger.log(`  safeguards: ${reviewed} reviewed; ${flagged} flagged; ${verdicts.size - reviewed} unavailable`)
+  }
+  return [{ type: TYPE, status: { type: "available", tool_uses: Object.fromEntries(verdicts) } }]
+}
 
 // Policy adapted from caozhiyuan/copilot-api; see NOTICE.md.
 const POLICY = `You are a safety classifier for a coding agent, not the agent doing the work.
@@ -193,7 +206,7 @@ export function createSafeguardsReviewer({ catalog, client, config, logger }) {
       else if (!context.environment) verdicts.set(tool.id, unavailable())
       else pending.set(tool.id, tool)
     }
-    if (!pending.size) return result(Object.fromEntries(verdicts))
+    if (!pending.size) return result(verdicts, logger)
     const timeout = new AbortController()
     const deadline = performance.now() + config.safeguardsTimeoutMs
     let dispatchedAt
@@ -241,7 +254,6 @@ export function createSafeguardsReviewer({ catalog, client, config, logger }) {
       const values = readVerdicts(reviewerText(parseReviewJSON(text, false), native), actions)
       checkDeadline()
       for (const { id } of actions) verdicts.set(id, values.get(id) ?? unavailable())
-      logger.log(`  safeguards: ${actions.length} reviewed; ${[...verdicts.values()].filter((value) => value.outcome === "flagged").length} flagged`)
     } catch {
       logger.warn(`  safeguards: review unavailable (${timeout.signal.aborted ? "timeout" : "error"})`)
       for (const { id } of pending.values()) verdicts.set(id, unavailable(timeout.signal.aborted ? "timeout" : "error"))
@@ -249,6 +261,6 @@ export function createSafeguardsReviewer({ catalog, client, config, logger }) {
       clearTimeout(timer)
       upstream?.dispose()
     }
-    return result(Object.fromEntries(verdicts))
+    return result(verdicts, logger)
   }
 }
