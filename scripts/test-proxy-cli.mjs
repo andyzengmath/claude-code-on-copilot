@@ -159,6 +159,13 @@ test("startup reads the saved enterprise host and refuses a cross-host credentia
   const malformed = await discover()
   assert.equal(malformed.status, 503)
   assert.match((await malformed.json()).error.message, /COPILOT_GH_HOST.*node scripts\/auth\.mjs --switch/)
+  await rm(env.COPILOT_AUTH_FILE)
+  const missing = await discover()
+  assert.equal(missing.status, 503)
+  const { error } = await missing.json()
+  assert.match(error.message, /COPILOT_GH_HOST=microsoft\.ghe\.com.*COPILOT_AUTH_FILE.*node scripts\/auth\.mjs/)
+  assert.ok(!error.message.includes(env.COPILOT_AUTH_FILE))
+  assert.match(output.stderr, /ENOENT.*COPILOT_GH_HOST=microsoft\.ghe\.com.*COPILOT_AUTH_FILE/)
 })
 
 // One commit has the same build ID as a clone, an npm package and a Docker
@@ -336,6 +343,7 @@ test("without a saved sign-in, startup names the sign-in command for the way the
       env: { ...env, npm_lifecycle_event: "", COPILOT_SIGN_IN_COMMAND: "", ...invoked }, timeout: 15000,
     }).then(() => assert.fail("startup succeeded"), (error) => error)
     assert.equal(failure.code, 1)
+    assert.match(failure.stderr, /COPILOT_GH_HOST.*COPILOT_AUTH_FILE/)
     assert.ok(failure.stderr.includes(`; run ${command} first`), failure.stderr)
   }
 })

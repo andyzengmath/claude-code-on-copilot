@@ -105,7 +105,9 @@ GitHub Copilot CLI and VS Code can also sign in with Microsoft Entra ID directly
 
 ### Switching accounts
 
-The sign-in keeps a saved account that still works instead of asking again. To replace it with another account, add `--switch`: `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth --switch`, or `node scripts/auth.mjs --switch` from a clone. The saved file is replaced only once the new sign-in succeeds.
+The sign-in keeps a saved account that still works instead of asking again. To replace it, set `COPILOT_GH_HOST` to the destination host and run `node scripts/auth.mjs --switch` from an updated clone. The saved file is replaced only after authorization succeeds.
+
+GitHub Copilot CLI also reads `COPILOT_GH_HOST`. If an inherited value differs from the host in `COPILOT_AUTH_FILE`, ordinary sign-in stops before contacting GitHub. To renew the original account, set both variables for the sign-in as in the [enterprise example](#enterprise-managed-users-and-microsoft-entra-id), using `github.com` for a personal account. To keep both accounts, choose a different file instead of using `--switch`.
 
 A Node proxy uses the new sign-in on its next request **only if the GitHub host and file path stay the same**. Restart the proxy when changing hosts, including between two `ghe.com` enterprises. The launcher won't start Claude Code if it can't read the selected sign-in or confirm the host. If the proxy predates host verification, restart it with the updated version, even for GitHub.com.
 
@@ -503,14 +505,14 @@ The request did not carry the proxy's local key; the error says "A valid local p
 <details>
 <summary><b>502 "Copilot rejected the saved GitHub sign-in"</b></summary>
 
-The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Rerun `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth`, with the intended `COPILOT_AUTH_FILE`. A Node proxy picks up a renewed sign-in for the same host and file on its next request. For host changes and Docker restarts, see [Switching accounts](#switching-accounts). Do not delete unrelated credentials.
+The proxy accepted your key, but GitHub rejected the OAuth token in the auth file, for example because it expired or was revoked. Set `COPILOT_GH_HOST` to the original host and `COPILOT_AUTH_FILE` to the original file, then rerun `node scripts/auth.mjs` from the same updated checkout as the proxy. A Node proxy picks up a renewed sign-in for the same host and file on its next request. For host changes and Docker restarts, see [Switching accounts](#switching-accounts). Do not delete unrelated credentials.
 
 </details>
 
 <details>
 <summary><b>503 "The proxy cannot read the saved GitHub sign-in"</b></summary>
 
-The auth file is missing or unreadable. Run `node scripts/auth.mjs`, or `npx github:andyzengmath/claude-code-on-copilot#v1.1.2 auth`, with the intended `COPILOT_AUTH_FILE`. Like the 502, it is sent with `x-should-retry: false`, because retrying cannot fix it.
+Check the original file path and permissions first. A missing file cannot tell the sign-in command which host to use. Set `COPILOT_GH_HOST` explicitly and `COPILOT_AUTH_FILE` to the original host-side path, then run `node scripts/auth.mjs` from the same updated checkout as the proxy. For an enterprise, follow the [device sign-in example](#enterprise-managed-users-and-microsoft-entra-id); the GitHub.com-only `v1.1.2` release cannot renew enterprise credentials. Like the 502, this error is sent with `x-should-retry: false`.
 
 </details>
 

@@ -180,6 +180,13 @@ async function checkCopilotAccess(token, options) {
   }
 }
 
+function checkSavedHost(saved, requested) {
+  if (saved !== requested) {
+    throw new Error(`The saved sign-in is for ${saved}, but COPILOT_GH_HOST selects ${requested}. ` +
+      `Set COPILOT_GH_HOST=${saved} to keep it, use --switch to replace it, or choose a separate COPILOT_AUTH_FILE.`)
+  }
+}
+
 /**
  * Run the real authentication workflow without CLI side effects.
  * Options permit offline callers/tests to inject fetchImpl, now, sleep, timeoutMs,
@@ -214,11 +221,10 @@ export async function authenticate({
     } else {
       const saved = await readAuthCredential(filePath)
       savedHost = saved.githubHost ?? "github.com"
-      if (requestedHost === undefined || requestedHost === savedHost) {
-        token = saved.accessToken
-        // A file without client_id predates it: OpenCode's app issued that sign-in.
-        savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
-      }
+      if (requestedHost !== undefined) checkSavedHost(savedHost, requestedHost)
+      token = saved.accessToken
+      // A file without client_id predates it: OpenCode's app issued that sign-in.
+      savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
     }
   } catch (error) {
     // A switch replaces a malformed file too.
@@ -262,6 +268,8 @@ export async function authenticate({
   // Persist the successful grant BEFORE any optional user/catalog availability checks.
   // Compose mounts the file itself, so a proxy in Docker keeps the one this replaces.
   const replaced = existsSync(filePath)
+  // Another sign-in may have finished while the browser was open.
+  if (replaced && !switchAccount) checkSavedHost(await readAuthHost(filePath) ?? "github.com", options.endpoints.host)
   await savePrivateJson(filePath, {
     // A running GitHub.com-only proxy looks for access_token even after the file changes.
     ...(options.endpoints.host === "github.com" ? { access_token: token }

@@ -48,7 +48,7 @@ if ! API_KEY="$(node "$SCRIPT_DIR/proxy.mjs" --print-api-key)" || [ -z "$API_KEY
     exit 1
 fi
 if [ ! -f "$COPILOT_AUTH_FILE" ]; then
-    echo "✗ Not authenticated. Run authentication first:" >&2
+    printf '✗ Not authenticated. Set COPILOT_GH_HOST to the intended GitHub host and COPILOT_AUTH_FILE=%q, then run:\n' "$COPILOT_AUTH_FILE" >&2
     # The package command passes its own sign-in command. This script's path
     # can be an npx cache folder or, through Git Bash, one PowerShell can't use.
     if [ -n "${COPILOT_SIGN_IN_COMMAND:-}" ]; then
@@ -157,7 +157,7 @@ healthy() {
         })();
     ' "$SCRIPT_DIR/credentials.mjs" 2>/dev/null)" || status=$?
     if [ "$status" = 3 ]; then
-        echo "✗ Invalid saved sign-in. Set COPILOT_GH_HOST to the intended GitHub host and run ${COPILOT_SIGN_IN_COMMAND:-node scripts/auth.mjs} --switch." >&2
+        printf '✗ Invalid saved sign-in. Set COPILOT_GH_HOST to the intended GitHub host and COPILOT_AUTH_FILE=%q, then run %s --switch.\n' "$COPILOT_AUTH_FILE" "${COPILOT_SIGN_IN_COMMAND:-node scripts/auth.mjs}" >&2
         exit 1
     fi
     if [ "$status" = 4 ]; then

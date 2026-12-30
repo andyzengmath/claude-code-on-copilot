@@ -44,8 +44,8 @@ function jsonResponse(res, status, body, headers = {}) {
 // Claude Code takes a 401 to mean its API key, and only the local key should
 // get one. Copilot rejecting the saved GitHub sign-in needs a new sign-in, so
 // it is a 502 that says so, and retrying helps neither.
-function signInRejected(error, signInCommand) {
-  return new ProxyError(502, `Copilot rejected the saved GitHub sign-in (HTTP 401). Run ${signInCommand} to sign in again.`,
+function signInRejected(error, signInGuidance) {
+  return new ProxyError(502, `Copilot rejected the saved GitHub sign-in (HTTP 401). ${signInGuidance} to sign in again.`,
     "api_error", { ...error.headers, "x-should-retry": "false" })
 }
 
@@ -230,8 +230,9 @@ async function nativeMessage(upstream, onEvent, config) {
   return state.message
 }
 
-function repairSignIn(signInCommand) {
-  return `Set COPILOT_GH_HOST to the intended GitHub host and run ${signInCommand} --switch.`
+function signInProfile(host) {
+  const selection = host ? `COPILOT_GH_HOST=${host}` : "COPILOT_GH_HOST to the intended GitHub host"
+  return `Set ${selection} and point COPILOT_AUTH_FILE at the original sign-in file`
 }
 
 /**
@@ -251,6 +252,9 @@ export function createProxyServer({
   const provider = tokenProvider ?? (token ? undefined : readAuthCredential)
   // Only the built-in readers can prove which file they read.
   const readsAuthFile = provider === readAuthCredential || provider === readAuthToken
+  const signInGuidance = readsAuthFile || githubHost !== undefined
+    ? `${signInProfile(endpoints.host)}; run ${signInCommand}` : `Run ${signInCommand}`
+  const signInLog = signInGuidance[0].toLowerCase() + signInGuidance.slice(1)
   const matchesHost = new URL(baseUrl).origin === endpoints.copilot
   if (provider && !matchesHost) {
     throw new TypeError("The upstream origin must match the GitHub host unless an explicit token is supplied.")
@@ -305,11 +309,11 @@ export function createProxyServer({
           : "The saved GitHub sign-in host changed. Restart the proxy to use the new host."
         logger.error(`${code}: ${message}`)
       } else if (code === "ERR_CREDENTIAL_FORMAT") {
-        message = `The saved GitHub sign-in is invalid. ${repairSignIn(signInCommand)}`
+        message = `The saved GitHub sign-in is invalid. ${signInGuidance} --switch.`
         logger.error(`${code}: ${message}`)
       } else {
-        message = `The proxy cannot read the saved GitHub sign-in. Run ${signInCommand} to sign in again.`
-        logger.error(`Cannot read the saved GitHub sign-in: ${code}; run ${signInCommand}`)
+        message = `The proxy cannot read the saved GitHub sign-in. ${signInGuidance} to sign in again.`
+        logger.error(`Cannot read the saved GitHub sign-in: ${code}; ${signInLog}`)
       }
       const failure = new ProxyError(503, message,
         "api_error", { "x-should-retry": "false" })
@@ -575,7 +579,7 @@ export function createProxyServer({
       }
       // Once the local key is accepted, a 401 can only come from Copilot.
       const signIn = ctx.authorized && caught.status === 401
-      const error = signIn ? signInRejected(caught, signInCommand) : caught
+      const error = signIn ? signInRejected(caught, signInGuidance) : caught
       const origin = failureOrigin(ctx, error)
       // Log what the operator must fix, including failures before inference
       // such as a catalog outage or a model that policy disables, but not the
@@ -583,7 +587,7 @@ export function createProxyServer({
       // sign-in, which getToken already logged.
       // A failure before inference has no request line, so it gives the time itself.
       const failed = `${ctx.inference ? "" : `[${new Date().toISOString()}] `}Proxy request failed (#${ctx.id}): `
-      if (signIn) output.error(`${failed}Copilot rejected the saved GitHub sign-in (HTTP 401); run ${signInCommand}`)
+      if (signIn) output.error(`${failed}Copilot rejected the saved GitHub sign-in (HTTP 401); ${signInLog}`)
       else if (ctx.authorized && !error.logged && (ctx.inference || origin !== "client")) {
         const line = `${failed}${failureCause(error, origin)}`
         if (origin === "catalog" && error.status < 500) output.warn(line)
@@ -683,8 +687,8 @@ export async function startServer({
   try {
     saved = await readAuthCredential()
   } catch (error) {
-    if (error.code === "ENOENT") throw new Error(`No saved GitHub sign-in at ${resolve(authFilePath())}; run ${signInCommand} first`)
-    if (error.code === "ERR_CREDENTIAL_FORMAT") throw new Error(`${error.message} ${repairSignIn(signInCommand)}`)
+    if (error.code === "ENOENT") throw new Error(`No saved GitHub sign-in at ${resolve(authFilePath())}. ${signInProfile()}; run ${signInCommand} first.`)
+    if (error.code === "ERR_CREDENTIAL_FORMAT") throw new Error(`${error.message} ${signInProfile()}; run ${signInCommand} --switch.`)
     throw error
   }
   const proxyKey = await getProxyKey()

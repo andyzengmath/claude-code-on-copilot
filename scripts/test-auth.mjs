@@ -129,14 +129,50 @@ test("enterprise sign-in binds OAuth, verification and catalog requests to the s
   ])
 })
 
+test("an inherited Copilot CLI host cannot replace a saved sign-in without --switch", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  t.after(() => { delete process.env.COPILOT_GH_HOST })
+  process.env.COPILOT_GH_HOST = "https://MICROSOFT.ghe.com/"
+  for (const saved of [{ access_token: OTHER_TOKEN }, { github_host: "msft.ghe.com", enterprise_access_token: OTHER_TOKEN }]) {
+    await writeFile(filePath, JSON.stringify(saved), { mode: 0o600 })
+    const run = scenario()
+    await assert.rejects(authenticate({ filePath, ...run.options }), (error) => {
+      assert.ok(error.message.includes(saved.github_host ?? "github.com"))
+      assert.match(error.message, /COPILOT_GH_HOST.*microsoft\.ghe\.com.*--switch.*COPILOT_AUTH_FILE/)
+      assert.ok(!error.message.includes(OTHER_TOKEN))
+      return true
+    })
+    assert.deepEqual(run.requests, [])
+    assert.deepEqual(JSON.parse(await readFile(filePath, "utf8")), saved)
+  }
+  const change = scenario()
+  await authenticate({ filePath, switchAccount: true, ...change.options })
+  assert.equal(change.requests[0].origin, "https://microsoft.ghe.com")
+  const reuse = scenario()
+  assert.equal((await authenticate({ filePath, ...reuse.options })).source, "existing")
+})
+
 test("switching hosts never sends the saved personal token to the enterprise", async (t) => {
   const { authenticate } = await authentication()
   const { filePath } = await fixture(t)
   await writeFile(filePath, JSON.stringify({ access_token: OTHER_TOKEN }))
   const run = scenario({ polls: [{ error: "access_denied" }] })
-  await assert.rejects(authenticate({ filePath, host: "microsoft.ghe.com", ...run.options }), /denied/i)
+  await assert.rejects(authenticate({ filePath, host: "microsoft.ghe.com", switchAccount: true, ...run.options }), /denied/i)
   assert.deepEqual(run.requests.map(({ path }) => path), ["/login/device/code", "/login/oauth/access_token"])
   assert.equal(JSON.parse(await readFile(filePath, "utf8")).access_token, OTHER_TOKEN)
+})
+
+test("a different host saved during device authorization is not overwritten", async (t) => {
+  const { authenticate } = await authentication()
+  const { filePath } = await fixture(t)
+  const saved = { github_host: "example.ghe.com", enterprise_access_token: OTHER_TOKEN }
+  const run = scenario()
+  await assert.rejects(authenticate({
+    filePath, ...run.options,
+    onDeviceCode: () => writeFile(filePath, JSON.stringify(saved), { mode: 0o600 }),
+  }), /--switch/)
+  assert.deepEqual(JSON.parse(await readFile(filePath, "utf8")), saved)
 })
 
 test("invalid enterprise hosts are rejected before any credential or network access", async (t) => {
