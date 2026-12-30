@@ -24,7 +24,7 @@
     <text x="28" y="164" class="out">Enter the device code: <tspan class="code">4F2C-9B7D</tspan></text>
     <text x="28" y="186" class="dim">Waiting for authorization...</text>
     <text x="28" y="208" class="out">Token saved to: /home/you/.claude-copilot-auth.json</text>
-    <text x="28" y="230" class="out">GitHub authenticated as: octocat</text>
+    <text x="28" y="230" class="out">GitHub authenticated as: octocat@github.com</text>
     <text x="28" y="252" class="ok">Copilot ready: model catalog is accessible.</text>
     <text x="28" y="296"><tspan class="p">$ </tspan><tspan class="cmd">./scripts/launch.sh</tspan></text>
     <text x="28" y="318" class="out">Starting proxy with Node.js...</text>

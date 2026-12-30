@@ -42,6 +42,15 @@ test("shared credential paths honor overrides and home defaults", async () => {
   assert.equal(proxyKeyFilePath({ COPILOT_PROXY_KEY_FILE: "fixture-key" }), "fixture-key")
 })
 
+test("enterprise grants need an enterprise host and cannot be mixed with a legacy token", async (t) => {
+  const { readAuthCredential, savePrivateJson } = await credentials()
+  const { filePath } = await fixture(t)
+  for (const metadata of [{}, { github_host: "github.com" }, { github_host: "company.ghe.com", access_token: OTHER_TOKEN }]) {
+    await savePrivateJson(filePath, { enterprise_access_token: TOKEN, ...metadata })
+    await assert.rejects(readAuthCredential(filePath), { code: "ERR_CREDENTIAL_FORMAT" })
+  }
+})
+
 test("readAuthToken reads only the specified fixture and rejects absent/invalid input without secret leakage", async (t) => {
   const { readAuthToken } = await credentials()
   const { filePath } = await fixture(t)

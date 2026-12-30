@@ -7,15 +7,14 @@
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { authFilePath, readAuthCredential, savePrivateJson } from "./credentials.mjs"
+import { authFilePath, readAuthCredential, readAuthHost, savePrivateJson } from "./credentials.mjs"
 import { USER_AGENT } from "./version.mjs"
 import { parseRetryAfterMs } from "./runtime.mjs"
+import { githubEndpoints, normalizeGitHubHost } from "./github-host.mjs"
 
 // OpenCode's public OAuth app: this project has none of its own, so GitHub
 // shows "OpenCode" when you authorize the sign-in (see NOTICE.md).
 const OPENCODE_CLIENT_ID = "Ov23li8tweQw6odWQebz"
-const DEVICE_CODE_URL = "https://github.com/login/device/code"
-const ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token"
 
 class RequestError extends Error {
   constructor(message, code, httpStatus, retryAfterMs) {
@@ -102,7 +101,7 @@ async function pollForToken(device, deadline, options) {
     if (options.now() >= deadline) throw expired()
     let data
     try {
-      data = await requestJson(ACCESS_TOKEN_URL, oauthRequest(options.clientId, {
+      data = await requestJson(`${options.endpoints.oauth}/login/oauth/access_token`, oauthRequest(options.clientId, {
         device_code: device.device_code,
         grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       }), options, "GitHub authorization polling", {
@@ -143,14 +142,14 @@ async function pollForToken(device, deadline, options) {
 }
 
 async function verifyToken(token, options) {
-  const user = await requestJson("https://api.github.com/user", {
+  const user = await requestJson(`${options.endpoints.api}/user`, {
     headers: { Authorization: `Bearer ${token}`, "User-Agent": USER_AGENT },
   }, options, "GitHub token verification")
   if (!user || typeof user.login !== "string" || !user.login.trim()) {
     throw new RequestError("GitHub token verification returned an invalid user response.", "ERR_RESPONSE")
   }
   // Return only the fields used by the CLI, not arbitrary upstream response data.
-  return { login: user.login, name: typeof user.name === "string" ? user.name : null }
+  return { login: user.login, name: typeof user.name === "string" ? user.name : null, host: options.endpoints.host }
 }
 
 function unavailable(error) {
@@ -163,7 +162,7 @@ function unavailable(error) {
 
 async function checkCopilotAccess(token, options) {
   try {
-    const catalog = await requestJson("https://api.githubcopilot.com/models", {
+    const catalog = await requestJson(`${options.endpoints.copilot}/models`, {
       headers: {
         Authorization: `Bearer ${token}`,
         "User-Agent": USER_AGENT,
@@ -190,6 +189,7 @@ async function checkCopilotAccess(token, options) {
  */
 export async function authenticate({
   filePath = authFilePath(),
+  host = process.env.COPILOT_GH_HOST,
   fetchImpl = globalThis.fetch,
   now = Date.now,
   sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
@@ -202,21 +202,29 @@ export async function authenticate({
     throw new TypeError("Request timeoutMs must be positive and no greater than 2147483647.")
   }
   const options = { fetchImpl, now, sleep, timeoutMs, clientId: oauthClientId() }
+  const requestedHost = host === undefined ? undefined : normalizeGitHubHost(host)
+  let savedHost
   let token
   let savedClientId
   try {
     // A switch ignores the saved sign-in but still reads it, so that an unusable
     // path fails before the user authorizes. The file stays until a new grant replaces it.
-    const saved = await readAuthCredential(filePath)
-    if (!switchAccount) {
-      token = saved.accessToken
-      // A file without client_id predates it: OpenCode's app issued that sign-in.
-      savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
+    if (switchAccount) {
+      savedHost = await readAuthHost(filePath)
+    } else {
+      const saved = await readAuthCredential(filePath)
+      savedHost = saved.githubHost ?? "github.com"
+      if (requestedHost === undefined || requestedHost === savedHost) {
+        token = saved.accessToken
+        // A file without client_id predates it: OpenCode's app issued that sign-in.
+        savedClientId = saved.clientId ?? OPENCODE_CLIENT_ID
+      }
     }
   } catch (error) {
     // A switch replaces a malformed file too.
     if (error.code !== "ENOENT" && !(switchAccount && error.code === "ERR_CREDENTIAL_FORMAT")) throw error
   }
+  options.endpoints = githubEndpoints(requestedHost ?? savedHost)
   // A sign-in from another app is replaced only once the new one succeeds.
   if (token && savedClientId !== options.clientId) {
     await onNotice(`The saved sign-in is from ${savedClientId === OPENCODE_CLIENT_ID ? "OpenCode" : "another app"}; ` +
@@ -238,7 +246,7 @@ export async function authenticate({
   }
 
   const startedAt = now()
-  const device = await requestJson(DEVICE_CODE_URL, oauthRequest(options.clientId, { scope: "read:user" }),
+  const device = await requestJson(`${options.endpoints.oauth}/login/device/code`, oauthRequest(options.clientId, { scope: "read:user" }),
     options, "GitHub device code request")
   if (!device || !positive(device.expires_in) || !positive(device.interval ?? 5) ||
       !["device_code", "user_code", "verification_uri"].every((key) =>
@@ -255,7 +263,10 @@ export async function authenticate({
   // Compose mounts the file itself, so a proxy in Docker keeps the one this replaces.
   const replaced = existsSync(filePath)
   await savePrivateJson(filePath, {
-    access_token: token, provider: "github-copilot", client_id: options.clientId, created_at: new Date(now()).toISOString(),
+    // A running GitHub.com-only proxy looks for access_token even after the file changes.
+    ...(options.endpoints.host === "github.com" ? { access_token: token }
+      : { github_host: options.endpoints.host, enterprise_access_token: token }),
+    provider: "github-copilot", client_id: options.clientId, created_at: new Date(now()).toISOString(),
   })
   let user
   try {
@@ -298,8 +309,9 @@ export async function main({ command, switchAccount = false } = {}) {
     process.exitCode = 1
     return
   }
-  const { login } = result.github.user
-  console.log(`GitHub authenticated as: ${login}`)
+  const { login, host } = result.github.user
+  const account = `${login}@${host}`
+  console.log(`GitHub authenticated as: ${account}`)
   if (result.copilot.status === "ready") {
     console.log("Copilot ready: model catalog is accessible.")
   } else {
@@ -307,7 +319,7 @@ export async function main({ command, switchAccount = false } = {}) {
     process.exitCode = 1
     if (result.copilot.status === "unauthorized" || result.copilot.status === "forbidden") {
       // GitHub still accepts this account, so signing in again would keep it.
-      console.warn(`Copilot refused the saved GitHub account, ${login}. If it should have Copilot, check its Copilot subscription or seat.`)
+      console.warn(`Copilot refused the saved GitHub account, ${account}. If it should have Copilot, check its Copilot subscription or seat.`)
       console.warn(`To sign in again, for example with another account, run: ${signIn} --switch`)
       console.warn(`To keep this sign-in as well, give the other account its own file: set COPILOT_AUTH_FILE to a new path for both the sign-in and the proxy, then run: ${signIn}`)
       return

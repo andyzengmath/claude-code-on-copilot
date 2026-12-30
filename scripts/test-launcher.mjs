@@ -21,6 +21,30 @@ test("launcher refuses a healthy service whose API key differs from its configur
   assert.equal((await fetch(`${f.base}/health`)).status, 200)
 })
 
+for (const [name, upstream] of [
+  ["enterprise", { githubHost: "company.ghe.com" }],
+  ["custom", { upstreamBaseUrl: "https://fixture.invalid" }],
+]) {
+  test(`a personal sign-in cannot reuse the ${name} upstream with an injected token`, options, async (t) => {
+    const f = await fixture(t, () => assert.fail("no upstream calls expected"), upstream)
+    const { env } = await setup(t, f.server.address().port, f.key)
+    const result = await launch(t, env)
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /host.*restart/i)
+    assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+  })
+}
+
+test("launcher gives sign-in recovery steps instead of blaming the listener for malformed host metadata", options, async (t) => {
+  const f = await fixture(t, () => assert.fail("no upstream calls expected"))
+  const { env } = await setup(t, f.server.address().port, f.key)
+  await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: "fixture", github_host: "invalid.test" })
+  const result = await launch(t, env)
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /COPILOT_GH_HOST.*--switch/)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+})
+
 test("launcher hands the configured key to Claude as its auth token and unsets an inherited API key", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
   const { env } = await setup(t, f.server.address().port, f.key)
@@ -48,6 +72,7 @@ for (const build of ["0123456789ab", undefined]) {
       res.end(JSON.stringify(nonce ? {
         status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build,
         key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+        host_proof: createHmac("sha256", key).update(`claude-code-copilot host ${nonce} github.com`).digest("hex"),
       } : { type: "error", error: { type: "invalid_request_error", message: "fixture" } }))
     })
     server.listen(0, "127.0.0.1")
@@ -87,6 +112,7 @@ test("launcher does not compare a reused proxy's build ID that is not one", opti
     res.end(JSON.stringify(nonce ? {
       status: "ok", provider: "github-copilot", api_key_required: true, version: "1.0.0", build: "unknown",
       key_proof: createHmac("sha256", key).update(`claude-code-copilot health ${nonce}`).digest("hex"),
+      host_proof: createHmac("sha256", key).update(`claude-code-copilot host ${nonce} github.com`).digest("hex"),
     } : { type: "error", error: { type: "invalid_request_error", message: "fixture" } }))
   })
   server.listen(0, "127.0.0.1")
@@ -199,14 +225,12 @@ test("launcher never sends its key to a listener that cannot prove it holds the 
   }
 })
 
-// A reused proxy reads the sign-in for each request, with the same checks, and
-// they cost the launcher up to 1.5 s in Git Bash, where they run cacls and whoami.
-test("launcher leaves the sign-in check to a proxy that it reuses", options, async (t) => {
+test("launcher rejects a malformed token before reusing a proxy with the right host", options, async (t) => {
   const f = await fixture(t, () => assert.fail("no upstream calls expected"))
   const { env } = await setup(t, f.server.address().port, f.key)
   await savePrivateJson(env.COPILOT_AUTH_FILE, { access_token: " padded fixture token " })
   const result = await launch(t, env)
-  assert.equal(result.code, 0, result.stderr)
-  assert.doesNotMatch(result.stderr, /Invalid authentication credential file/)
-  assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).keyAccepted, true)
+  assert.equal(result.code, 1, result.stderr)
+  assert.match(result.stderr, /COPILOT_GH_HOST.*--switch/)
+  assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
 })

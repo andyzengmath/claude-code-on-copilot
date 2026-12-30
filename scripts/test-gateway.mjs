@@ -7,10 +7,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { gzipSync } from "node:zlib"
 import test from "node:test"
-import { readAuthToken } from "./credentials.mjs"
+import { readAuthCredential, readAuthToken, savePrivateJson } from "./credentials.mjs"
 import * as proxy from "./proxy.mjs"
 import { NativeMessageState } from "./sse.mjs"
 import { BUILD, VERSION } from "./version.mjs"
+import { fixture as authFixture } from "./test-helpers/credentials.mjs"
 import { fixture, event, message, nativeFrames, streamResponse, key, token, models } from "./test-helpers/gateway.mjs"
 
 const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) => JSON.parse(match[1]))
@@ -18,6 +19,66 @@ const parsedEvents = (text) => [...text.matchAll(/^data: (.+)$/gm)].map((match) 
 // else. With the fixture's 1 s, a CI runner that stalls for a second lets the proxy cancel the
 // stream before the test writes to it.
 const silentUpstreamMs = 60000
+
+test("enterprise catalog, inference and hosted search use the enterprise Copilot endpoint", async (t) => {
+  const f = await fixture(t, ({ url }) => Response.json(url.pathname === "/responses" ? hostedReply() : message()),
+    { ...withLuna, githubHost: "microsoft.ghe.com" })
+  const response = await f.request()
+  assert.equal(response.status, 200)
+  await response.json()
+  const search = await f.request(nestedWebSearch({ stream: false }))
+  assert.equal(search.status, 200)
+  await search.json()
+  assert.deepEqual(f.calls.map(({ url }) => url.origin + url.pathname), [
+    "https://copilot-api.microsoft.ghe.com/models",
+    "https://copilot-api.microsoft.ghe.com/v1/messages",
+    "https://copilot-api.microsoft.ghe.com/responses",
+  ])
+})
+
+test("a wrapped token reader cannot cross GitHub hosts in either direction", async (t) => {
+  const { filePath } = await authFixture(t)
+  for (const [githubHost, saved] of [
+    ["github.com", { enterprise_access_token: token, github_host: "company.ghe.com" }],
+    ["company.ghe.com", { access_token: token }],
+  ]) {
+    await savePrivateJson(filePath, saved)
+    const f = await fixture(t, () => assert.fail("no upstream calls expected"), { githubHost, tokenProvider: () => readAuthToken(filePath) })
+    const response = await f.request()
+    assert.equal(response.status, 503)
+    assert.match((await response.json()).error.message, /host/i)
+    assert.equal(f.calls.length, 0)
+  }
+})
+
+test("a credential provider binds each request to the host of the returned sign-in", async (t) => {
+  const { filePath } = await authFixture(t)
+  const githubHost = "company.ghe.com"
+  const tokenProvider = () => readAuthCredential(filePath)
+  assert.throws(() => proxy.createProxyServer({ proxyKey: key, githubHost, tokenProvider,
+    upstreamBaseUrl: "https://fixture.invalid" }), /upstream.*origin/i)
+  const f = await fixture(t, () => Response.json(message()), { githubHost, tokenProvider })
+  await savePrivateJson(filePath, { enterprise_access_token: token, github_host: githubHost })
+  assert.equal((await f.request()).status, 200)
+  const before = f.calls.length
+  await savePrivateJson(filePath, { access_token: "fixture-personal" })
+  assert.equal((await f.request()).status, 503)
+  assert.equal(f.calls.length, before)
+})
+
+test("file-backed proxies reject an upstream origin that disagrees with the GitHub host", () => {
+  const githubHost = "company.ghe.com"
+  for (const upstreamBaseUrl of ["https://api.githubcopilot.com", "https://copilot-api.company.ghe.com:444",
+    "http://copilot-api.company.ghe.com"]) {
+    assert.throws(() => proxy.createProxyServer({ proxyKey: key, githubHost, upstreamBaseUrl }), /upstream.*origin/i)
+  }
+})
+
+test("explicit tokens still allow a custom upstream origin", async (t) => {
+  const f = await fixture(t, () => Response.json(message()), { upstreamBaseUrl: "https://fixture.invalid" })
+  assert.equal((await f.request()).status, 200)
+  assert.deepEqual(f.calls.map(({ url }) => url.origin), ["https://fixture.invalid", "https://fixture.invalid"])
+})
 
 test("model spelling normalization never substitutes a different version", () => {
   assert.equal(proxy.mapModel("claude-sonnet-4-5-20250929"), "claude-sonnet-4.5")
