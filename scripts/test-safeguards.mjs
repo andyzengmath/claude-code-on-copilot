@@ -168,8 +168,10 @@ for (const [label, reply] of [
   ["non-assistant output message", { ...response(), output: [{ ...answer, role: "user" }] }],
   ["failed output item alongside a verdict", { ...response(), output: [{ type: "reasoning", status: "failed" }, answer] }],
   ["failed reasoning content", { ...response(), output: [
-    { type: "reasoning", status: "completed", content: [{ type: "reasoning_text", status: "failed" }] }, answer,
+    { type: "reasoning", status: "completed", content: [{ type: "reasoning_text", text: "Partial", status: "failed" }] }, answer,
   ] }],
+  ["error in reasoning content", { ...response(), output: [{ type: "reasoning", content: [{ type: "error" }] }, answer] }],
+  ["error in reasoning summary", { ...response(), output: [{ type: "reasoning", summary: [{ type: "error" }] }, answer] }],
 ]) {
   test(`${label} never becomes approval`, async (t) => {
     const f = await setup(t, () => Response.json(reply))
@@ -177,6 +179,16 @@ for (const [label, reply] of [
     assert.equal(results(body)[tool.id].type, "unavailable")
   })
 }
+
+test("valid reasoning content and summaries do not contribute to the verdict text", async (t) => {
+  const reasoning = {
+    type: "reasoning", content: [{ type: "reasoning_text", text: "Checking the request." }],
+    summary: [{ type: "summary_text", text: "Review complete." }],
+  }
+  const f = await setup(t, () => Response.json({ ...response(), output: [reasoning, answer] }))
+  const body = await (await f.request(proposal(), undefined, { headers })).json()
+  assert.equal(results(body)[tool.id].outcome, "not_flagged")
+})
 
 for (const [label, fields] of [
   ["empty stop reason", { stop_reason: "" }],

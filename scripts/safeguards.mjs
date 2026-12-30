@@ -154,8 +154,11 @@ function reviewerText(body, native) {
     for (const item of body.output) {
       if (!completePart(item)) throw new Error("Incomplete review")
       if (item.type === "reasoning") {
-        for (const parts of [item.content, item.summary]) {
-          if (parts != null && (!Array.isArray(parts) || !parts.every(completePart))) throw new Error("Incomplete reasoning")
+        for (const [parts, type] of [[item.content, "reasoning_text"], [item.summary, "summary_text"]]) {
+          if (parts == null) continue
+          if (!Array.isArray(parts) || !parts.every((part) => completePart(part) && part.type === type && typeof part.text === "string")) {
+            throw new Error("Invalid review reasoning")
+          }
         }
         continue
       }
