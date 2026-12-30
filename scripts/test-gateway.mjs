@@ -368,6 +368,20 @@ test("Copilot rejecting the GitHub sign-in is a final 502 naming the fix, so onl
   }
 })
 
+test("enterprise sign-in rejection names the active host and original file setting", async (t) => {
+  const errors = []
+  const f = await fixture(t, () => new Response(null, { status: 401 }), {
+    githubHost: "msft.ghe.com", signInCommand: "fixture auth",
+    logger: { log() {}, warn() {}, error: (line) => errors.push(line) },
+  })
+  const response = await f.request()
+  assert.equal(response.status, 502)
+  assert.equal(response.headers.get("x-should-retry"), "false")
+  const hint = /COPILOT_GH_HOST=msft\.ghe\.com.*COPILOT_AUTH_FILE.*fixture auth/
+  assert.match((await response.json()).error.message, hint)
+  assert.match(errors[0], hint)
+})
+
 test("failures before inference are logged, but the client's own mistakes are not", async (t) => {
   const errors = []
   const f = await fixture(t, () => assert.fail("no generation without a catalog"), {
