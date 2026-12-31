@@ -33,6 +33,10 @@ Each tool-bearing reply receives one batch review, including proposed `Read` cal
 
 Review shares inference admission limits but releases the generation permit first. It is not retried, has a response cap of 1 MiB or `COPILOT_MAX_RESPONSE_BYTES` if lower, and requests at most 4,096 output tokens. Streamed tool arguments over 64,000 characters are treated as unavailable for review. Incomplete calls or verdicts, absent permission metadata, duplicate tool IDs, errors and deadlines never become approval. A disabled or unsupported model returns unsupported rather than silently selecting a different reviewer. Requests without review enabled retain their existing behavior; token counting never invokes review.
 
+Reviewed tool arguments preserve their original JSON number values for both the client and reviewer. Duplicate JSON keys and conflicting generation stop reasons are rejected rather than allowing one value to hide another. Reviewer error or incomplete fields, including those inside reasoning content and summaries, cannot accompany a successful verdict.
+
+Operational logs report final batch counts as `safeguards: N reviewed; F flagged; U unavailable`. `reviewed` counts only evaluated verdicts; missing verdicts and locally rejected tools count as unavailable. These summaries do not include tool IDs, inputs or verdict explanations. The request's `complete` outcome means response delivery finished, not that every tool was approved: inspect `safeguard_results` for permission outcomes. A failed generation or interrupted review delivery is not logged as complete.
+
 Chat translation can merge split choices and lose which individual call reached a token limit. A truncated Chat response therefore marks every tool unavailable for review, even if some argument objects look complete. Native Messages retains block ordering and invalidates the final truncated tool.
 
 See [Auto mode](../README.md#auto-mode) for the built-in fallback retirement date and activation examples.
