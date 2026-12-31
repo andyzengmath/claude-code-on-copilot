@@ -16,6 +16,27 @@ Export variables before starting Node or the launcher. Compose explicitly maps t
 | `COPILOT_FORWARD_REASONING` | `1` | Legacy Chat reasoning translation only; `0` opts out |
 | `COPILOT_LOG_SEARCH_QUERIES` | `0` | Opt in to query logging with `1` |
 
+## Auto mode review
+
+| Variable | Default | Description |
+|---|---|---|
+| `COPILOT_SAFEGUARDS_MODEL` | *(empty)* | Opt-in independent gateway reviewer; use an enabled catalog model with structured output and `/responses` or native `/v1/messages`, for example `gpt-6-luna` |
+| `COPILOT_SAFEGUARDS_TIMEOUT_MS` | `30000` | Total review deadline including catalog lookup, admission and response reading |
+
+These settings work with both personal GitHub.com and enterprise `*.ghe.com` credentials. Review uses the selected account's endpoint and token, independently of the generation transport; a Chat-translated generation can use a Responses reviewer. The proxy prefers `/responses` for a reviewer that advertises both supported review transports. It requests low reasoning effort only when the catalog advertises it.
+
+The client must request the `dangerous-tool-use-2026-09-03` beta and a `dangerous_tool_use` safeguard. The launcher defaults `CLAUDE_CODE_AUTO_MODE_SERVER` to `1` when the reviewer model is set, otherwise `0`; an explicit client override wins. Unless the client opts out with `0`, the launcher checks that a proxy it reuses has the requested reviewer model. If the model differs, is disabled, or cannot be confirmed, the launcher stops before starting Claude Code. Restart the proxy or recreate its Docker container with the desired settings. This checks the configured model, not its availability on the account.
+
+Review requires a permission mode, a working directory, at least one trusted directory (or a primary path with a nonempty resolved list), and `allow`, `ask` and `deny` rule lists. The lists may be empty. Missing or malformed permission evidence returns `unavailable` without calling the reviewer.
+
+Each tool-bearing reply receives one batch review, including proposed `Read` calls. The request contains permission metadata, all retained user text and auxiliary evidence from the two most recent user turns (each auxiliary entry is limited to 2,000 characters and marked when truncated). No review transcript is written to disk. The reviewer has no tools. This may cost more input tokens than a gateway that saves reviewer history. It is not Anthropic's classifier and does not guarantee its policy decisions.
+
+Review shares inference admission limits but releases the generation permit first. It is not retried, has a response cap of 1 MiB or `COPILOT_MAX_RESPONSE_BYTES` if lower, and requests at most 4,096 output tokens. Streamed tool arguments over 64,000 characters are treated as unavailable for review. Incomplete calls or verdicts, absent permission metadata, duplicate tool IDs, errors and deadlines never become approval. A disabled or unsupported model returns unsupported rather than silently selecting a different reviewer. Requests without review enabled retain their existing behavior; token counting never invokes review.
+
+Chat translation can merge split choices and lose which individual call reached a token limit. A truncated Chat response therefore marks every tool unavailable for review, even if some argument objects look complete. Native Messages retains block ordering and invalidates the final truncated tool.
+
+See [Auto mode](../README.md#auto-mode) for the built-in fallback retirement date and activation examples.
+
 ## Bounds, retries, and scheduling
 
 | Variable | Default | Description |

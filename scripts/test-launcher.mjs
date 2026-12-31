@@ -61,6 +61,34 @@ test("launcher hands the configured key to Claude as its auth token and unsets a
   assert.doesNotMatch(result.stderr, /Warning: the proxy/)
 })
 
+for (const explicit of [undefined, "0"]) {
+  test(`configured gateway review ${explicit ? "respects an explicit client opt-out" : "requests server review by default"}`, options, async (t) => {
+    const config = { safeguardsModel: explicit ? "" : "gpt-6-luna" }
+    const f = await fixture(t, () => assert.fail("no upstream calls expected"), { config })
+    const { env } = await setup(t, f.server.address().port, f.key)
+    env.COPILOT_SAFEGUARDS_MODEL = "gpt-6-luna"
+    if (explicit === undefined) delete env.CLAUDE_CODE_AUTO_MODE_SERVER
+    else env.CLAUDE_CODE_AUTO_MODE_SERVER = explicit
+    const result = await launch(t, env)
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(JSON.parse(await readFile(env.TEST_CLIENT_RESULT, "utf8")).autoModeServer, explicit ?? "1")
+  })
+}
+
+for (const safeguardsModel of ["", "another-model"]) {
+  test(`launcher refuses a requested reviewer when the proxy has ${safeguardsModel || "no reviewer"}`, options, async (t) => {
+    const f = await fixture(t, () => assert.fail("no upstream calls expected"), { config: { safeguardsModel } })
+    const { env } = await setup(t, f.server.address().port, f.key)
+    env.COPILOT_SAFEGUARDS_MODEL = "gpt-6-luna"
+    delete env.CLAUDE_CODE_AUTO_MODE_SERVER
+    const result = await launch(t, env)
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /restart.*COPILOT_SAFEGUARDS_MODEL/i)
+    assert.equal(existsSync(env.TEST_CLIENT_RESULT), false)
+    assert.equal((await fetch(`${f.base}/health`)).status, 200)
+  })
+}
+
 // A proxy that holds the key but runs other code, such as one started before
 // an update, is still used, with a warning that says how to restart it.
 for (const build of ["0123456789ab", undefined]) {

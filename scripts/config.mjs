@@ -20,6 +20,7 @@ const numbers = {
   modelCacheMaxStaleMs: ["COPILOT_MODEL_CACHE_MAX_STALE_MS", 3600000, 0],
   modelRequestTimeoutMs: ["COPILOT_MODEL_REQUEST_TIMEOUT_MS", 3000, 1],
   heartbeatMs: ["COPILOT_HEARTBEAT_INTERVAL_MS", 15000, 0],
+  safeguardsTimeoutMs: ["COPILOT_SAFEGUARDS_TIMEOUT_MS", 30000, 1],
   searchMaxResults: ["WEB_SEARCH_MAX_RESULTS", 5, 1, 100],
   searchMaxUses: ["WEB_SEARCH_MAX_USES_CAP", 10, 1, 100],
   searchTimeoutMs: ["WEB_SEARCH_TIMEOUT_MS", 25000, 1],
@@ -37,6 +38,7 @@ const strings = {
   transport: ["COPILOT_TRANSPORT", "auto"],
   editorVersion: ["COPILOT_EDITOR_VERSION", "vscode/1.99.0"],
   integrationId: ["COPILOT_INTEGRATION_ID", "vscode-chat"],
+  safeguardsModel: ["COPILOT_SAFEGUARDS_MODEL", ""],
   websearchProvider: ["WEBSEARCH_PROVIDER", ""],
   braveApiKey: ["BRAVE_API_KEY", ""],
   serperApiKey: ["SERPER_API_KEY", ""],
@@ -130,6 +132,9 @@ export function readConfig(env = process.env, overrides = {}) {
   if (!config.host.trim()) throw new Error("COPILOT_PROXY_HOST must not be empty")
   if (!["auto", "messages", "chat"].includes(config.transport)) {
     throw new Error("COPILOT_TRANSPORT must be auto, messages, or chat")
+  }
+  if (config.safeguardsModel && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(config.safeguardsModel)) {
+    throw new Error("COPILOT_SAFEGUARDS_MODEL must be a Copilot model ID or empty")
   }
   if (!["", ...PREFERRED_SEARCH_PROVIDERS].includes(config.websearchProvider)) {
     throw new Error(`${source("WEBSEARCH_PROVIDER")} must be github, exa, parallel, or empty`)

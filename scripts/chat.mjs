@@ -270,7 +270,7 @@ function validateFinish(reason, toolCount) {
   return stop
 }
 
-function toolInput(args, { complete = false } = {}) {
+function toolInput(args, { complete = false, parseInput = JSON.parse } = {}) {
   // A call that never sent arguments is malformed, not a call without them.
   if (args === undefined) failUpstream("Chat tool call ended without sending its arguments")
   if (typeof args !== "string") failUpstream("Chat tool arguments must be a JSON object string")
@@ -279,8 +279,8 @@ function toolInput(args, { complete = false } = {}) {
   // with tool_calls; after a length cut it is a truncated one.
   if (args === "" && complete) return {}
   let input
-  try { input = JSON.parse(args) } catch { failUpstream("Chat tool arguments contain malformed JSON") }
-  if (!object(input)) failUpstream("Chat tool arguments must decode to an object")
+  try { input = parseInput(args) } catch { failUpstream("Chat tool arguments contain malformed JSON") }
+  if (!object(input) || JSON.isRawJSON(input)) failUpstream("Chat tool arguments must decode to an object")
   return input
 }
 
@@ -360,7 +360,7 @@ function messageFields(message, streaming) {
   if (!streaming && typeof message.content !== "string" && !message.tool_calls?.length) failUpstream("Chat completion contains neither text nor tools")
 }
 
-export function translateResponseToAnthropic(response, model) {
+export function translateResponseToAnthropic(response, model, parseInput) {
   const parts = nonstreamChoices(response)
   const content = []
   const ids = new Set()
@@ -376,7 +376,7 @@ export function translateResponseToAnthropic(response, model) {
       if (ids.has(tool.id)) failUpstream("Chat tool call IDs must be unique")
       ids.add(tool.id)
       content.push({ type: "tool_use", id: tool.id, name: tool.function.name,
-        input: toolInput(tool.function.arguments, { complete: choice.finish_reason === "tool_calls" }) })
+        input: toolInput(tool.function.arguments, { complete: choice.finish_reason === "tool_calls", parseInput }) })
     }
   }
   // A split turn is truncated if any part is; otherwise every part shares one

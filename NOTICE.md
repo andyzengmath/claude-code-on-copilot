@@ -10,6 +10,36 @@ The original repository has had no commits since February 2026, and [samarth777/
 
 Thanks to Samarth for the original proxy and launcher that this project grew from. The MIT license and the original copyright notice are kept in [LICENSE](./LICENSE), which now names its author.
 
+## Independent Auto mode reviewer
+
+The safeguards review policy and protocol approach in `scripts/safeguards.mjs` are adapted from [caozhiyuan/copilot-api](https://github.com/caozhiyuan/copilot-api/tree/062ec37f0fd994382066d24928113d2b449757fa/src/routes/messages), whose policy cites [OpenAI Codex Guardian](https://github.com/openai/codex/tree/main/codex-rs/prompts/templates/guardian) as a design reference. This project's reviewer is an independent implementation, not a dependency on that gateway or a reproduction of Anthropic's classifier.
+
+The adapted material is provided under the following license:
+
+MIT License
+
+Copyright (c) 2025- Cao Zhiyuan and other contributors
+
+Copyright (c) 2025 Erick Christian Purwanto
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## GitHub Copilot use
 
 This project uses your own GitHub Copilot access. Plan quotas, premium-request allowances and billing still apply, as do the [GitHub Copilot terms](https://docs.github.com/site-policy/github-terms/github-terms-for-additional-products-and-features#github-copilot) and [GitHub Acceptable Use Policies](https://docs.github.com/site-policy/acceptable-use-policies/github-acceptable-use-policies). Excessive automated or bulk use can trigger GitHub's abuse detection and restrict your Copilot access.

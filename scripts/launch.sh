@@ -152,6 +152,9 @@ healthy() {
                     process.exit(3);
                 }
                 if (!proves(body.host_proof, `claude-code-copilot host ${nonce} ${host}`)) auth = "host";
+                const reviewer = process.env.COPILOT_SAFEGUARDS_MODEL;
+                if (auth !== "host" && reviewer && process.env.CLAUDE_CODE_AUTO_MODE_SERVER !== "0" &&
+                    !proves(body.safeguards_proof, `claude-code-copilot safeguards ${nonce} ${reviewer}`)) process.exit(5);
             }
             process.stdout.write(`${build} ${auth}`, () => process.exit(0));
         })();
@@ -162,6 +165,10 @@ healthy() {
     fi
     if [ "$status" = 4 ]; then
         echo "✗ Cannot read the sign-in in COPILOT_AUTH_FILE. Check the file path and permissions before reusing the proxy." >&2
+        exit 1
+    fi
+    if [ "$status" = 5 ]; then
+        echo "✗ The proxy on port $PORT cannot confirm the requested Auto mode reviewer. Restart it with COPILOT_SAFEGUARDS_MODEL set to the requested model, or recreate its Docker container." >&2
         exit 1
     fi
     PROXY_BUILD="${answer% *}"
@@ -464,10 +471,13 @@ fi
 echo "Starting Claude Code via Copilot..."
 echo ""
 
+AUTO_MODE_SERVER_DEFAULT=0
+if [ -n "${COPILOT_SAFEGUARDS_MODEL:-}" ]; then AUTO_MODE_SERVER_DEFAULT=1; fi
+
 # Interactive Claude Code uses ANTHROPIC_API_KEY only after a prompt that
 # defaults to No; ANTHROPIC_AUTH_TOKEN needs no prompt and overrides a claude.ai
 # login. An inherited API key would bring the prompt back, so it is unset.
 ANTHROPIC_BASE_URL="$BASE_URL" \
 ANTHROPIC_AUTH_TOKEN="$API_KEY" \
-CLAUDE_CODE_AUTO_MODE_SERVER="${CLAUDE_CODE_AUTO_MODE_SERVER:-0}" \
+CLAUDE_CODE_AUTO_MODE_SERVER="${CLAUDE_CODE_AUTO_MODE_SERVER:-$AUTO_MODE_SERVER_DEFAULT}" \
 env -u ANTHROPIC_API_KEY claude "$@"

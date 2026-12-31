@@ -19,6 +19,8 @@ import { createSearchProvider } from "./search-providers.mjs"
 import { createWebSearchService, extractWebSearchConfig, prepareSearchRequest, runWebSearch } from "./search.mjs"
 import { createHostedSearch, emitHostedMessage, hostedSearchIneligibility } from "./hosted-search.mjs"
 import { createUpstreamClient, errorEnvelope, errorType, responseHeaders, upstreamError } from "./upstream.mjs"
+import { captureSafeguards, createSafeguardsReviewer } from "./safeguards.mjs"
+import { createSafeguardsSession } from "./safeguards-stream.mjs"
 
 export { createStreamTranslator, translateMessages, translateContentPart } from "./chat.mjs"
 export { mapModel } from "./models.mjs"
@@ -203,14 +205,14 @@ const errorStatus = {
   request_too_large: 413, rate_limit_error: 429, api_error: 500, overloaded_error: 529,
 }
 
-async function nativeMessage(upstream, onEvent, config) {
+async function nativeMessage(upstream, onEvent, config, parseInput) {
   if (!upstream.response.headers.get("content-type")?.includes("text/event-stream")) {
     throw new ProxyError(502, "Copilot returned a non-SSE payload for a streaming request")
   }
-  const state = new NativeMessageState({ collect: true })
+  const state = new NativeMessageState({ collect: true, parseInput })
   const terminal = await consumeSSE(upstream, async (frame) => {
     if (frame.data === null) return false
-    const data = parseSSEData(frame)
+    const data = parseSSEData(frame, parseInput)
     const done = state.accept(data, frame.event)
     if (data.type?.startsWith("content_block_") && onEvent) await onEvent(data)
     return done
@@ -269,6 +271,13 @@ export function createProxyServer({
   const fetchImpl = connections.fetch
   const catalog = createModelCatalog({ fetchImpl, baseUrl, config, logger })
   const copilot = createUpstreamClient({ fetchImpl, baseUrl, config, logger })
+  const reviewClient = createUpstreamClient({
+    fetchImpl, baseUrl, logger, gate: copilot.gate, cooldown: false,
+    config: { ...config, maxRetries: 0, maxResponseBytes: Math.min(config.maxResponseBytes, 1024 * 1024),
+      requestTimeoutMs: Math.min(config.requestTimeoutMs, config.safeguardsTimeoutMs),
+      nonStreamingTimeoutMs: Math.min(config.nonStreamingTimeoutMs, config.safeguardsTimeoutMs) },
+  })
+  const evaluateSafeguards = createSafeguardsReviewer({ catalog, client: reviewClient, config, logger })
   // Hosted search makes one attempt with the search deadline, since provider
   // search is the fallback. It shares the admission gate, so the configured
   // concurrency and spacing limits cover all Copilot requests, but its
@@ -327,6 +336,12 @@ export function createProxyServer({
       onError: (error) => { ctx.controller.abort(error); ctx.res.destroy() },
     })
     ctx.writer.startPings()
+    if (ctx.review) ctx.writer = ctx.review.wrap(ctx.writer)
+  }
+
+  function messageResponse(ctx, status, body, headers = {}) {
+    if (ctx.review) ctx.review.deferJson(body, status, headers)
+    else jsonResponse(ctx.res, status, body, headers)
   }
 
   // Why a response ended early on the client's side, for the outcome log line.
@@ -363,6 +378,9 @@ export function createProxyServer({
     // The upstream clients retain their startup host, even if the file changes.
     if (proof.key_proof && matchesHost) {
       proof.host_proof = createHmac("sha256", key).update(`claude-code-copilot host ${nonce} ${endpoints.host}`).digest("hex")
+    }
+    if (proof.key_proof && config.safeguardsModel) {
+      proof.safeguards_proof = createHmac("sha256", key).update(`claude-code-copilot safeguards ${nonce} ${config.safeguardsModel}`).digest("hex")
     }
     // Also prove, keyed the same way, which sign-in this proxy reads now: in
     // Docker it reads a mounted copy of the auth file, which can still be the
@@ -403,6 +421,10 @@ export function createProxyServer({
     const token = await getToken()
     const { model, modelInfo, transport } = await catalogLookup(ctx, catalog.resolve(body.model, token, signal))
     ctx.nativeTransport = transport === "messages"
+    const reviewContext = !countOnly && config.safeguardsModel && captureSafeguards(body, req.headers["anthropic-beta"])
+    if (reviewContext) ctx.review = createSafeguardsSession({
+      evaluate: evaluateSafeguards, context: reviewContext, token, signal, config, ambiguousCutoff: !ctx.nativeTransport,
+    })
     // Validate the client's request as sent, then fit the upstream payload to
     // what this model and Copilot accept.
     const upstreamBody = (payload) => withoutSafeguards(adaptToModel(payload, modelInfo))
@@ -411,6 +433,7 @@ export function createProxyServer({
     if (!searchSettings) request = prepareSearchRequest(request, config, null)
     ctx.inference = true
     output.log(`[${new Date().toISOString()}] #${ctx.id} ${req.method} ${url.pathname} | model: ${JSON.stringify(model)} | transport: ${transport}${searchSettings ? " + search" : ""}`)
+    let outcome
     if (countOnly) {
       if (!ctx.nativeTransport) {
         throw new ProxyError(501, "Authoritative token counting requires native Messages transport", "api_error")
@@ -419,8 +442,15 @@ export function createProxyServer({
     } else if (searchSettings) {
       await searchMessages(ctx, { body, request, preparedSearch, settings: searchSettings, queryString: url.search, token })
     } else {
-      await forwardMessages(ctx, { body, request, model, modelInfo, queryString: url.search, token })
+      outcome = await forwardMessages(ctx, { body, request, model, modelInfo, queryString: url.search, token })
     }
+    if (ctx.review) {
+      ctx.upstream?.dispose()
+      const reviewed = await ctx.review.finish()
+      signal.throwIfAborted()
+      if (reviewed) jsonResponse(ctx.res, reviewed.status, reviewed.body, reviewed.headers)
+    }
+    ctx.outcome = outcome ?? "complete"
   }
 
   async function countTokens(ctx, { payload, queryString, token }) {
@@ -431,7 +461,6 @@ export function createProxyServer({
     if (!Number.isSafeInteger(data?.input_tokens) || data.input_tokens < 0) throw new ProxyError(502, "Copilot returned an invalid token count")
     ctx.res.writeHead(upstream.response.status, responseHeaders(upstream.response.headers))
     ctx.res.end(text)
-    ctx.outcome = "complete"
   }
 
   // A request with the server web_search tool: hosted search when it can
@@ -451,8 +480,7 @@ export function createProxyServer({
       if (request.stream) {
         startStream(ctx, headers)
         await emitHostedMessage(hosted.message, (type, data) => ctx.writer.event(type, data))
-      } else jsonResponse(ctx.res, 200, hosted.message, headers)
-      ctx.outcome = "complete"
+      } else messageResponse(ctx, 200, hosted.message, headers)
       return
     }
     if (!ctx.nativeTransport) {
@@ -469,12 +497,11 @@ export function createProxyServer({
         const generation = await copilot.request(`/v1/messages${queryString}`, payload, { token, headers: ctx.req.headers, signal: ctx.signal })
         try {
           if (!generation.response.ok) throw copilotError(await upstreamError(generation))
-          return await nativeMessage(generation, onEvent, config)
+          return await nativeMessage(generation, onEvent, config, ctx.review?.parseInput)
         } finally { generation.dispose() }
       },
     })
-    if (!writer) jsonResponse(ctx.res, 200, result)
-    ctx.outcome = "complete"
+    if (!writer) messageResponse(ctx, 200, result)
   }
 
   // Any other Messages request, on the model's own transport.
@@ -485,16 +512,20 @@ export function createProxyServer({
     if (!request.stream) {
       const text = await upstream.text()
       let data
-      try { data = JSON.parse(text) } catch { throw new ProxyError(502, "Copilot returned invalid response JSON") }
+      try { data = ctx.review ? ctx.review.parseInput(text, nativeTransport) : JSON.parse(text) } catch {
+        throw new ProxyError(502, "Copilot returned invalid response JSON")
+      }
       if (nativeTransport) {
         if (data?.type !== "message" || !Array.isArray(data.content) || typeof data.stop_reason !== "string") {
           throw new ProxyError(502, "Copilot returned an incomplete native message")
         }
         for (const block of data.content) validateNativeContentBlock(block)
-        res.writeHead(upstream.response.status, responseHeaders(upstream.response.headers))
-        res.end(text)
-      } else jsonResponse(res, 200, translateResponseToAnthropic(data, body.model), responseHeaders(upstream.response.headers))
-      ctx.outcome = "complete"
+        if (ctx.review) messageResponse(ctx, upstream.response.status, data, responseHeaders(upstream.response.headers))
+        else {
+          res.writeHead(upstream.response.status, responseHeaders(upstream.response.headers))
+          res.end(text)
+        }
+      } else messageResponse(ctx, 200, translateResponseToAnthropic(data, body.model, ctx.review?.parseInput), responseHeaders(upstream.response.headers))
       return
     }
     if (!upstream.response.headers.get("content-type")?.includes("text/event-stream")) {
@@ -515,21 +546,22 @@ export function createProxyServer({
       if (!terminal) throw new ProxyError(502, "Copilot stream ended before a complete message_stop")
       // A Copilot error event reaches the client as sent; the log names its
       // type and Copilot's request ID.
-      const type = errorTypeName(state.error?.error?.type)
-      const requestId = copilotRequestId((name) => upstream.response.headers.get(name))
-      ctx.outcome = state.error ? `upstream error${type ? `: ${type}` : ""}${requestId ? `, request-id ${requestId}` : ""}` : "complete"
+      if (state.error) {
+        const type = errorTypeName(state.error.error?.type)
+        const requestId = copilotRequestId((name) => upstream.response.headers.get(name))
+        return `upstream error${type ? `: ${type}` : ""}${requestId ? `, request-id ${requestId}` : ""}`
+      }
     } else {
       const frames = []
       const translator = createStreamTranslator(body.model, { write(frame) { frames.push(frame); return true } })
       const flush = async () => { for (const frame of frames.splice(0)) await writer.write(frame) }
       const terminal = await consumeSSE(upstream, async (frame) => {
         if (frame.data === null) return false
-        const done = translator.processChunk(frame.data === "[DONE]" ? "[DONE]" : parseSSEData(frame))
+        const done = translator.processChunk(frame.data === "[DONE]" ? "[DONE]" : parseSSEData(frame, ctx.review?.parseInput))
         await flush()
         return done
       }, config.maxEventBytes)
       if (!terminal) { translator.processChunk(null); await flush() }
-      ctx.outcome = "complete"
     }
   }
 
